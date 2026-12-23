@@ -1,7 +1,7 @@
 //! Works out the sheet's grid and edges, the axes and the floor contacts to draw for the current view.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DMat4, DVec2, DVec3, DVec4, FloatExt, Mat4, Vec2, Vec3, Vec4};
+use glam::{DMat4, DVec2, DVec3, FloatExt, Mat4, Vec2, Vec3, Vec4};
 
 use crate::workspace::Workspace;
 
@@ -10,7 +10,7 @@ use super::camera::{
     Camera, Projection, StandardView, millimetres_per_pixel_at_unit_depth, smoothstep,
 };
 use super::floor_contact::{FloorContact, Standing};
-use super::picking::plane_under;
+use super::picking::{plane_under, span_in_front};
 use super::sheet::Sheet;
 
 /// How many pixels apart lines must be to be easy to see.
@@ -43,6 +43,9 @@ pub const OVERHANG_COLOR: [u8; 3] = [255, 60, 50];
 const CROSSED_EDGE_HALF_WIDTH: f32 = 1.8;
 /// Marks the point being pointed at, as an sRGB colour.
 pub const MARKER_COLOR: [u8; 3] = [255, 210, 63];
+/// Whatever is selected or about to be, as an sRGB colour that `scene.wgsl` has too.
+const ACCENT_COLOR: [u8; 3] = [255, 140, 26];
+const LIT_HALF_WIDTH: f32 = 1.6;
 const CONTACT_HALF_WIDTH: f32 = 2.0;
 const GAP_HALF_WIDTH: f32 = 1.0;
 
@@ -150,6 +153,19 @@ impl Guides {
             .flatten()
             .collect();
         Self { planes, lines }
+    }
+
+    /// Lights up some lines, beneath the guides that are there already.
+    pub fn light(
+        &mut self,
+        camera: &Camera,
+        viewport: DVec2,
+        lines: impl Iterator<Item = [DVec3; 2]>,
+    ) {
+        let pen = Pen::new(camera, viewport);
+        let color = linear(ACCENT_COLOR);
+        let lit = lines.filter_map(|ends| pen.line(ends, color, [1.0; 2], LIT_HALF_WIDTH));
+        self.lines.splice(0..0, lit);
     }
 }
 
@@ -354,11 +370,15 @@ struct Pen {
     pixel: Vec2,
 }
 
+/// How far guides are drawn towards the camera in this view, as a share of depth.
+pub fn lift(camera: &Camera) -> f64 {
+    ORTHOGRAPHIC_LIFT.lerp(PERSPECTIVE_LIFT, camera.perspectivity())
+}
+
 impl Pen {
     fn new(camera: &Camera, viewport: DVec2) -> Self {
-        let lift = ORTHOGRAPHIC_LIFT.lerp(PERSPECTIVE_LIFT, camera.perspectivity());
         Self {
-            clip_from_world: DMat4::from_scale(DVec3::new(1.0, 1.0, 1.0 + lift))
+            clip_from_world: DMat4::from_scale(DVec3::new(1.0, 1.0, 1.0 + lift(camera)))
                 * camera.clip_from_world(viewport),
             pixel: (2.0 / viewport).as_vec2(),
         }
@@ -373,7 +393,7 @@ impl Pen {
         half_width: f32,
     ) -> Option<Line> {
         let [start, end] = ends.map(|end| self.clip_from_world * end.extend(1.0));
-        let (from, to) = span_in_front(start, end)?;
+        let [from, to] = span_in_front(start, end)?;
         let point = |t: f64| start.lerp(end, t).as_vec4();
         let opacity = |t: f64| opacities[0].lerp(opacities[1], t as f32);
         Some(Line {
@@ -385,21 +405,6 @@ impl Pen {
             half_width,
             pixel: self.pixel,
         })
-    }
-}
-
-/// The part of a line, from 0 to 1, that lies beyond the near plane.
-///
-/// Widening a line needs both ends on screen coordinates, which do not exist behind the camera.
-fn span_in_front(start: DVec4, end: DVec4) -> Option<(f64, f64)> {
-    let depth = |point: DVec4| point.w - point.z;
-    let (from, to) = (depth(start), depth(end));
-    let crossing = from / (from - to);
-    match (from >= 0.0, to >= 0.0) {
-        (true, true) => Some((0.0, 1.0)),
-        (true, false) => Some((0.0, crossing)),
-        (false, true) => Some((crossing, 1.0)),
-        (false, false) => None,
     }
 }
 
@@ -453,7 +458,7 @@ mod tests {
     /// Draws bodies on a sheet, without marking how they stand.
     fn draw_on(workspace: Workspace, camera: &Camera, bodies: &[Mesh]) -> Image {
         let guides = Guides::new(camera, VIEWPORT, workspace, None, &[]);
-        render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
+        render(camera, VIEWPORT, bodies, &guides)
     }
 
     fn view(view: StandardView, distance: f64) -> Camera {
@@ -488,7 +493,7 @@ mod tests {
     fn draw_contacts(workspace: Workspace, camera: &Camera, bodies: &[Mesh]) -> Image {
         let contacts: Vec<_> = bodies.iter().filter_map(FloorContact::of).collect();
         let guides = Guides::new(camera, VIEWPORT, workspace, None, &contacts);
-        render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
+        render(camera, VIEWPORT, bodies, &guides)
     }
 
     /// Whether a point is drawn in a colour, give or take blending at its edges.
@@ -573,7 +578,7 @@ mod tests {
             ..endless()
         };
         let guides = Guides::new(&camera, VIEWPORT, workspace, None, &[]);
-        let image = render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides);
+        let image = render(&camera, VIEWPORT, &[], &guides);
         let y = 28.6; // midway between quarter inches
         for x in [25.4, -50.8, 6.35] {
             let line = at(&image, &camera, DVec3::new(x, y, 0.0));
@@ -660,7 +665,7 @@ mod tests {
             // Upwards in a free view, so not part of the sheet.
             let axes = guides.lines.split_off(4);
             guides.lines.extend(&axes[..4]);
-            let image = render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides);
+            let image = render(&camera, VIEWPORT, &[], &guides);
             let [min, max] = workspace.sheet(plane);
             let middle = (min + max) / 2.0;
             for across in plane.axes() {
@@ -746,7 +751,7 @@ mod tests {
         );
         let mut guides = Guides::new(&camera, VIEWPORT, sheet(10_000.0, 10_000.0), None, &[]);
         guides.lines.clear();
-        let image = render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides);
+        let image = render(&camera, VIEWPORT, &[], &guides);
         let far = pixel_of(&camera, DVec3::new(4_000.0, 4_000.0, 0.0));
         assert!(image.contrast(image.at(far)) > 4);
     }
@@ -951,7 +956,7 @@ mod tests {
             let draw_grid_only = |bodies: &[Mesh]| {
                 let mut guides = Guides::new(&camera, VIEWPORT, endless(), None, &[]);
                 guides.lines.clear();
-                render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
+                render(&camera, VIEWPORT, bodies, &guides)
             };
             let solid = draw_grid_only(&[body([-size, -size, 0.0], [size, size, 5.0])]);
             // The body's own colour is uniform, so the grid over it must match the grid over a
@@ -1007,7 +1012,7 @@ mod tests {
     /// Draws the sheet for a locked plane.
     fn draw_locked(workspace: Workspace, camera: &Camera, plane: WorkPlane) -> Image {
         let guides = Guides::new(camera, VIEWPORT, workspace, Some(plane), &[]);
-        render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides)
+        render(camera, VIEWPORT, &[], &guides)
     }
 
     #[test]
@@ -1066,7 +1071,7 @@ mod tests {
         let over = FloorContact::of(&body([20.0, -120.0, 0.0], [40.0, -80.0, 20.0])).unwrap();
         let mut guides = Guides::new(&camera, VIEWPORT, workspace, Some(WorkPlane::XZ), &[over]);
         guides.planes.clear();
-        let image = render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides);
+        let image = render(&camera, VIEWPORT, &[], &guides);
         let crossed = DVec3::new(-60.0, -100.0, 0.0);
         assert!(shows(&image, &camera, crossed, OVERHANG_COLOR));
     }

@@ -228,33 +228,35 @@ fn measures(
     unit: LengthUnit,
 ) -> Vec<Measure> {
     let mut measures: Vec<Measure> = Vec::new();
-    let edges = &bodies[measured].edges;
-    let sight = camera.sight_to(middle_of(edges)).normalize();
-    let is_straight_on = |edge: &&Edge| {
+    let sides = sides_of(camera, &bodies[measured], unit);
+    let sight = camera.sight_to(middle_of(&sides)).normalize();
+    let is_straight_on = |Side { edge, .. }: &Side| {
         let mut faces = edge.faces.iter();
         faces.any(|face| -sight.dot(*face) >= STRAIGHT_ON)
     };
-    let (straight_on, others): (Vec<_>, Vec<_>) = edges.iter().partition(is_straight_on);
-    let sides = straight_on.len();
+    let (straight_on, others): (Vec<_>, Vec<_>) = sides.into_iter().partition(is_straight_on);
+    let straight_on_count = straight_on.len();
     // The sides of a face seen straight on come first, so that no other edge stands in for them.
-    for (index, edge) in straight_on.into_iter().chain(others).enumerate() {
-        let Some(line) = line_along(camera, viewport, edge, bodies) else {
+    for (index, side) in straight_on.into_iter().chain(others).enumerate() {
+        let Side { edge, text, color } = side;
+        let Some(line) = line_along(camera, viewport, &edge, bodies) else {
             continue;
         };
-        let text = unit.describe(edge.length());
         let height = edge.ends[0].z.min(edge.ends[1].z);
         let same = |measure: &&mut Measure| {
             edge.is_along(measure.direction)
                 && measure.text == text
                 && (measure.height - height).abs() < LEVEL_TOLERANCE
         };
-        match measures.iter_mut().find(same).filter(|_| index >= sides) {
+        match measures
+            .iter_mut()
+            .find(same)
+            .filter(|_| index >= straight_on_count)
+        {
             Some(measure) => measure.lines.push(line),
             None => measures.push(Measure {
                 direction: edge.direction(),
-                color: edge
-                    .axis()
-                    .map_or(SLOPE_COLOR, |axis| to_color(axis.color())),
+                color,
                 height,
                 length: edge.length(),
                 text,
@@ -273,9 +275,38 @@ fn measures(
     different_first(measures)
 }
 
-/// The middle of the box that encloses some edges.
-fn middle_of(edges: &[Edge]) -> DVec3 {
-    let ends = || edges.iter().flat_map(|edge| edge.ends);
+/// Something to measure along, and what to say there.
+struct Side {
+    edge: Edge,
+    text: String,
+    color: Color32,
+}
+
+/// The straight edges of a body, and how wide and how long its round parts are.
+fn sides_of(camera: &Camera, body: &Mesh, unit: LengthUnit) -> Vec<Side> {
+    let straight = |edge: Edge| Side {
+        text: unit.describe(edge.length()),
+        color: edge
+            .axis()
+            .map_or(SLOPE_COLOR, |axis| to_color(axis.color())),
+        edge,
+    };
+    let across = |edge: Edge| Side {
+        text: format!("Ø {}", unit.describe(edge.length())),
+        // It turns with the view, so it belongs to no axis.
+        color: SLOPE_COLOR,
+        edge,
+    };
+    let rounds = || body.rounds.iter();
+    let lengths = rounds().flat_map(|round| round.lengths(camera));
+    let widths = rounds().flat_map(|round| round.widths(camera));
+    let edges = body.edges.iter().copied().chain(lengths);
+    edges.map(straight).chain(widths.map(across)).collect()
+}
+
+/// The middle of the box that encloses everything to measure.
+fn middle_of(sides: &[Side]) -> DVec3 {
+    let ends = || sides.iter().flat_map(|side| side.edge.ends);
     let min = ends().fold(DVec3::INFINITY, DVec3::min);
     let max = ends().fold(DVec3::NEG_INFINITY, DVec3::max);
     (min + max) / 2.0
@@ -643,6 +674,55 @@ mod tests {
                         "{text} from {bearing}°, {height}° up"
                     );
                 }
+            }
+        }
+    }
+
+    /// 24 mm across and 40 mm long.
+    fn rod(along: DVec3) -> Mesh {
+        let ends = [MIDDLE - along * 20.0, MIDDLE + along * 20.0];
+        let mut rod = Mesh::rod(ends, 12.0, Vec3::ONE);
+        rod.sort_triangles();
+        rod
+    }
+
+    #[test]
+    fn a_round_body_shows_how_wide_and_how_long_it_is_from_every_side() {
+        for along in [DVec3::Z, DVec3::Y] {
+            let bodies = [rod(along)];
+            for height in [-50, -20, 0, 20, 50] {
+                for bearing in (5..360).step_by(15) {
+                    let camera = from(bearing.into(), height.into(), 110.0);
+                    let sight = camera.sight_to(MIDDLE).normalize();
+                    let shown = in_mm(&camera, &bodies);
+                    let words = shown.words();
+                    let place = format!("from {bearing}°, {height}° up along {along}: {words:?}");
+                    assert!(words.contains(&"Ø 24 mm"), "{place}");
+                    // Seen nearly end-on, how long it is cannot be made out.
+                    if sight.dot(along).abs() < 0.8 {
+                        assert!(words.contains(&"40 mm"), "{place}");
+                    }
+                    let is_known = |text: &&str| ["Ø 24 mm", "40 mm"].contains(text);
+                    assert!(words.iter().all(is_known), "{place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_body_seen_exactly_from_above_or_the_side_is_measured_across() {
+        let bodies = [rod(DVec3::Z)];
+        for (view, expected) in [
+            (StandardView::Top, &["Ø 24 mm"][..]),
+            (StandardView::Front, &["40 mm", "Ø 24 mm"]),
+        ] {
+            let shown = in_mm(&flat(view), &bodies);
+            for text in expected {
+                assert!(
+                    shown.words().contains(text),
+                    "{view:?}: {:?}",
+                    shown.words()
+                );
             }
         }
     }

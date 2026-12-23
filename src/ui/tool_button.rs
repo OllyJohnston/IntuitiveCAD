@@ -6,6 +6,7 @@ use egui::{
 };
 
 use super::icons::{Accent, Icon};
+use crate::shape_maker::ShapeKind;
 
 /// How tall every button is, and how wide the ones that show a picture are, in points.
 pub const SIZE: f32 = 36.0;
@@ -27,6 +28,7 @@ const KEY_FILL: Color32 = Color32::from_rgb(52, 55, 64);
 /// Everything on the toolbar, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
+    Shape(ShapeKind),
     Plane,
     Lock,
     Snap,

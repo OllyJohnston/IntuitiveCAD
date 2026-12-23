@@ -8,6 +8,7 @@ use glam::{DVec2, DVec3};
 use super::box_edges::Edge;
 use super::mesh::Mesh;
 use super::picking::{Ray, is_in_sight};
+use super::round::Round;
 
 /// Nearer the floor than this many millimetres is touching it: finer than single precision can
 /// place a vertex a metre away, and far finer than anything can be made.
@@ -51,19 +52,35 @@ impl FloorContact {
     /// Returns `None` for a mesh with no triangles.
     pub fn of(mesh: &Mesh) -> Option<Self> {
         let mut points: Vec<_> = mesh.triangles().flatten().collect();
-        let min = points.iter().copied().reduce(DVec3::min)?;
-        let max = points.iter().copied().reduce(DVec3::max)?;
+        // Round sides reach a little beyond the flat triangles that stand in for them.
+        let round_sides = || mesh.rounds.iter().filter(|round| !round.is_hole);
+        let reach = || {
+            points
+                .iter()
+                .copied()
+                .chain(round_sides().flat_map(Round::bounds))
+        };
+        let min = reach().reduce(DVec3::min)?;
+        let max = reach().reduce(DVec3::max)?;
         let standing = match min.z {
             z if z.abs() <= TOLERANCE => Standing::Touching,
             z if z > 0.0 => Standing::Above(z),
             z => Standing::Below(-z),
         };
         let passes_through = matches!(standing, Standing::Below(_)) && max.z > TOLERANCE;
-        let outline = if passes_through {
+        let resting: Vec<_> = round_sides()
+            .filter_map(Round::lowest)
+            .filter(|ends| ends.iter().all(|end| is_level(*end, min.z)))
+            .collect();
+        let mut outline: Vec<_> = if passes_through {
             mesh.triangles().filter_map(cut_by_floor).collect()
         } else {
             base_outline(mesh, min.z)
         };
+        if !passes_through {
+            outline.extend(resting.iter().map(|ends| ends.map(DVec3::truncate)));
+        }
+        points.extend(resting.into_iter().flatten());
         points.retain(|point| is_level(*point, min.z));
         Some(Self {
             standing,
@@ -221,6 +238,31 @@ mod tests {
                 Standing::Below(found) => assert_eq!(found, f64::from(gap)),
                 other => panic!("{gap}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn a_rod_lying_on_the_floor_touches_it_along_a_line() {
+        let radius = 7.5;
+        for gap in [0.0, 3.0] {
+            let middle = |x: f64| DVec3::new(x, 4.0, radius + gap);
+            let ends = [middle(-10.0), middle(30.0)];
+            // Its flat sides fall well short of the round one that they stand in for.
+            let mut rod = Mesh::rod(ends, radius * 0.99, Vec3::ONE);
+            rod.rounds[0].radius = radius;
+            let contact = contact(&rod);
+            let expected = if gap == 0.0 {
+                Standing::Touching
+            } else {
+                Standing::Above(gap)
+            };
+            assert_eq!(contact.standing, expected);
+            let [min, max] = contact.bounds;
+            assert_eq!(min, DVec3::new(-10.0, 4.0 - radius, gap));
+            assert_eq!(max, DVec3::new(30.0, 4.0 + radius, 2.0 * radius + gap));
+            let ends = [DVec2::new(-10.0, 4.0), DVec2::new(30.0, 4.0)];
+            assert!(contact.outline.contains(&ends), "{:?}", contact.outline);
+            assert!(contact.corners.contains(&ends[0].extend(gap)));
         }
     }
 

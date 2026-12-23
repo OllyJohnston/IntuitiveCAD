@@ -16,6 +16,8 @@ const PLANE_FILL: f32 = 0.45;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    Box,
+    Cylinder,
     /// A sheet as it stands, in its own colour.
     Plane(WorkPlane),
     OpenPadlock,
@@ -37,6 +39,8 @@ impl Icon {
             color,
         };
         match self {
+            Self::Box => pen.cuboid(),
+            Self::Cylinder => pen.cylinder(),
             Self::Plane(plane) => pen.plane(plane),
             Self::OpenPadlock => pen.padlock(17.0),
             Self::ClosedPadlock => pen.padlock(12.0),
@@ -118,6 +122,32 @@ impl Pen<'_> {
             .circle_filled(self.at(center), radius * self.unit(), self.color);
     }
 
+    fn cuboid(self) {
+        let [top, middle, bottom] = [2.5, 12.0, 21.5];
+        let [left, right] = [3.5, 20.5];
+        let around = [
+            (12.0, top),
+            (right, 7.0),
+            (right, 17.0),
+            (12.0, bottom),
+            (left, 17.0),
+            (left, 7.0),
+            (12.0, top),
+        ];
+        self.line(&around, LINE_WIDTH);
+        self.line(&[(left, 7.0), (12.0, middle), (right, 7.0)], LINE_WIDTH);
+        self.line(&[(12.0, middle), (12.0, bottom)], LINE_WIDTH);
+    }
+
+    fn cylinder(self) {
+        let radius = (7.5, 3.0);
+        self.arc((12.0, 5.8), radius, [0.0, 1.0], LINE_WIDTH);
+        self.arc((12.0, 18.2), radius, [0.0, 0.5], LINE_WIDTH);
+        for x in [4.5, 19.5] {
+            self.line(&[(x, 5.8), (x, 18.2)], LINE_WIDTH);
+        }
+    }
+
     fn plane(self, plane: WorkPlane) {
         let corners = match plane {
             WorkPlane::XY => [(2.0, 13.0), (12.0, 7.0), (22.0, 13.0), (12.0, 19.0)],
@@ -184,7 +214,9 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Icon; 9] = [
+    const ALL: [Icon; 11] = [
+        Icon::Box,
+        Icon::Cylinder,
         Icon::Plane(WorkPlane::XY),
         Icon::Plane(WorkPlane::XZ),
         Icon::Plane(WorkPlane::YZ),

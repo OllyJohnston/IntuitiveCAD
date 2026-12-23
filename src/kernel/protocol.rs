@@ -64,6 +64,9 @@ pub enum KernelCommand {
         tool: BodyId,
         operation: Boolean,
     },
+    DeleteBody {
+        body: BodyId,
+    },
     ExportStep {
         bodies: Vec<BodyId>,
         path: PathBuf,
@@ -79,6 +82,21 @@ impl KernelCommand {
         matches!(self, Self::ExportStep { .. } | Self::ExportStl { .. })
     }
 
+    /// The body that this makes or changes, if it is about just one.
+    pub fn body(&self) -> Option<BodyId> {
+        match self {
+            Self::CreateBox { body, .. }
+            | Self::CreateCylinder { body, .. }
+            | Self::CreatePrism { body, .. }
+            | Self::ExtrudeFace { body, .. }
+            | Self::ResizeBody { body, .. }
+            | Self::FilletEdges { body, .. }
+            | Self::BooleanOp { body, .. }
+            | Self::DeleteBody { body } => Some(*body),
+            Self::ExportStep { .. } | Self::ExportStl { .. } => None,
+        }
+    }
+
     /// A fixed name for logs.
     pub fn name(&self) -> &'static str {
         match self {
@@ -89,6 +107,7 @@ impl KernelCommand {
             Self::ResizeBody { .. } => "ResizeBody",
             Self::FilletEdges { .. } => "FilletEdges",
             Self::BooleanOp { .. } => "BooleanOp",
+            Self::DeleteBody { .. } => "DeleteBody",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
         }
@@ -131,11 +150,16 @@ pub enum KernelResult {
         /// A body that was used up in making this one.
         consumed: Option<BodyId>,
     },
+    BodyDeleted {
+        body: BodyId,
+    },
     ExportComplete {
         path: PathBuf,
     },
     /// The command changed nothing.
     KernelError {
+        /// The body it was about.
+        body: Option<BodyId>,
         command: &'static str,
         message: String,
     },

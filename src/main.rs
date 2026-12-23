@@ -10,6 +10,8 @@ mod grid;
 mod kernel;
 mod opening_scene;
 mod redraw;
+mod selection;
+mod shape_maker;
 mod snap;
 mod ui;
 mod units;

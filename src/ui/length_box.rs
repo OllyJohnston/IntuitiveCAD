@@ -23,17 +23,31 @@ pub fn pad_rows(ui: &mut Ui) {
     ui.spacing_mut().button_padding = ROW_PADDING;
 }
 
+/// A number to type or drag, that takes effect as it is typed. Returns a new length in millimetres.
+pub fn live(
+    ui: &mut Ui,
+    shown: f64,
+    limits: (f64, f64),
+    unit: LengthUnit,
+) -> (Response, Option<f64>) {
+    let (number, entered) = number(ui, shown, limits.1, unit, true);
+    // Typing 0.5 starts with 0, which is no length at all.
+    let is_usable = |entered: &Entered| entered.is_new && entered.length >= limits.0;
+    (
+        number,
+        entered.filter(is_usable).map(|entered| entered.length),
+    )
+}
+
 /// Shows a length, closes the list once it has been edited, and returns whatever was entered in its
 /// place. Lengths are in millimetres.
 pub fn show(ui: &mut Ui, shown: f64, most: f64, unit: LengthUnit) -> Option<Entered> {
     ui.horizontal(|ui| {
         ui.add_space(ROW_PADDING.x);
         let name = ui.label("Your own");
-        // Buttons in a list have no outline of their own, but this must look like a box to fill in.
-        let widgets = &mut ui.visuals_mut().widgets;
-        let outline = Stroke::new(1.0, widgets.inactive.fg_stroke.color.gamma_multiply(0.5));
-        widgets.inactive.bg_stroke = outline;
-        let (number, entered) = number(ui, shown, most, unit);
+        outline_boxes(ui);
+        // Until it is finished, 0.5 is still 0.
+        let (number, entered) = number(ui, shown, most, unit, false);
         if number.labelled_by(name.id).lost_focus() {
             ui.close();
         }
@@ -42,7 +56,20 @@ pub fn show(ui: &mut Ui, shown: f64, most: f64, unit: LengthUnit) -> Option<Ente
     .inner
 }
 
-fn number(ui: &mut Ui, shown: f64, most: f64, unit: LengthUnit) -> (Response, Option<Entered>) {
+/// Makes numbers look like boxes to fill in, where nothing else has an outline.
+pub fn outline_boxes(ui: &mut Ui) {
+    let widgets = &mut ui.visuals_mut().widgets;
+    let outline = Stroke::new(1.0, widgets.inactive.fg_stroke.color.gamma_multiply(0.5));
+    widgets.inactive.bg_stroke = outline;
+}
+
+fn number(
+    ui: &mut Ui,
+    shown: f64,
+    most: f64,
+    unit: LengthUnit,
+    is_live: bool,
+) -> (Response, Option<Entered>) {
     let scale = unit.millimetres();
     let mut entered = None;
     let number = DragValue::from_get_set(|number| {
@@ -57,8 +84,7 @@ fn number(ui: &mut Ui, shown: f64, most: f64, unit: LengthUnit) -> (Response, Op
     .clamp_existing_to_range(false)
     .custom_formatter(|value, _| unit.figure(value * scale))
     .suffix(format!(" {}", unit.symbol()))
-    // Until it is finished, 0.5 is still 0.
-    .update_while_editing(false);
+    .update_while_editing(is_live);
     let response = ui.add(number);
     (response, entered)
 }

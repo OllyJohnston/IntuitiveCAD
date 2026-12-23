@@ -1,11 +1,19 @@
 //! Triangle meshes in the layout the GPU consumes.
 
+use std::f64::consts::TAU;
+
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 
 use super::box_edges::Edge;
-use super::picking::{Ray, distance_to_triangle};
-use super::triangle_tree::TriangleTree;
+use super::picking::{Part, Ray};
+use super::round::Round;
+use super::triangle_tree::{Hit, TriangleTree};
+
+/// The cosine of the sharpest turn, 15 degrees, between the short sides that stand in for a curve.
+const SMOOTH_TURN: f32 = 0.966;
+/// How many flat sides stand in for a round one that the kernel has not made.
+const ROD_SIDES: u32 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -29,13 +37,35 @@ impl Vertex {
     };
 }
 
-/// One end of a short straight piece of an edge.
+/// One end of a short straight piece of an edge. The GPU takes both ends at once.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct OutlineVertex {
     pub position: Vec3,
     /// Which edge of the body this belongs to.
     pub edge: u32,
+}
+
+impl OutlineVertex {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 2] = [
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: 0,
+            shader_location: 0,
+        },
+        wgpu::VertexAttribute {
+            format: wgpu::VertexFormat::Float32x3,
+            offset: size_of::<Self>() as wgpu::BufferAddress,
+            shader_location: 1,
+        },
+    ];
+
+    /// One whole piece of an edge for each instance.
+    pub const PIECE_LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: 2 * size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &Self::ATTRIBUTES,
+    };
 }
 
 /// An indexed triangle list with counter-clockwise front faces, and the edges between its faces.
@@ -45,6 +75,8 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     /// The straight edges that stick out, which are the ones to measure.
     pub edges: Vec<Edge>,
+    /// The sides that go all the way round, to measure as well.
+    pub rounds: Vec<Round>,
     /// Every sharp edge, curved ones included, as a list of lines.
     pub outline: Vec<OutlineVertex>,
     /// Empty until the triangles are sorted.
@@ -68,21 +100,117 @@ impl Mesh {
 
     /// How far along the ray it first meets the mesh, from either side.
     pub fn nearest_to(&self, ray: Ray) -> Option<f64> {
-        if self.tree.is_empty() {
-            let hits = self
-                .triangles()
-                .filter_map(|triangle| distance_to_triangle(ray, triangle));
-            return hits.min_by(f64::total_cmp);
-        }
+        self.hit_by(ray).map(|hit| hit.distance)
+    }
+
+    /// How far along the ray it first meets the mesh, from either side, and the face it meets.
+    pub fn face_under(&self, ray: Ray) -> Option<(f64, u32)> {
+        let hit = self.hit_by(ray)?;
+        let [corner, ..] = self.indices.as_chunks::<3>().0[hit.triangle];
+        Some((hit.distance, self.vertices[corner as usize].face))
+    }
+
+    fn hit_by(&self, ray: Ray) -> Option<Hit> {
         let triangles = self.indices.as_chunks().0;
-        self.tree
-            .nearest(ray, |index| corners_of(&self.vertices, &triangles[index]))
+        let corners = |index: usize| corners_of(&self.vertices, &triangles[index]);
+        if self.tree.is_empty() {
+            return Hit::nearest(ray, 0..triangles.len(), corners);
+        }
+        self.tree.nearest(ray, corners)
+    }
+
+    /// The box around the triangles, once they are sorted.
+    pub fn bounds(&self) -> Option<[DVec3; 2]> {
+        self.tree.bounds()
+    }
+
+    /// The short straight pieces of every sharp edge, each with the number of its edge.
+    pub fn pieces(&self) -> impl Iterator<Item = (u32, [DVec3; 2])> {
+        let pieces = self.outline.as_chunks().0;
+        pieces
+            .iter()
+            .map(|[from, to]| (from.edge, [from, to].map(|end| end.position.as_dvec3())))
+    }
+
+    /// The pieces of the edges to light up when a part is selected. A face lights up by itself.
+    pub fn pieces_of(&self, part: Part) -> impl Iterator<Item = [DVec3; 2]> {
+        self.pieces()
+            .filter(move |(edge, _)| match part {
+                Part::Whole => true,
+                Part::Edge(chosen) => *edge == chosen,
+                Part::Face(_) => false,
+            })
+            .map(|(_, ends)| ends)
+    }
+
+    pub fn has(&self, part: Part) -> bool {
+        match part {
+            Part::Whole => true,
+            Part::Face(face) => self.vertices.iter().any(|vertex| vertex.face == face),
+            Part::Edge(edge) => self.outline.iter().any(|end| end.edge == edge),
+        }
     }
 }
 
-/// Bodies made by hand, to test against.
-#[cfg(test)]
+/// Bodies made without the kernel.
 impl Mesh {
+    /// Sweeps a flat outline with no dents, its corners in counter-clockwise order as seen from
+    /// where it is swept to, along a straight line.
+    pub fn prism(outline: &[DVec3], sweep: DVec3, color: Vec3) -> Self {
+        let mut mesh = Self::default();
+        let base: Vec<_> = outline.iter().map(|corner| corner.as_vec3()).collect();
+        let top: Vec<_> = outline
+            .iter()
+            .map(|corner| (corner + sweep).as_vec3())
+            .collect();
+        for (from, to) in (0..base.len()).map(|corner| (corner, (corner + 1) % base.len())) {
+            mesh.push_face(&[base[from], base[to], top[to], top[from]], color);
+        }
+        mesh.push_face(&top, color);
+        let from_below: Vec<_> = base.iter().copied().rev().collect();
+        mesh.push_face(&from_below, color);
+
+        let mut draw = |edge: u32, from: Vec3, to: Vec3| {
+            let ends = [from, to].map(|position| OutlineVertex { position, edge });
+            mesh.outline.extend(ends);
+        };
+        for (corner, number) in (0..base.len()).zip(2..) {
+            let next = (corner + 1) % base.len();
+            let before = (corner + base.len() - 1) % base.len();
+            draw(0, base[corner], base[next]);
+            draw(1, top[corner], top[next]);
+            let arriving = (base[corner] - base[before]).normalize();
+            let leaving = (base[next] - base[corner]).normalize();
+            if arriving.dot(leaving) < SMOOTH_TURN {
+                draw(number, base[corner], top[corner]);
+            }
+        }
+        mesh
+    }
+
+    /// A cylinder between the middles of its two ends, with flat sides that nearly make a round one.
+    pub fn rod(ends: [DVec3; 2], radius: f64, color: Vec3) -> Self {
+        let sweep = ends[1] - ends[0];
+        let axis = sweep.normalize();
+        let u = axis.any_orthonormal_vector();
+        let v = axis.cross(u);
+        let rim: Vec<_> = (0..ROD_SIDES)
+            .map(|side| {
+                let turn = f64::from(side) / f64::from(ROD_SIDES) * TAU;
+                let (sin, cos) = turn.sin_cos();
+                ends[0] + (u * cos + v * sin) * radius
+            })
+            .collect();
+        Self {
+            rounds: vec![Round {
+                ends,
+                radius,
+                is_hole: false,
+            }],
+            ..Self::prism(&rim, sweep, color)
+        }
+    }
+
     /// Adds a flat face with no dents, given its corners in counter-clockwise order seen from the
     /// front.
     pub fn push_face(&mut self, corners: &[Vec3], color: Vec3) {
@@ -101,7 +229,11 @@ impl Mesh {
         self.indices
             .extend((first + 1..last).flat_map(|corner| [first, corner, corner + 1]));
     }
+}
 
+/// Bodies made by hand, to test against.
+#[cfg(test)]
+impl Mesh {
     /// Adds an axis-aligned box spanning `min` to `max`.
     pub fn push_box(&mut self, min: Vec3, max: Vec3, color: Vec3) {
         let corner = |x: bool, y: bool, z: bool| {
@@ -156,6 +288,18 @@ impl Mesh {
         self.edges
             .extend(super::box_edges::edges_of([min.as_dvec3(), max.as_dvec3()]));
     }
+
+    /// The same body with its straight edges outlined.
+    pub fn outlined(mut self) -> Self {
+        let ends = (0..).zip(&self.edges).flat_map(|(edge, line)| {
+            line.ends.map(|end| OutlineVertex {
+                position: end.as_vec3(),
+                edge,
+            })
+        });
+        self.outline = ends.collect();
+        self
+    }
 }
 
 fn corners_of(vertices: &[Vertex], triangle: &[u32; 3]) -> [DVec3; 3] {
@@ -174,6 +318,8 @@ pub fn center_of<'a>(meshes: impl IntoIterator<Item = &'a Mesh>) -> Option<DVec3
 
 #[cfg(test)]
 mod tests {
+    use glam::DVec2;
+
     use super::*;
 
     #[test]
@@ -200,6 +346,33 @@ mod tests {
         let positions = || mesh.vertices.iter().map(|v| v.position);
         assert_eq!(positions().reduce(Vec3::min), Some(min));
         assert_eq!(positions().reduce(Vec3::max), Some(max));
+    }
+
+    #[test]
+    fn a_prism_is_closed_and_only_its_sharp_edges_are_outlined() {
+        let outline_of = |sides: u32| -> Vec<_> {
+            let turns = (0..sides).map(|side| f64::from(side) / f64::from(sides));
+            turns
+                .map(|turn| DVec2::from_angle(turn * std::f64::consts::TAU).extend(0.0) * 10.0)
+                .collect()
+        };
+        for (sides, uprights) in [(4, 4), (64, 0)] {
+            for up in [20.0, -20.0] {
+                let mut outline = outline_of(sides);
+                if up < 0.0 {
+                    outline.reverse();
+                }
+                let mesh = Mesh::prism(&outline, DVec3::Z * up, Vec3::ONE);
+                let volume: f64 = mesh
+                    .triangles()
+                    .map(|[a, b, c]| a.dot(b.cross(c)) / 6.0)
+                    .sum();
+                let area =
+                    f64::from(sides) * 50.0 * (std::f64::consts::TAU / f64::from(sides)).sin();
+                assert!((volume - area * 20.0).abs() < 1e-2, "{volume}");
+                assert_eq!(mesh.pieces().count(), (2 * sides + uprights) as usize);
+            }
+        }
     }
 
     #[test]

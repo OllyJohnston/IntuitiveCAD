@@ -35,6 +35,31 @@ enum Contents {
     },
 }
 
+/// Where a ray first meets some triangles.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    /// How far along the ray.
+    pub distance: f64,
+    /// The place of the triangle among the others.
+    pub triangle: usize,
+}
+
+impl Hit {
+    /// Tries triangles one by one, given the corners of each by its place.
+    pub fn nearest(
+        ray: Ray,
+        triangles: impl Iterator<Item = usize>,
+        corners: impl Fn(usize) -> [DVec3; 3],
+    ) -> Option<Self> {
+        triangles
+            .filter_map(|triangle| {
+                let distance = distance_to_triangle(ray, corners(triangle))?;
+                Some(Self { distance, triangle })
+            })
+            .min_by(|a, b| a.distance.total_cmp(&b.distance))
+    }
+}
+
 impl TriangleTree {
     /// Sorts `triangles` into the order that the tree finds them in.
     pub fn sort<T>(triangles: &mut [T], corners: impl Fn(&T) -> [DVec3; 3]) -> Self {
@@ -47,6 +72,11 @@ impl TriangleTree {
 
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
+    }
+
+    /// The box around every triangle.
+    pub fn bounds(&self) -> Option<[DVec3; 2]> {
+        self.nodes.first().map(|node| node.bounds)
     }
 
     fn divide<T>(
@@ -80,23 +110,23 @@ impl TriangleTree {
         self.divide(after, first + half, corners);
     }
 
-    /// How far along the ray the nearest triangle is, given the corners of each one by its place.
-    pub fn nearest(&self, ray: Ray, corners: impl Fn(usize) -> [DVec3; 3]) -> Option<f64> {
+    /// The nearest triangle along the ray, given the corners of each one by its place.
+    pub fn nearest(&self, ray: Ray, corners: impl Fn(usize) -> [DVec3; 3]) -> Option<Hit> {
         let enters = |index: usize| ray.enters(self.nodes[index].bounds);
-        let mut nearest = f64::INFINITY;
+        let mut nearest: Option<Hit> = None;
         let mut waiting = Vec::new();
         if !self.nodes.is_empty() {
             waiting.extend(enters(0).map(|distance| (distance, 0)));
         }
         while let Some((distance, index)) = waiting.pop() {
-            if distance > nearest {
+            if nearest.is_some_and(|hit| distance > hit.distance) {
                 continue;
             }
             match self.nodes[index].contents {
                 Contents::Triangles { first, count } => {
-                    let hits = (first..first + count)
-                        .filter_map(|triangle| distance_to_triangle(ray, corners(triangle)));
-                    nearest = hits.fold(nearest, f64::min);
+                    let hit = Hit::nearest(ray, first..first + count, &corners);
+                    let nearer = |hit: &Hit| nearest.is_none_or(|old| hit.distance < old.distance);
+                    nearest = hit.filter(nearer).or(nearest);
                 }
                 Contents::Halves { second } => {
                     let mut halves = [index + 1, second].map(|half| Some((enters(half)?, half)));
@@ -110,7 +140,7 @@ impl TriangleTree {
                 }
             }
         }
-        nearest.is_finite().then_some(nearest)
+        nearest
     }
 }
 
@@ -175,11 +205,10 @@ mod tests {
                     .iter()
                     .filter_map(|t| distance_to_triangle(ray, *t));
                 let expected = tried.min_by(f64::total_cmp);
-                assert_eq!(
-                    tree.nearest(ray, |index| triangles[index]),
-                    expected,
-                    "{ray:?}"
-                );
+                let hit = tree.nearest(ray, |index| triangles[index]);
+                assert_eq!(hit.map(|hit| hit.distance), expected, "{ray:?}");
+                let again = hit.and_then(|hit| distance_to_triangle(ray, triangles[hit.triangle]));
+                assert_eq!(again, expected, "a different triangle: {ray:?}");
                 hits += usize::from(expected.is_some());
             }
             assert!(hits > 0);

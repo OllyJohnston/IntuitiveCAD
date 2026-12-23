@@ -1,11 +1,14 @@
 //! Draws shaded solids into a multisampled target and resolves them to the window.
 
-use glam::Mat4;
+use bytemuck::{Pod, Zeroable};
+use glam::{DVec2, Mat4, Vec2};
 use wgpu::util::DeviceExt;
 
+use super::camera::Camera;
 use super::guide_renderer::GuideRenderer;
-use super::guides::Guides;
-use super::mesh::{Mesh, Vertex};
+use super::guides::{self, Guides};
+use super::mesh::{Mesh, OutlineVertex, Vertex};
+use super::picking::Part;
 use super::targets::{DEPTH_FORMAT, RenderTargets, SAMPLE_COUNT};
 
 /// Neutral dark backdrop, in linear light.
@@ -18,12 +21,24 @@ const BACKGROUND: wgpu::Color = wgpu::Color {
 
 /// Reversed-Z: the far plane is 0 and nearer surfaces have greater depth.
 const FAR_DEPTH: f32 = 0.0;
+/// Of the strip that each piece of an outline is widened to.
+const PIECE_CORNERS: u32 = 4;
+
+/// How far outlines are drawn towards the camera, as a share of how far guides are, which must win
+/// over them.
+const OUTLINE_LIFT: f64 = 0.6;
+/// How strongly a body that is selected as a whole takes on the accent colour.
+const BODY_TINT: f32 = 0.45;
+/// How solid a body looks before it is put in place.
+const PREVIEW_OPACITY: f32 = 0.45;
 
 /// A mesh resident in GPU memory.
 pub struct GpuMesh {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
+    outline: wgpu::Buffer,
+    piece_count: u32,
 }
 
 impl GpuMesh {
@@ -47,61 +62,194 @@ impl GpuMesh {
                 wgpu::BufferUsages::INDEX,
             ),
             index_count: mesh.indices.len() as u32,
+            outline: buffer(
+                "mesh outline",
+                bytemuck::cast_slice(&mesh.outline),
+                wgpu::BufferUsages::VERTEX,
+            ),
+            piece_count: mesh.outline.len() as u32 / 2,
+        }
+    }
+}
+
+impl GpuMesh {
+    /// Draws the triangles, given the place of the body's look among all the others.
+    fn draw_faces(&self, pass: &mut wgpu::RenderPass<'_>, look: u32) {
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
+        pass.draw_indexed(0..self.index_count, 0, look..look + 1);
+    }
+}
+
+/// How to look at the scene.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct View {
+    projection: Mat4,
+    /// The size of a pixel in normalised device coordinates.
+    pixel: Vec2,
+    outline_lift: f32,
+    /// The GPU wants whole rows of four.
+    padding: f32,
+}
+
+impl View {
+    pub fn new(camera: &Camera, viewport: DVec2) -> Self {
+        Self {
+            projection: camera.view_projection(viewport),
+            pixel: (2.0 / viewport).as_vec2(),
+            outline_lift: (guides::lift(camera) * OUTLINE_LIFT) as f32,
+            padding: 0.0,
+        }
+    }
+}
+
+/// Everything there is to draw.
+pub struct Scene<'a> {
+    pub bodies: &'a [GpuMesh],
+    /// The place of a body among them, and which part of it to light up.
+    pub selected: Option<(usize, Part)>,
+    /// A body not put in place yet, which is see-through.
+    pub preview: Option<&'a GpuMesh>,
+    pub guides: &'a Guides,
+}
+
+/// What sets a whole body apart from the others.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+struct Look {
+    lit_face: u32,
+    tint: f32,
+    opacity: f32,
+}
+
+impl Look {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![4 => Uint32, 5 => Float32x2];
+
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &Self::ATTRIBUTES,
+    };
+
+    const PLAIN: Self = Self {
+        lit_face: u32::MAX,
+        tint: 0.0,
+        opacity: 1.0,
+    };
+    const PREVIEW: Self = Self {
+        opacity: PREVIEW_OPACITY,
+        tint: 1.0,
+        ..Self::PLAIN
+    };
+
+    fn lit(part: Part) -> Self {
+        match part {
+            Part::Whole => Self {
+                tint: BODY_TINT,
+                ..Self::PLAIN
+            },
+            Part::Face(lit_face) => Self {
+                lit_face,
+                ..Self::PLAIN
+            },
+            // Lines are lit by the guides.
+            Part::Edge(_) => Self::PLAIN,
         }
     }
 }
 
 pub struct SceneRenderer {
-    pipeline: wgpu::RenderPipeline,
-    view_projection: wgpu::Buffer,
+    device: wgpu::Device,
+    solids: wgpu::RenderPipeline,
+    previews: wgpu::RenderPipeline,
+    outlines: wgpu::RenderPipeline,
+    view: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// One for each body, and then one for the preview.
+    looks: wgpu::Buffer,
     guides: GuideRenderer,
 }
 
 impl SceneRenderer {
     /// `color_format` must be an sRGB format so lighting and MSAA resolve happen in linear light.
     pub fn new(device: &wgpu::Device, color_format: wgpu::TextureFormat) -> Self {
-        let view_projection = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("view projection"),
-            size: size_of::<Mat4>() as wgpu::BufferAddress,
+        let view = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("view"),
+            size: size_of::<View>() as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let pipeline = create_pipeline(device, color_format);
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene"),
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
+            entries: &[wgpu::BindGroupLayoutEntry {
                 binding: 0,
-                resource: view_projection.as_entire_binding(),
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
             }],
         });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: view.as_entire_binding(),
+            }],
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
+        let outline_shader = device.create_shader_module(wgpu::include_wgsl!("outline.wgsl"));
+        let bodies = PipelineParts {
+            device,
+            layout: &layout,
+            color_format,
+            shader: &shader,
+            buffers: &[Some(Vertex::LAYOUT), Some(Look::LAYOUT)],
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+        };
+        let outlines = PipelineParts {
+            shader: &outline_shader,
+            buffers: &[Some(OutlineVertex::PIECE_LAYOUT)],
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            ..bodies
+        };
         Self {
-            pipeline,
-            view_projection,
+            device: device.clone(),
+            solids: bodies.pipeline("solids", true),
+            previews: bodies.pipeline("previews", false),
+            outlines: outlines.pipeline("outlines", true),
+            view,
             bind_group,
+            looks: look_buffer(device, 1),
             guides: GuideRenderer::new(device, color_format),
         }
     }
 
-    pub fn set_view_projection(&self, queue: &wgpu::Queue, view_projection: Mat4) {
-        queue.write_buffer(
-            &self.view_projection,
-            0,
-            bytemuck::bytes_of(&view_projection),
-        );
+    pub fn set_view(&self, queue: &wgpu::Queue, view: View) {
+        queue.write_buffer(&self.view, 0, bytemuck::bytes_of(&view));
     }
 
-    /// Clears the targets, draws every mesh and then the guides over them, and resolves the result into `resolve_to`.
+    /// Clears the targets, draws every body and then the guides over them, and resolves the result into `resolve_to`.
     pub fn draw(
         &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         targets: &RenderTargets,
         resolve_to: &wgpu::TextureView,
-        meshes: &[GpuMesh],
-        guides: &Guides,
+        scene: &Scene<'_>,
     ) {
+        self.set_looks(queue, scene);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -123,61 +271,111 @@ impl SceneRenderer {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
-        for mesh in meshes {
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-            pass.draw_indexed(0..mesh.index_count, 0, 0..1);
+        pass.set_vertex_buffer(1, self.looks.slice(..));
+        pass.set_pipeline(&self.solids);
+        for (look, body) in (0..).zip(scene.bodies) {
+            body.draw_faces(&mut pass, look);
         }
-        self.guides.draw(queue, &mut pass, guides);
+        pass.set_pipeline(&self.outlines);
+        for body in scene.bodies.iter().filter(|body| body.piece_count > 0) {
+            pass.set_vertex_buffer(0, body.outline.slice(..));
+            pass.draw(0..PIECE_CORNERS, 0..body.piece_count);
+        }
+        self.guides.draw_planes(queue, &mut pass, scene.guides);
+        if let Some(preview) = scene.preview {
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_vertex_buffer(1, self.looks.slice(..));
+            pass.set_pipeline(&self.previews);
+            preview.draw_faces(&mut pass, scene.bodies.len() as u32);
+        }
+        self.guides.draw_lines(queue, &mut pass, scene.guides);
+    }
+
+    fn set_looks(&mut self, queue: &wgpu::Queue, scene: &Scene<'_>) {
+        let mut looks = vec![Look::PLAIN; scene.bodies.len()];
+        if let Some((body, part)) = scene.selected {
+            looks[body] = Look::lit(part);
+        }
+        looks.push(Look::PREVIEW);
+        let bytes: &[u8] = bytemuck::cast_slice(&looks);
+        if self.looks.size() < bytes.len() as wgpu::BufferAddress {
+            self.looks = look_buffer(&self.device, looks.len().next_power_of_two());
+        }
+        queue.write_buffer(&self.looks, 0, bytes);
     }
 }
 
-fn create_pipeline(
-    device: &wgpu::Device,
-    color_format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    let shader = device.create_shader_module(wgpu::include_wgsl!("scene.wgsl"));
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("solids"),
-        layout: None,
-        vertex: wgpu::VertexState {
-            module: &shader,
-            entry_point: Some("vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[Some(Vertex::LAYOUT)],
-        },
-        primitive: wgpu::PrimitiveState {
-            cull_mode: Some(wgpu::Face::Back),
-            ..Default::default()
-        },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(wgpu::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: wgpu::MultisampleState {
-            count: SAMPLE_COUNT,
-            ..Default::default()
-        },
-        fragment: Some(wgpu::FragmentState {
-            module: &shader,
-            entry_point: Some("fs_main"),
-            compilation_options: Default::default(),
-            targets: &[Some(color_format.into())],
-        }),
-        multiview_mask: None,
-        cache: None,
+fn look_buffer(device: &wgpu::Device, count: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("looks"),
+        size: (count * size_of::<Look>()) as wgpu::BufferAddress,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
     })
+}
+
+/// What the pipelines for drawing bodies are put together from.
+#[derive(Clone, Copy)]
+struct PipelineParts<'a> {
+    device: &'a wgpu::Device,
+    layout: &'a wgpu::BindGroupLayout,
+    color_format: wgpu::TextureFormat,
+    shader: &'a wgpu::ShaderModule,
+    buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    primitive: wgpu::PrimitiveState,
+}
+
+impl PipelineParts<'_> {
+    /// Whatever is not solid lets what is behind it show through.
+    fn pipeline(&self, label: &str, is_solid: bool) -> wgpu::RenderPipeline {
+        let layout = self
+            .device
+            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(self.layout)],
+                ..Default::default()
+            });
+        self.device
+            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: self.shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: self.buffers,
+                },
+                primitive: self.primitive,
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(is_solid),
+                    depth_compare: Some(wgpu::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: wgpu::MultisampleState {
+                    count: SAMPLE_COUNT,
+                    ..Default::default()
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: self.shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: self.color_format,
+                        blend: (!is_solid).then_some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+    }
 }
 
 #[cfg(test)]
 pub mod test_support {
-    use glam::DVec2;
-
     use super::super::targets::TargetSize;
     use super::*;
     use crate::gpu::Gpu;
@@ -221,14 +419,21 @@ pub mod test_support {
     }
 
     /// Draws one frame offscreen.
-    pub fn render(
-        view_projection: Mat4,
+    pub fn render(camera: &Camera, viewport: DVec2, bodies: &[Mesh], guides: &Guides) -> Image {
+        render_scene(camera, viewport, bodies, None, None, guides)
+    }
+
+    /// Draws one frame offscreen, with part of a body lit up and another body not yet in place.
+    pub fn render_scene(
+        camera: &Camera,
         viewport: DVec2,
         bodies: &[Mesh],
+        selected: Option<(usize, Part)>,
+        preview: Option<&Mesh>,
         guides: &Guides,
     ) -> Image {
         let gpu = Gpu::headless();
-        let draw = |bodies: &[Mesh], guides: &Guides| {
+        let draw = |bodies: &[Mesh], selected, preview: Option<&Mesh>, guides: &Guides| {
             let size =
                 TargetSize::new(viewport.x as u32, viewport.y as u32, 8192).expect("non-zero size");
             let color = resolve_texture(&gpu, size);
@@ -244,14 +449,21 @@ pub mod test_support {
                 .map(|body| GpuMesh::upload(&gpu.device, body))
                 .collect();
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            renderer.set_view_projection(&gpu.queue, view_projection);
-            renderer.draw(&gpu.queue, &mut encoder, &targets, &view, &meshes, guides);
+            renderer.set_view(&gpu.queue, View::new(camera, viewport));
+            let preview = preview.map(|body| GpuMesh::upload(&gpu.device, body));
+            let scene = Scene {
+                bodies: &meshes,
+                selected,
+                preview: preview.as_ref(),
+                guides,
+            };
+            renderer.draw(&gpu.queue, &mut encoder, &targets, &view, &scene);
             gpu.queue.submit([encoder.finish()]);
             read_pixels(&gpu, &color, size)
         };
-        let empty = draw(&[], &Guides::default())[0];
+        let empty = draw(&[], None, None, &Guides::default())[0];
         Image {
-            pixels: draw(bodies, guides),
+            pixels: draw(bodies, selected, preview, guides),
             width: viewport.x as i32,
             height: viewport.y as i32,
             background: [empty[0], empty[1], empty[2]].map(i32::from),
@@ -261,9 +473,12 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
+    use std::slice;
+
+    use glam::{DVec3, Vec3};
 
     use super::super::targets::TargetSize;
+    use super::test_support::{Image, render_scene};
     use super::*;
     use crate::gpu::Gpu;
     use crate::gpu::test_support::{read_pixels, resolve_texture};
@@ -304,14 +519,24 @@ mod tests {
             .collect();
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        renderer.set_view_projection(&gpu.queue, Mat4::IDENTITY);
+        let flat = View {
+            projection: Mat4::IDENTITY,
+            pixel: Vec2::splat(2.0 / SIZE as f32),
+            outline_lift: 0.0,
+            padding: 0.0,
+        };
+        renderer.set_view(&gpu.queue, flat);
         renderer.draw(
             &gpu.queue,
             &mut encoder,
             &targets,
             &scene_view,
-            &uploaded,
-            &Guides::default(),
+            &Scene {
+                bodies: &uploaded,
+                selected: None,
+                preview: None,
+                guides: &Guides::default(),
+            },
         );
         if let Some(fill) = overlay {
             let ctx = egui::Context::default();
@@ -344,6 +569,159 @@ mod tests {
 
     fn is_green([r, g, _, _]: [u8; 4]) -> bool {
         g > 60 && r < 20
+    }
+
+    const VIEWPORT: DVec2 = DVec2::new(512.0, 320.0);
+
+    fn block() -> Mesh {
+        let mut mesh = Mesh::default();
+        mesh.push_box(Vec3::ZERO, Vec3::splat(20.0), Vec3::splat(0.4));
+        mesh.outlined()
+    }
+
+    fn front_right(distance: f64) -> Camera {
+        let middle = DVec3::splat(10.0);
+        let towards = DVec3::new(0.6, -0.7, 0.5).normalize();
+        Camera::looking_at(middle, middle + towards * distance)
+    }
+
+    fn shot(camera: &Camera, selected: Option<Part>, preview: Option<&Mesh>) -> Image {
+        let selected = selected.map(|part| (0, part));
+        let mut bodies = vec![block()];
+        if preview.is_some() {
+            bodies.clear();
+        }
+        let guides = Guides::default();
+        render_scene(camera, VIEWPORT, &bodies, selected, preview, &guides)
+    }
+
+    fn pixel_at(camera: &Camera, point: [f64; 3]) -> DVec2 {
+        let point = DVec3::from(point);
+        camera.pixel_of(point, VIEWPORT).expect("in view")
+    }
+
+    fn is_dark([r, g, b]: [i32; 3]) -> bool {
+        r.max(g).max(b) < 40
+    }
+
+    fn is_orange([r, g, b]: [i32; 3]) -> bool {
+        r > g + 40 && g > b + 15
+    }
+
+    #[test]
+    fn edges_are_thin_and_dark_however_near_they_are() {
+        for distance in [45.0, 70.0, 130.0] {
+            let camera = front_right(distance);
+            let image = shot(&camera, None, None);
+            // Between two faces in sight, so that both sides of the line are pale.
+            for middle in [[20.0, 0.0, 10.0], [10.0, 0.0, 20.0], [20.0, 10.0, 20.0]] {
+                let pixel = pixel_at(&camera, middle);
+                assert!(
+                    is_dark(image.at(pixel)),
+                    "{distance}: {:?}",
+                    image.at(pixel)
+                );
+                for aside in [[3.0, 3.0], [-3.0, -3.0]] {
+                    let beside = image.at(pixel + DVec2::from(aside));
+                    assert!(!is_dark(beside), "{distance}: {beside:?}");
+                }
+            }
+            // An edge at the back, seen through the middle of the front.
+            let hidden = image.at(pixel_at(&camera, [0.0, 20.0, 8.0]));
+            assert!(!is_dark(hidden), "{distance}: {hidden:?}");
+        }
+    }
+
+    #[test]
+    fn an_edge_that_runs_past_the_camera_is_drawn_where_it_is() {
+        let mut beam = Mesh::default();
+        let (min, max) = (Vec3::new(-5.0, -500.0, -10.0), Vec3::new(5.0, 500.0, 0.0));
+        beam.push_box(min, max, Vec3::splat(0.4));
+        let camera = Camera::looking_at(DVec3::new(0.0, 60.0, 0.0), DVec3::new(0.0, 0.0, 30.0));
+        let guides = Guides::default();
+        let render_beam = |beam: &Mesh| {
+            render_scene(
+                &camera,
+                VIEWPORT,
+                slice::from_ref(beam),
+                None,
+                None,
+                &guides,
+            )
+        };
+        let bare = render_beam(&beam);
+        let image = render_beam(&beam.outlined());
+        for y in [35.0, 50.0, 80.0] {
+            let pixel = pixel_at(&camera, [5.0, y, 0.0]);
+            // The line is darker than either the beam or the background.
+            let has_line = |image: &Image| {
+                let mut across = [-1.0, 0.0, 1.0]
+                    .iter()
+                    .map(|x| image.at(pixel + DVec2::X * *x)[0]);
+                across.any(|red| red < 25)
+            };
+            assert!(!has_line(&bare), "{y}");
+            assert!(has_line(&image), "{y}");
+        }
+        let middle = image.at(pixel_at(&camera, [0.0, 50.0, 0.0]));
+        assert!(!is_dark(middle), "{middle:?}");
+    }
+
+    #[test]
+    fn a_lit_edge_covers_its_dark_outline_from_end_to_end() {
+        let block = block().outlined();
+        let camera = front_right(70.0);
+        let mut guides = Guides::default();
+        guides.light(&camera, VIEWPORT, block.pieces_of(Part::Whole));
+        let bodies = slice::from_ref(&block);
+        let image = render_scene(&camera, VIEWPORT, bodies, None, None, &guides);
+        // Two that run away from the camera, one either way, from their near ends to their far ones.
+        for far in [[0.0, 0.0, 20.0], [20.0, 20.0, 20.0]].map(DVec3::from) {
+            let near = DVec3::new(20.0, 0.0, 20.0);
+            for step in 2..=38 {
+                let pixel = pixel_at(&camera, near.lerp(far, f64::from(step) / 40.0).to_array());
+                assert!(
+                    is_orange(image.at(pixel)),
+                    "{far} at {step}: {:?}",
+                    image.at(pixel)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_face_that_is_selected_turns_orange() {
+        let camera = front_right(70.0);
+        // The one that looks towards the front.
+        let image = shot(&camera, Some(Part::Face(3)), None);
+        let front = image.at(pixel_at(&camera, [10.0, 0.0, 10.0]));
+        assert!(is_orange(front), "{front:?}");
+        for other in [[20.0, 10.0, 10.0], [10.0, 10.0, 20.0]] {
+            let other = image.at(pixel_at(&camera, other));
+            assert!(!is_orange(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_selected_as_a_whole_turns_orange_all_over() {
+        let camera = front_right(70.0);
+        let image = shot(&camera, Some(Part::Whole), None);
+        for face in [[10.0, 0.0, 10.0], [20.0, 10.0, 10.0], [10.0, 10.0, 20.0]] {
+            let face = image.at(pixel_at(&camera, face));
+            assert!(is_orange(face), "{face:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_not_yet_in_place_is_see_through() {
+        let camera = front_right(70.0);
+        let front = pixel_at(&camera, [10.0, 0.0, 10.0]);
+        let preview = shot(&camera, None, Some(&block()));
+        let solid = shot(&camera, Some(Part::Face(3)), None);
+        assert!(is_orange(preview.at(front)));
+        let strength = |image: &Image| image.contrast(image.at(front));
+        assert!(strength(&preview) > 40);
+        assert!(strength(&preview) < strength(&solid) - 20);
     }
 
     #[test]

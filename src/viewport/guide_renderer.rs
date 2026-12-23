@@ -28,8 +28,21 @@ impl GuideRenderer {
         }
     }
 
-    pub fn draw(&mut self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, guides: &Guides) {
+    pub fn draw_planes(
+        &mut self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        guides: &Guides,
+    ) {
         self.planes.draw(queue, pass, &guides.planes);
+    }
+
+    pub fn draw_lines(
+        &mut self,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        guides: &Guides,
+    ) {
         self.lines.draw(queue, pass, &guides.lines);
     }
 }

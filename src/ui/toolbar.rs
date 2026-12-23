@@ -1,17 +1,20 @@
 //! Toolbar along the bottom, for the tools and switches used while working.
 
 use egui::{
-    Align2, Atom, Button, CornerRadius, Event, Key, Modifiers, Popup, PopupCloseBehavior, Rect,
-    RectAlign, Response, RichText, Sense, Ui, Vec2,
+    Align2, Atom, Button, CornerRadius, Key, Popup, PopupCloseBehavior, Rect, RectAlign, Response,
+    RichText, Sense, Ui, Vec2,
 };
 
 use super::icons::{Accent, Icon};
 use super::tool_button::{self, Hint, Tool, icon_list, switch, text_list};
-use super::{BACKDROP, length_box, owns_keyboard};
+use super::{BACKDROP, is_pressed, length_box};
+use crate::shape_maker::ShapeKind;
 use crate::snap::{STEP_LIMITS, Snap, Step};
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
 
+const BOX_KEY: Key = Key::B;
+const CYLINDER_KEY: Key = Key::C;
 const LOCK_KEY: Key = Key::L;
 const SNAP_KEY: Key = Key::N;
 const SIZES_KEY: Key = Key::M;
@@ -26,6 +29,8 @@ const PLANE_LIST_WIDTH: f32 = 170.0;
 /// Everything that can be chosen on the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tools {
+    /// The shape being added, if one is.
+    pub shape: Option<ShapeKind>,
     /// The plane to stay on however the view turns. Without one, the plane follows the view.
     pub locked_plane: Option<WorkPlane>,
     pub snap: Snap,
@@ -36,6 +41,7 @@ pub struct Tools {
 impl Default for Tools {
     fn default() -> Self {
         Self {
+            shape: None,
             locked_plane: None,
             snap: Snap::default(),
             stay_above_floor: false,
@@ -45,6 +51,10 @@ impl Default for Tools {
 }
 
 impl Tools {
+    fn toggle_shape(&mut self, kind: ShapeKind) {
+        self.shape = (self.shape != Some(kind)).then_some(kind);
+    }
+
     fn toggle_lock(&mut self, followed: WorkPlane) {
         self.locked_plane = match self.locked_plane {
             Some(_) => None,
@@ -60,6 +70,14 @@ pub fn toolbar_id() -> egui::Id {
 /// Draws the toolbar, applies any changes made with it, and returns the space it takes up.
 /// `followed` is the plane that suits the view, for when none is locked.
 pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: LengthUnit) -> Rect {
+    for (key, kind) in [
+        (BOX_KEY, ShapeKind::Box),
+        (CYLINDER_KEY, ShapeKind::Cylinder),
+    ] {
+        if is_pressed(ctx, key) {
+            tools.toggle_shape(kind);
+        }
+    }
     if is_pressed(ctx, LOCK_KEY) {
         tools.toggle_lock(followed);
     }
@@ -84,6 +102,8 @@ pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: L
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SPACING;
+                        shape_tools(ui, tools);
+                        divider(ui);
                         plane_tools(ui, tools, followed);
                         divider(ui);
                         snap_tools(ui, &mut tools.snap, unit);
@@ -102,6 +122,28 @@ fn divider(ui: &mut Ui) {
     let line = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter()
         .vline(rect.center().x, rect.shrink(6.0).y_range(), line);
+}
+
+fn shape_tools(ui: &mut Ui, tools: &mut Tools) {
+    let boxes = Hint {
+        name: "Box",
+        key: Some("B"),
+        purpose: "Adds a box to the work plane.",
+    };
+    let cylinders = Hint {
+        name: "Cylinder",
+        key: Some("C"),
+        purpose: "Adds a cylinder to the work plane.",
+    };
+    for (kind, icon, hint) in [
+        (ShapeKind::Box, Icon::Box, boxes),
+        (ShapeKind::Cylinder, Icon::Cylinder, cylinders),
+    ] {
+        let is_on = tools.shape == Some(kind);
+        if switch(ui, Tool::Shape(kind), icon, is_on, &hint).clicked() {
+            tools.toggle_shape(kind);
+        }
+    }
 }
 
 fn plane_tools(ui: &mut Ui, tools: &mut Tools, followed: WorkPlane) {
@@ -233,27 +275,13 @@ fn step_rows(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
     }
 }
 
-/// Whether a key went down an odd number of times, not counting repeats from holding it, key
-/// combinations or typing.
-fn is_pressed(ctx: &egui::Context, wanted: Key) -> bool {
-    let is_press = |event: &&Event| {
-        matches!(
-            event,
-            Event::Key { key, pressed: true, repeat: false, modifiers: Modifiers::NONE, .. }
-                if *key == wanted
-        )
-    };
-    let presses = ctx.input(|input| input.events.iter().filter(is_press).count());
-    presses % 2 == 1 && !owns_keyboard(ctx)
-}
-
 #[cfg(test)]
 mod tests {
-    use egui::{Shape, vec2};
+    use egui::{Event, Modifiers, Shape, vec2};
 
     use super::*;
     use crate::ui::test_support::{Screen, key_event};
-    use crate::ui::{owns_pointer, to_color};
+    use crate::ui::{owns_keyboard, owns_pointer, to_color};
 
     /// A toolbar on a screen of its own, in a view that suits the front plane.
     struct Rig {

@@ -60,7 +60,10 @@ impl<G> Bodies<G> {
                 self.insert(body, *mesh, contact, upload);
             }
             KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
-            KernelResult::KernelError { command, message } => {
+            KernelResult::BodyDeleted { body } => self.remove(body),
+            KernelResult::KernelError {
+                command, message, ..
+            } => {
                 log::warn!(command, message; "Kernel command failed");
             }
         }
@@ -164,10 +167,21 @@ mod tests {
     }
 
     #[test]
+    fn a_deleted_body_goes() {
+        let bodies = bodies([
+            update(1, 10.0, None),
+            update(2, 20.0, None),
+            KernelResult::BodyDeleted { body: BodyId(1) },
+        ]);
+        assert_eq!(listed(&bodies), [(2, 20.0)]);
+    }
+
+    #[test]
     fn a_failure_changes_nothing() {
         let bodies = bodies([
             update(1, 10.0, None),
             KernelResult::KernelError {
+                body: Some(BodyId(1)),
                 command: "ExtrudeFace",
                 message: "That face is no longer there.".into(),
             },

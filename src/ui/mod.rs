@@ -7,6 +7,7 @@ mod icons;
 mod length_box;
 pub mod marker;
 pub mod painter;
+pub mod shape_strip;
 pub mod size_labels;
 pub mod stats_readout;
 #[cfg(test)]
@@ -15,6 +16,7 @@ mod tool_button;
 pub mod toolbar;
 pub mod workspace_panel;
 
+use egui::{Event, Key, Modifiers};
 use glam::DVec2;
 
 /// Between the panels and the sides of the window, in points.
@@ -73,9 +75,28 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
     ctx.text_edit_focused()
 }
 
+/// Whether a key went down an odd number of times, not counting repeats from holding it, key
+/// combinations or typing.
+pub fn is_pressed(ctx: &egui::Context, wanted: Key) -> bool {
+    let is_press = |event: &&Event| {
+        matches!(
+            event,
+            Event::Key { key, pressed: true, repeat: false, modifiers: Modifiers::NONE, .. }
+                if *key == wanted
+        )
+    };
+    let presses = ctx.input(|input| input.events.iter().filter(is_press).count());
+    presses % 2 == 1 && !owns_keyboard(ctx)
+}
+
+/// Takes a press of Escape, so that it does only one thing.
+pub fn take_escape(ctx: &egui::Context) -> bool {
+    ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+}
+
 #[cfg(test)]
 mod tests {
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
+    use egui::{PointerButton, Pos2, RawInput, Rect, Vec2};
 
     use glam::DVec3;
 
@@ -197,6 +218,11 @@ mod tests {
         );
         let contacts = [FloorContact::of(&mesh).expect("not empty")];
         let bodies = [mesh];
+        let rod = [Mesh::rod(
+            [DVec3::ZERO, DVec3::Z * 76.2],
+            25.4,
+            glam::Vec3::ONE,
+        )];
         let mut workspace = Workspace::default();
         let mut tools = Tools::default();
         let mut screen = Screen::new(Vec2::new(1280.0, 800.0));
@@ -252,8 +278,11 @@ mod tests {
                     ctx, &camera, viewport, &bodies, &contacts, &workspace, space,
                 );
                 sizes.draw(ctx);
+                size_labels::SizeLabels::place(ctx, &camera, viewport, &rod, 0, unit, room)
+                    .draw(ctx);
             });
-            for expected in lengths.into_iter().chain(others) {
+            let across = format!("Ø {}", lengths[0]);
+            for expected in lengths.into_iter().chain(others).chain([&*across]) {
                 assert!(screen.shows(expected), "{expected}: {:?}", screen.words);
             }
             let symbols = LengthUnit::ALL.map(LengthUnit::symbol);

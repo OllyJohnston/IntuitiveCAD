@@ -3,13 +3,16 @@
 use glam::{DVec3, Vec3};
 
 use crate::kernel::protocol::{BodyId, Boolean, KernelCommand};
+use crate::shape_maker::PLAIN_COLOR;
 
-const GREY: Vec3 = Vec3::new(0.38, 0.40, 0.44);
 const BLUE: Vec3 = Vec3::new(0.33, 0.42, 0.55);
-const ORANGE: Vec3 = Vec3::new(0.80, 0.32, 0.08);
+/// Nothing like the orange of what is selected.
+const VIOLET: Vec3 = Vec3::new(0.30, 0.22, 0.52);
 
 const JOINED: BodyId = BodyId(0);
 const UPRIGHT: BodyId = BodyId(1);
+/// The first number that none of these bodies has.
+pub const NEXT_BODY: BodyId = BodyId(6);
 
 /// One body of two parts on the floor, three blocks around it that are not quite, and a ramp that
 /// is.
@@ -18,7 +21,7 @@ pub fn commands() -> Vec<KernelCommand> {
         body: BodyId(body),
         min: DVec3::new(x, y, bottom),
         size: DVec3::new(30.0, 30.0, 20.0),
-        color: GREY,
+        color: PLAIN_COLOR,
     };
     vec![
         KernelCommand::CreateBox {
@@ -31,7 +34,7 @@ pub fn commands() -> Vec<KernelCommand> {
             body: UPRIGHT,
             min: DVec3::new(-10.0, -40.0, 10.0),
             size: DVec3::new(20.0, 80.0, 40.0),
-            color: ORANGE,
+            color: VIOLET,
         },
         KernelCommand::BooleanOp {
             body: JOINED,
@@ -48,7 +51,7 @@ pub fn commands() -> Vec<KernelCommand> {
                 .map(|[y, z]| DVec3::new(-90.0, y, z))
                 .into(),
             sweep: DVec3::X * 20.0,
-            color: GREY,
+            color: PLAIN_COLOR,
         },
     ]
 }
@@ -76,6 +79,12 @@ mod tests {
     /// To the nearest tenth of a micrometre, so that it can be compared.
     fn rounded(point: DVec3) -> [i64; 3] {
         (point * 1e4).round().as_i64vec3().to_array()
+    }
+
+    #[test]
+    fn the_next_number_is_not_taken() {
+        let taken = commands().into_iter().filter_map(|command| command.body());
+        assert!(taken.into_iter().all(|BodyId(body)| body < NEXT_BODY.0));
     }
 
     #[test]

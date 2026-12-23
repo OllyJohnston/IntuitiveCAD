@@ -1,11 +1,12 @@
 //! Turns exact solids into the triangles and lines that the GPU draws.
 
-use cadrum::{Edge, Error, Solid, Tessellation};
+use cadrum::{Edge, Error, Face, Solid, Surface, SurfaceKind, Tessellation};
 use glam::{DVec3, Vec3};
 
 use super::shape::Shape;
 use crate::viewport::box_edges;
 use crate::viewport::mesh::{Mesh, OutlineVertex, Vertex};
+use crate::viewport::round::Round;
 
 /// Fine enough for curves to look round close up. Lines and triangles must share it, or the edges
 /// of a round face would not lie on it.
@@ -28,6 +29,7 @@ pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
     let mut mesh = Mesh::default();
     add_faces(&mut mesh, shape)?;
     add_edges(&mut mesh, shape);
+    mesh.rounds = shape.solid.iter_face().filter_map(round_of).collect();
     mesh.sort_triangles();
     Ok(mesh)
 }
@@ -90,6 +92,44 @@ fn add_edges(mesh: &mut Mesh, shape: &Shape) {
             mesh.edges.push(box_edges::Edge { ends, faces });
         }
     }
+}
+
+/// The round side that a face is, if it goes all the way round between two level rims.
+fn round_of(face: &Face) -> Option<Round> {
+    let Surface {
+        origin,
+        axis_z: axis,
+        kind: SurfaceKind::Cylinder { radius },
+        ..
+    } = face.surface()?
+    else {
+        return None;
+    };
+    let rims: Vec<_> = face
+        .iter_edge()
+        .filter_map(|edge| rim_height(edge, origin, axis))
+        .collect();
+    let low = rims.iter().copied().reduce(f64::min)?;
+    let high = rims.iter().copied().reduce(f64::max)?;
+    if high - low < STRAIGHT {
+        return None;
+    }
+    let point = face.iter_edge().next()?.start_point();
+    let outwards = (point - origin).reject_from_normalized(axis);
+    Some(Round {
+        ends: [low, high].map(|height| origin + axis * height),
+        radius,
+        is_hole: face.project(point).1.dot(outwards) < 0.0,
+    })
+}
+
+/// How far along an axis an edge is, if it goes all the way round it in a level circle.
+fn rim_height(edge: &Edge, origin: DVec3, axis: DVec3) -> Option<f64> {
+    let points = edge.approximation_segments(DETAIL);
+    let (first, last) = points.first().zip(points.last())?;
+    let height = |point: &DVec3| (point - origin).dot(axis);
+    let is_level = |point| (height(point) - height(first)).abs() < STRAIGHT;
+    (first.distance(*last) < STRAIGHT && points.iter().all(is_level)).then(|| height(first))
 }
 
 /// A point on the edge itself, about halfway along.
@@ -318,6 +358,39 @@ mod tests {
             // Short enough to look round.
             assert!(from.position.distance(to.position) < 1.1);
         }
+    }
+
+    #[test]
+    fn round_sides_and_holes_are_known_exactly() {
+        let base = DVec3::new(1.0, 2.0, 3.0);
+        let along = DVec3::new(3.0, 4.0, 12.0);
+        let tilted = Shape::cylinder(base, along, 2.5, GREY).expect("a good rod");
+        let [round] = meshed(&tilted).rounds[..] else {
+            panic!("a rod has one round side");
+        };
+        assert!(!round.is_hole);
+        assert!((round.radius - 2.5).abs() < 1e-12);
+        for end in [base, base + along] {
+            assert!(round.ends.iter().any(|found| found.abs_diff_eq(end, 1e-9)));
+        }
+
+        let drill = Shape::cylinder(DVec3::new(10.0, 10.0, 5.0), DVec3::Z * 30.0, 4.0, GREY);
+        let drilled = cube(20.0).combine(&drill.expect("a good drill"), Boolean::Subtract);
+        let [hole] = meshed(&drilled.expect("a hole")).rounds[..] else {
+            panic!("the hole is round");
+        };
+        assert!(hole.is_hole);
+        let mut heights = hole.ends.map(|end| end.z);
+        heights.sort_by(f64::total_cmp);
+        assert!((heights[0] - 5.0).abs() < 1e-9 && (heights[1] - 20.0).abs() < 1e-9);
+
+        let block = cube(20.0);
+        let edge = block.edges_where(|middle| middle.x == 20.0 && middle.y == 20.0);
+        let rounded = block.fillet(&edge, 4.0).expect("a small radius");
+        assert!(
+            meshed(&rounded).rounds.is_empty(),
+            "only a quarter of the way"
+        );
     }
 
     #[test]

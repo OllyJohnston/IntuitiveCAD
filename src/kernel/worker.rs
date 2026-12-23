@@ -83,7 +83,7 @@ fn carry_out(
     execute: &mut impl FnMut(KernelCommand) -> KernelResult,
     command: KernelCommand,
 ) -> KernelResult {
-    let name = command.name();
+    let (name, body) = (command.name(), command.body());
     let started = Instant::now();
     // A command replaces a body only once all has gone well, so one that crashes leaves nothing
     // half done.
@@ -91,6 +91,7 @@ fn carry_out(
     let took = started.elapsed();
     log::debug!(command = name, took:?; "Kernel command finished");
     result.unwrap_or_else(|_| KernelResult::KernelError {
+        body,
         command: name,
         message: "The shape could not be worked out.".into(),
     })
@@ -204,6 +205,7 @@ mod tests {
             results[..],
             [
                 KernelResult::KernelError {
+                    body: Some(BodyId(1)),
                     command: "CreateBox",
                     ..
                 },

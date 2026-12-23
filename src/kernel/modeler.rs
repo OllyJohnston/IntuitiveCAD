@@ -26,9 +26,10 @@ pub struct Modeler {
 impl Modeler {
     /// Carries out a command, or changes nothing and says why.
     pub fn execute(&mut self, command: KernelCommand) -> KernelResult {
-        let name = command.name();
+        let (name, body) = (command.name(), command.body());
         self.try_execute(command)
             .unwrap_or_else(|message| KernelResult::KernelError {
+                body,
                 command: name,
                 message,
             })
@@ -82,6 +83,11 @@ impl Modeler {
                 let result = self.store(body, combined, Some(tool))?;
                 self.shapes.remove(&tool);
                 Ok(result)
+            }
+            KernelCommand::DeleteBody { body } => {
+                self.shape(body)?;
+                self.shapes.remove(&body);
+                Ok(KernelResult::BodyDeleted { body })
             }
             KernelCommand::ExportStep { bodies, path } => {
                 let mut file = Vec::new();
@@ -252,6 +258,33 @@ mod tests {
         let (body, _, consumed) = updated(modeler.execute(cut()));
         assert_eq!((body, consumed), (BLOCK, Some(DRILL)));
         assert_refused(modeler.execute(cut()));
+    }
+
+    #[test]
+    fn a_deleted_body_is_gone_for_good() {
+        let mut modeler = modeler();
+        let delete = || KernelCommand::DeleteBody { body: BLOCK };
+        let deleted = modeler.execute(delete());
+        assert!(matches!(deleted, KernelResult::BodyDeleted { body: BLOCK }));
+        assert_refused(modeler.execute(cut()));
+        assert_refused(modeler.execute(delete()));
+        assert_eq!(modeler.shapes.len(), 1);
+    }
+
+    #[test]
+    fn a_failure_names_the_body_it_is_about() {
+        let mut command = block();
+        if let KernelCommand::CreateBox { size, .. } = &mut command {
+            size.x = 0.0;
+        }
+        let result = Modeler::default().execute(command);
+        assert!(matches!(
+            result,
+            KernelResult::KernelError {
+                body: Some(BLOCK),
+                ..
+            }
+        ));
     }
 
     #[test]

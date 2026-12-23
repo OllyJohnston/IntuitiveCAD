@@ -60,7 +60,7 @@ fn overlapping_boxes() -> Mesh {
     let upright = [Vec3::new(-10.0, -40.0, 10.0), Vec3::new(10.0, 40.0, 50.0)];
     let mut mesh = Mesh::default();
     mesh.push_box(wide[0], wide[1], Vec3::new(0.33, 0.42, 0.55));
-    mesh.push_box(upright[0], upright[1], Vec3::new(0.80, 0.32, 0.08));
+    mesh.push_box(upright[0], upright[1], Vec3::new(0.30, 0.22, 0.52));
     for part in [wide, upright] {
         let part = part.map(|corner| corner.as_dvec3());
         let edges = std::mem::take(&mut mesh.edges);

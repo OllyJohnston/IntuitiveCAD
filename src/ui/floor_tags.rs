@@ -33,6 +33,7 @@ pub struct Space {
 
 /// Draws a tag for every body in view, except where it would seem to belong to another one.
 /// `contacts` has one for each of the `bodies`, in the same order, and `viewport` is in pixels.
+/// Returns the space taken so far.
 pub fn show(
     ctx: &egui::Context,
     camera: &Camera,
@@ -41,7 +42,7 @@ pub fn show(
     contacts: &[FloorContact],
     workspace: &Workspace,
     Space { room, mut taken }: Space,
-) {
+) -> Vec<Rect> {
     // Beneath the panels, and out of the way of the pointer.
     let painter = ctx.layer_painter(LayerId::background());
     let joins: Vec<_> = contacts.iter().map(|_| painter.add(Shape::Noop)).collect();
@@ -81,6 +82,7 @@ pub fn show(
         );
         painter.galley(tag.min + PADDING, text, color);
     }
+    taken
 }
 
 /// How the body stands and, on a second line, how far it hangs over the edge.

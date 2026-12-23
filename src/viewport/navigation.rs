@@ -41,11 +41,20 @@ struct Drag {
     started: bool,
 }
 
+/// The left button going down and up again in one place.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Click {
+    pub at: Instant,
+    /// In pixels from the top left of the viewport.
+    pub cursor: DVec2,
+}
+
 pub struct Navigator {
     camera: Camera,
     viewport: DVec2,
     cursor: DVec2,
     drag: Option<Drag>,
+    clicks: Vec<Click>,
     held_keys: HashSet<KeyCode>,
     modifiers: ModifiersState,
     last_advance: Option<Instant>,
@@ -62,6 +71,7 @@ impl Navigator {
             viewport,
             cursor: viewport / 2.0,
             drag: None,
+            clicks: Vec::new(),
             held_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
             last_advance: None,
@@ -138,8 +148,19 @@ impl Navigator {
         self.drag.is_some_and(|drag| drag.kind == DragKind::Look)
     }
 
+    /// Whether the view is following the mouse. A button that has only just gone down may yet turn
+    /// out to be a click.
     pub fn is_dragging(&self) -> bool {
+        self.is_looking() || self.drag.is_some_and(|drag| drag.started)
+    }
+
+    pub fn is_button_held(&self) -> bool {
         self.drag.is_some()
+    }
+
+    /// The clicks since this was last asked, oldest first.
+    pub fn take_clicks(&mut self) -> Vec<Click> {
+        std::mem::take(&mut self.clicks)
     }
 
     /// Whether the view is changing by itself, so frames are needed without further input.
@@ -257,7 +278,16 @@ impl Navigator {
     }
 
     fn release(&mut self, button: MouseButton) {
-        self.drag.take_if(|drag| drag.button == button);
+        let released = self.drag.take_if(|drag| drag.button == button);
+        let is_click = |drag: &Drag| {
+            drag.button == MouseButton::Left && drag.kind == DragKind::Orbit && !drag.started
+        };
+        if released.as_ref().is_some_and(is_click) {
+            self.clicks.push(Click {
+                at: Instant::now(),
+                cursor: self.cursor,
+            });
+        }
     }
 
     /// Pressing the wheel often nudges it, which should not zoom.
@@ -878,6 +908,8 @@ mod tests {
         rig.move_to(OFF_CENTER.x, OFF_CENTER.y);
         assert_eq!(pointed_at(&rig), Some(0));
         rig.press(MouseButton::Left);
+        assert_eq!(pointed_at(&rig), Some(0), "it may still be a click");
+        rig.move_to(OFF_CENTER.x + 9.0, OFF_CENTER.y);
         assert_eq!(pointed_at(&rig), None, "the view is being dragged");
     }
 
@@ -947,10 +979,42 @@ mod tests {
         let eye = rig.eye();
         for button in [MouseButton::Right, MouseButton::Middle] {
             rig.button(button, ElementState::Pressed, OVER_UI);
-            assert!(!rig.navigator.is_dragging());
+            assert!(!rig.navigator.is_button_held());
         }
         rig.scroll(3.0, OVER_UI);
         assert_eq!(rig.eye(), eye);
+    }
+
+    #[test]
+    fn only_a_left_button_that_stays_in_place_clicks() {
+        let mut rig = Rig::new();
+        rig.move_to(300.0, 200.0);
+        rig.press(MouseButton::Left);
+        assert!(!rig.navigator.is_dragging(), "it may still be a click");
+        rig.move_to(302.0, 201.0);
+        assert_eq!(rig.navigator.take_clicks(), []);
+        rig.release(MouseButton::Left);
+        let clicks = rig.navigator.take_clicks();
+        let places: Vec<_> = clicks.iter().map(|click| click.cursor).collect();
+        assert_eq!(places, [DVec2::new(302.0, 201.0)]);
+        assert_eq!(rig.navigator.take_clicks(), [], "counted twice");
+
+        rig.press(MouseButton::Left);
+        rig.move_to(340.0, 200.0);
+        assert!(rig.navigator.is_dragging());
+        rig.move_to(302.0, 201.0);
+        rig.release(MouseButton::Left);
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            rig.press(button);
+            rig.release(button);
+        }
+        rig.hold(ModifiersState::SHIFT);
+        rig.press(MouseButton::Left);
+        rig.release(MouseButton::Left);
+        rig.hold(ModifiersState::empty());
+        rig.button(MouseButton::Left, ElementState::Pressed, OVER_UI);
+        rig.release(MouseButton::Left);
+        assert_eq!(rig.navigator.take_clicks(), []);
     }
 
     #[test]
@@ -958,7 +1022,7 @@ mod tests {
         let mut rig = Rig::new();
         rig.press(MouseButton::Middle);
         rig.button(MouseButton::Middle, ElementState::Released, OVER_UI);
-        assert!(!rig.navigator.is_dragging());
+        assert!(!rig.navigator.is_button_held());
     }
 
     #[test]
@@ -969,7 +1033,7 @@ mod tests {
         rig.release(MouseButton::Middle);
         assert!(rig.navigator.is_looking());
         rig.release(MouseButton::Right);
-        assert!(!rig.navigator.is_dragging());
+        assert!(!rig.navigator.is_button_held());
     }
 
     #[test]
@@ -988,7 +1052,7 @@ mod tests {
         rig.hold(ModifiersState::SHIFT);
         rig.key(KeyCode::KeyW);
         rig.send(WindowEvent::Focused(false), IN_VIEWPORT);
-        assert!(!rig.navigator.is_dragging());
+        assert!(!rig.navigator.is_button_held());
         rig.press(MouseButton::Right);
         assert!(!rig.navigator.is_moving(), "W is still held");
     }

@@ -3,7 +3,7 @@
 use egui::{Align2, Key, Vec2};
 use glam::DVec2;
 
-use super::{BACKDROP, CORNER_WIDTH, MARGIN, PANEL_GAP, to_color};
+use super::{BACKDROP, CORNER_WIDTH, MARGIN, PANEL_GAP, take_escape, to_color};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::floor_contact::FloorContact;
@@ -55,8 +55,8 @@ impl WorkspacePanel {
     ) {
         // Escape first abandons an edit or closes the list of units.
         let escape_is_free = !self.is_editing() && !egui::Popup::is_any_open(ctx);
-        let escaped = escape_is_free && ctx.input(|input| input.key_pressed(Key::Escape));
-        if self.button(ctx).clicked() || (escaped && self.is_open) {
+        let escaped = self.is_open && escape_is_free && take_escape(ctx);
+        if self.button(ctx).clicked() || escaped {
             self.is_open = !self.is_open;
             // Closing the panel ends any edit there, keeping what was entered.
             self.editing = Default::default();

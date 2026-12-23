@@ -11,6 +11,7 @@ pub mod mesh;
 pub mod navigation;
 pub mod picking;
 pub mod renderer;
+pub mod round;
 pub mod sheet;
 pub mod targets;
 #[cfg(test)]
