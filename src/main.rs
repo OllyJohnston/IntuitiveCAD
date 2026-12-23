@@ -7,7 +7,9 @@ mod frame_stats;
 mod gpu;
 mod redraw;
 mod ui;
+mod units;
 mod viewport;
+mod workspace;
 
 use std::process::ExitCode;
 use std::time::Instant;

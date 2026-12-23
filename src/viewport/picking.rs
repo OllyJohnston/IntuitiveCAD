@@ -19,6 +19,15 @@ impl Ray {
         self.origin + self.direction * distance
     }
 
+    /// Whether the ray passes through a box, given by two opposite corners.
+    pub fn passes_through(self, [min, max]: [DVec3; 2]) -> bool {
+        let to_min = (min - self.origin) / self.direction;
+        let to_max = (max - self.origin) / self.direction;
+        let enters = to_min.min(to_max).max_element();
+        let leaves = to_min.max(to_max).min_element();
+        leaves >= enters.max(0.0)
+    }
+
     /// The point on the ray's line closest to `point`.
     pub fn closest_to(self, point: DVec3) -> DVec3 {
         self.at((point - self.origin).dot(self.direction))
@@ -72,6 +81,28 @@ mod tests {
     use glam::Vec3;
 
     use super::*;
+
+    #[test]
+    fn a_ray_passes_through_a_box_only_ahead_of_it() {
+        let block = [DVec3::new(-1.0, -1.0, 0.0), DVec3::new(1.0, 1.0, 2.0)];
+        for (origin, towards, expected) in [
+            ([5.0, 0.0, 1.0], [0.0, 0.0, 1.0], true),
+            ([5.0, 0.0, 1.0], [9.0, 0.0, 1.0], false),
+            ([5.0, 0.0, 1.0], [0.0, 3.0, 1.0], false),
+            ([5.0, 4.0, 7.0], [0.9, 0.9, 1.9], true),
+            ([0.0, 0.0, 1.0], [0.0, 1.0, 1.0], true),
+            ([1.5, 0.0, 9.0], [1.5, 0.0, 0.0], false),
+        ] {
+            let origin = DVec3::from(origin);
+            let direction = (DVec3::from(towards) - origin).normalize();
+            let ray = Ray { origin, direction };
+            assert_eq!(
+                ray.passes_through(block),
+                expected,
+                "{origin} to {towards:?}"
+            );
+        }
+    }
 
     fn cube(min: f32, max: f32) -> Mesh {
         let mut mesh = Mesh::default();

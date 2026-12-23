@@ -1,9 +1,24 @@
 //! Immediate-mode panels drawn over the viewport.
 
 pub mod compass;
+pub mod edge_numbers;
 pub mod floor_tags;
 pub mod painter;
-pub mod view_panel;
+pub mod stats_readout;
+pub mod toolbar;
+pub mod workspace_panel;
+
+/// Between the panels and the sides of the window, in points.
+const MARGIN: f32 = 12.0;
+/// Between one panel and the next.
+const PANEL_GAP: f32 = 8.0;
+/// Everything in the top right corner is this wide.
+const CORNER_WIDTH: f32 = 196.0;
+const BACKDROP: egui::Color32 = egui::Color32::from_black_alpha(225);
+
+fn to_color([r, g, b]: [u8; 3]) -> egui::Color32 {
+    egui::Color32::from_rgb(r, g, b)
+}
 
 /// Whether a press or scroll at `position`, in points, belongs to a panel rather than the viewport.
 ///
@@ -24,16 +39,25 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
-    use super::view_panel::{FloorView, ViewPanel};
     use super::*;
 
-    const ON_PANEL: Pos2 = Pos2::new(60.0, 40.0);
+    const SCREEN: Vec2 = Vec2::new(800.0, 600.0);
+    /// Within the toolbar, on its checkbox.
+    const ON_PANEL: Pos2 = Pos2::new(400.0, 570.0);
     const ON_VIEWPORT: Pos2 = Pos2::new(600.0, 400.0);
 
+    fn input(events: Vec<Event>) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
+            events,
+            ..Default::default()
+        }
+    }
+
     fn show_panel(ctx: &egui::Context) {
-        ViewPanel::default().show(ctx, None, FloorView::default());
+        toolbar::show(ctx, &mut false);
     }
 
     /// A context whose last drawn frame saw the pointer at `seen`, perhaps with a button down.
@@ -51,11 +75,9 @@ mod tests {
                 .into_iter()
                 .chain(pressed.then(|| button.clone()))
                 .collect();
-            let input = RawInput {
-                events,
-                ..Default::default()
-            };
-            ctx.run_pass(input, show_panel).textures_delta.clear();
+            ctx.run_pass(input(events), show_panel)
+                .textures_delta
+                .clear();
         }
         ctx
     }
@@ -78,40 +100,36 @@ mod tests {
     }
 
     fn run(ctx: &egui::Context, events: Vec<Event>, mut ui: impl FnMut(&egui::Context)) {
-        let input = RawInput {
-            events,
-            ..Default::default()
-        };
-        ctx.run_pass(input, |ctx| ui(ctx)).textures_delta.clear();
+        ctx.run_pass(input(events), |ctx| ui(ctx))
+            .textures_delta
+            .clear();
     }
 
     fn click(pressed: bool) -> Event {
         Event::PointerButton {
-            pos: ON_CHECKBOX,
+            pos: ON_PANEL,
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
         }
     }
 
-    const ON_CHECKBOX: Pos2 = Pos2::new(60.0, 56.0);
-
     #[test]
     fn using_the_checkbox_leaves_view_keys_with_the_viewport() {
         let ctx = egui::Context::default();
-        let mut floor = FloorView::default();
+        let mut locked = false;
         for events in [
             vec![],
-            vec![Event::PointerMoved(ON_CHECKBOX)],
+            vec![Event::PointerMoved(ON_PANEL)],
             vec![click(true)],
             vec![click(false)],
             vec![],
         ] {
             run(&ctx, events, |ctx| {
-                floor.locked = ViewPanel::default().show(ctx, None, floor);
+                toolbar::show(ctx, &mut locked);
             });
         }
-        assert!(floor.locked, "the click missed the checkbox");
+        assert!(locked, "the click missed the checkbox");
         assert!(!owns_keyboard(&ctx));
     }
 

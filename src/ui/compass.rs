@@ -3,6 +3,9 @@
 use egui::{Align2, Color32, FontId, Sense, Stroke, Vec2};
 use glam::DMat3;
 
+use super::workspace_panel::BUTTON_HEIGHT;
+use super::{CORNER_WIDTH, MARGIN, PANEL_GAP, to_color};
+use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, UNDERSIDE_COLOR, WorkPlane};
 use crate::viewport::camera::{Projection, StandardView};
 
@@ -15,15 +18,15 @@ pub struct ViewStatus {
     pub view: Option<StandardView>,
     pub projection: Projection,
     pub beneath_floor: bool,
-    /// In millimetres.
-    pub build_volume: glam::DVec3,
     /// The size of the smallest easily seen grid squares, in millimetres.
     pub grid_spacing: f64,
+    pub unit: LengthUnit,
 }
 
-const MARGIN: f32 = 12.0;
 const PADDING: i8 = 8;
-const WIDTH: f32 = 180.0;
+const WIDTH: f32 = CORNER_WIDTH - 2.0 * PADDING as f32;
+/// Beneath the workspace button.
+const TOP: f32 = MARGIN + BUTTON_HEIGHT + PANEL_GAP;
 /// From the middle of the compass to the middle of an end facing sideways, in points.
 const ARM: f32 = 38.0;
 const END_RADIUS: f32 = 10.0;
@@ -71,14 +74,14 @@ fn ends(orientation: DMat3) -> [End; 6] {
     ends
 }
 
-fn compass_id() -> egui::Id {
+pub fn compass_id() -> egui::Id {
     egui::Id::unique("compass")
 }
 
 /// Draws the compass and returns the view chosen by clicking one of its ends.
 pub fn show(ctx: &egui::Context, status: ViewStatus) -> Option<StandardView> {
     egui::Area::new(compass_id())
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-MARGIN, MARGIN))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-MARGIN, TOP))
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(BACKDROP)
@@ -156,9 +159,8 @@ fn label(ui: &mut egui::Ui, status: ViewStatus) {
             .color(to_color(color)),
     );
     ui.label(description(status));
-    ui.label(format!("Grid {} mm", status.grid_spacing));
-    let size = status.build_volume;
-    ui.weak(format!("Volume {} × {} × {} mm", size.x, size.y, size.z));
+    let spacing = status.unit.describe_spacing(status.grid_spacing);
+    ui.label(format!("Grid {spacing}"));
 }
 
 /// Where the plane is being seen from, such as "Top · Orthographic".
@@ -169,10 +171,6 @@ fn description(status: ViewStatus) -> String {
         None => "From above",
     };
     format!("{from} · {}", status.projection.name())
-}
-
-fn to_color([r, g, b]: [u8; 3]) -> Color32 {
-    Color32::from_rgb(r, g, b)
 }
 
 #[cfg(test)]
@@ -193,7 +191,7 @@ mod tests {
         let padding = f32::from(PADDING);
         pos2(
             screen.x - MARGIN - padding - WIDTH / 2.0,
-            MARGIN + padding + ARM + END_RADIUS,
+            TOP + padding + ARM + END_RADIUS,
         )
     }
 
@@ -204,8 +202,8 @@ mod tests {
             view: camera.standard_view(),
             projection: camera.projection(),
             beneath_floor: camera.is_beneath_floor(),
-            build_volume: DVec3::splat(250.0),
             grid_spacing: 5000.0,
+            unit: LengthUnit::Millimetre,
         }
     }
 
@@ -320,30 +318,5 @@ mod tests {
         assert_eq!(description(status(&free)), "From below · Perspective");
         let top = showing(StandardView::Top);
         assert_eq!(description(status(&top)), "Top · Orthographic");
-    }
-
-    #[test]
-    fn everything_fits_beside_the_view_panel_in_the_smallest_window() {
-        use crate::ui::view_panel::{FloorView, ViewPanel, view_panel_id};
-        let ctx = egui::Context::default();
-        let status = status(&Camera::close_up());
-        for _ in 0..3 {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, SCREEN)),
-                ..Default::default()
-            };
-            ctx.run_pass(input, |ctx| {
-                show(ctx, status);
-                ViewPanel::default().show(ctx, None, FloorView::default());
-            })
-            .textures_delta
-            .clear();
-        }
-        let areas = [compass_id(), view_panel_id()]
-            .map(|id| ctx.memory(|memory| memory.area_rect(id)).expect("shown"));
-        assert!(!areas[0].intersects(areas[1]), "{areas:?}");
-        for area in areas {
-            assert!(Rect::from_min_size(Pos2::ZERO, SCREEN).contains_rect(area));
-        }
     }
 }

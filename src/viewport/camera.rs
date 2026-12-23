@@ -13,7 +13,7 @@ const VERTICAL_FOV: f64 = 45.0_f64.to_radians();
 const NEAR_PLANE: f64 = 0.1;
 /// How far an orthographic view reaches in front of and behind its pivot, beyond `distance`.
 const ORTHOGRAPHIC_REACH: f64 = 100_000.0;
-const DISTANCE_LIMITS: (f64, f64) = (1.0, 100_000.0);
+const DISTANCE_LIMITS: (f64, f64) = (1.0, 1_000_000.0);
 /// How close to the floor the camera may come while it is above it.
 const FLOOR_CLEARANCE: f64 = 1.0;
 /// How steeply the camera looks down, at least, after being brought up from below the floor.
@@ -22,6 +22,14 @@ const SURFACING_PITCH: f64 = -20.0_f64.to_radians();
 const RISE_RATE: f64 = 12.0;
 /// Within this of the clearance the last of a rise is taken in one step.
 const RISE_SNAP: f64 = 0.01;
+/// How quickly the camera glides back to see more, as a rate per second.
+const RETREAT_RATE: f64 = 12.0;
+/// Within this share of the distance, the last of a retreat is taken in one step.
+const RETREAT_SNAP: f64 = 1e-3;
+/// How much further back to go than would only just show something.
+const VIEW_MARGIN: f64 = 1.1;
+/// The least of the window's height to fit things into, however much of it is covered.
+const LEAST_CLEAR_SHARE: f64 = 0.2;
 /// Less than this is rounding error, not a camera that still has to move.
 const HEIGHT_TOLERANCE: f64 = 1e-6;
 const FRAMING_DIRECTION: DVec3 = DVec3::new(95.0, -125.0, 75.0);
@@ -163,6 +171,8 @@ pub struct Camera {
     heading: Heading,
     turn: Option<Turn>,
     glide: Option<Glide>,
+    /// The pivot distance being glided back to.
+    retreat: Option<f64>,
     projection: Projection,
     /// 0 when fully orthographic, 1 when fully perspective, between while changing.
     projection_progress: f64,
@@ -183,6 +193,7 @@ impl Camera {
             },
             turn: None,
             glide: None,
+            retreat: None,
             projection: Projection::Perspective,
             projection_progress: 1.0,
             floor_locked: false,
@@ -193,7 +204,7 @@ impl Camera {
     /// Looks down from the front right, far enough back to see the whole box.
     pub fn framing(min: DVec3, max: DVec3) -> Self {
         let radius = (max - min).length() / 2.0;
-        let distance = radius / (VERTICAL_FOV / 2.0).sin();
+        let distance = radius / (VERTICAL_FOV / 2.0).sin() * VIEW_MARGIN;
         let center = (min + max) / 2.0;
         Self::looking_at(center, center + FRAMING_DIRECTION.normalize() * distance)
     }
@@ -238,6 +249,66 @@ impl Camera {
         let ndc = clip.truncate() / clip.w;
         (clip.w > 0.0 && ndc.z <= 1.0)
             .then(|| DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * viewport)
+    }
+
+    /// Whether a box, given by two opposite corners, will be wholly in view once any movement
+    /// has finished. `covered` is how many pixels along the bottom of the window are hidden.
+    pub fn sees(&self, bounds: [DVec3; 2], viewport: DVec2, covered: f64) -> bool {
+        self.retreat.unwrap_or(self.distance) >= self.distance_to_see(bounds, viewport, covered)
+    }
+
+    /// Glides back until a whole box is in view, keeping the angle. Never moves closer.
+    pub fn back_off_to_see(&mut self, bounds: [DVec3; 2], viewport: DVec2, covered: f64) {
+        if !self.sees(bounds, viewport, covered) {
+            let distance = self.distance_to_see(bounds, viewport, covered) * VIEW_MARGIN;
+            self.retreat = Some(distance.min(DISTANCE_LIMITS.1));
+        }
+    }
+
+    /// The least pivot distance at which every corner of a box is inside the window.
+    fn distance_to_see(&self, bounds: [DVec3; 2], viewport: DVec2, covered: f64) -> f64 {
+        let heading = self.turn.map_or(self.heading, |turn| turn.to);
+        let to_view = heading.basis().transpose();
+        let perspective = self.target_progress();
+        // Kept clear at the top as well, so that the box stays in the middle.
+        let clear = (1.0 - 2.0 * covered / viewport.y).max(LEAST_CLEAR_SHARE);
+        let half_extent = half_extent_at_unit_depth(viewport) * DVec2::new(1.0, clear);
+        corners_of(bounds)
+            .map(|corner| {
+                let corner = to_view * (corner - self.pivot);
+                // Half the window covers the extent times the depth, which in perspective is
+                // the pivot's distance plus how far the corner is beyond it.
+                let depth = (corner.truncate().abs() / half_extent).max_element();
+                depth.max(NEAR_PLANE) - perspective * corner.z
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The part of a line that lands inside the window, as shares of the way along it.
+    pub fn visible_span(&self, line: [DVec3; 2], viewport: DVec2) -> Option<[f64; 2]> {
+        let clip_from_world = self.clip_from_world(viewport);
+        // How far inside each side of the window, and in front of the camera, an end is.
+        let [from, to] = line.map(|end| {
+            let clip = clip_from_world * end.extend(1.0);
+            [
+                clip.w + clip.x,
+                clip.w - clip.x,
+                clip.w + clip.y,
+                clip.w - clip.y,
+                clip.w - clip.z,
+            ]
+        });
+        let [mut start, mut end] = [0.0_f64, 1.0_f64];
+        for (from, to) in from.into_iter().zip(to) {
+            let crossing = from / (from - to);
+            match (from >= 0.0, to >= 0.0) {
+                (true, true) => {}
+                (true, false) => end = end.min(crossing),
+                (false, true) => start = start.max(crossing),
+                (false, false) => return None,
+            }
+        }
+        (start < end).then_some([start, end])
     }
 
     /// The same transform in the single precision the GPU uses.
@@ -323,19 +394,35 @@ impl Camera {
         self.finish_move(lowest);
     }
 
-    /// Scales the view about `anchor`, which stays put on screen. Below 1 moves closer.
+    /// Scales the view about `anchor`, which stays put on screen. Below 1 moves closer, stopping
+    /// at a locked floor, as sliding along it would carry `anchor` away.
     pub fn zoom(&mut self, anchor: DVec3, scale: f64) {
+        self.scale_about(anchor, scale.max(self.least_scale_above_floor(anchor)));
+    }
+
+    /// The scale about `anchor` that would bring the eye down to the lowest it may go.
+    fn least_scale_above_floor(&self, anchor: DVec3) -> f64 {
+        let drop = self.eye().z - anchor.z;
+        if drop > 0.0 {
+            ((self.lowest_eye_height() - anchor.z) / drop).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn scale_about(&mut self, anchor: DVec3, scale: f64) {
         let lowest = self.lowest_eye_height();
         let distance = (self.distance * scale).clamp(DISTANCE_LIMITS.0, DISTANCE_LIMITS.1);
         self.pivot = anchor + (self.pivot - anchor) * (distance / self.distance);
         self.distance = distance;
+        self.retreat = None;
         self.finish_move(lowest);
     }
 
     /// Zooms where there is no surface to approach, so moving closer must never slow to a halt.
     pub fn dolly(&mut self, towards: DVec3, scale: f64) {
         let distance = self.distance;
-        self.zoom(towards, scale);
+        self.scale_about(towards, scale);
         if scale < 1.0 && self.perspectivity() == 1.0 {
             self.set_distance_from_eye(distance);
         }
@@ -429,6 +516,7 @@ impl Camera {
     pub fn is_moving(&self) -> bool {
         self.turn.is_some()
             || self.glide.is_some()
+            || self.retreat.is_some()
             || self.projection_progress != self.target_progress()
             || self.rise_needed() > 0.0
     }
@@ -453,6 +541,18 @@ impl Camera {
             glide.progress = (glide.progress + step).min(1.0);
             self.pivot += glide.shift * (smoothstep(glide.progress) - before);
             self.glide.take_if(|glide| glide.progress == 1.0);
+        }
+
+        if let Some(target) = self.retreat {
+            let lowest = self.lowest_eye_height();
+            let remaining = target - self.distance;
+            if remaining < target * RETREAT_SNAP {
+                self.distance = target;
+                self.retreat = None;
+            } else {
+                self.distance += remaining * (1.0 - (-RETREAT_RATE * elapsed.as_secs_f64()).exp());
+            }
+            self.finish_move(lowest);
         }
 
         let rise = self.rise_needed();
@@ -510,6 +610,7 @@ impl Camera {
     fn set_distance_from_eye(&mut self, distance: f64) {
         self.pivot = self.eye() + self.forward() * distance;
         self.distance = distance;
+        self.retreat = None;
     }
 
     /// Turns the whole camera rigidly, so `anchor` keeps its place on screen.
@@ -522,6 +623,7 @@ impl Camera {
     fn navigate_freely(&mut self) {
         self.turn = None;
         self.glide = None;
+        self.retreat = None;
         self.projection = Projection::Perspective;
     }
 
@@ -551,6 +653,20 @@ impl Camera {
         let rising = self.respects_floor() && self.turn.is_none() && missing > HEIGHT_TOLERANCE;
         if rising { missing } else { 0.0 }
     }
+}
+
+/// All eight corners of a box, given two opposite ones.
+pub fn corners_of([min, max]: [DVec3; 2]) -> impl Iterator<Item = DVec3> {
+    (0..8).map(move |bits: u32| {
+        let pick = |axis: usize| {
+            if bits >> axis & 1 == 0 {
+                min[axis]
+            } else {
+                max[axis]
+            }
+        };
+        DVec3::new(pick(0), pick(1), pick(2))
+    })
 }
 
 /// Half the visible width and height at one millimetre from a perspective viewpoint.
@@ -1047,6 +1163,147 @@ mod tests {
             let mut camera = showing(view);
             camera.pan(DVec3::ZERO, DVec2::new(0.0, -600.0), VIEWPORT);
             assert!(!camera.is_beneath_floor(), "{view:?}");
+        }
+    }
+
+    fn volume(side: f64) -> [DVec3; 2] {
+        [
+            DVec3::new(-side / 2.0, -side / 2.0, 0.0),
+            DVec3::new(side / 2.0, side / 2.0, side),
+        ]
+    }
+
+    const LARGEST: f64 = crate::workspace::SIDE_LIMITS.1;
+
+    /// Whether every corner really is drawn inside the window.
+    fn all_on_screen(camera: &Camera, [min, max]: [DVec3; 2]) -> bool {
+        corners_of([min, max]).all(|corner| {
+            camera
+                .pixel_of(corner, VIEWPORT)
+                .is_some_and(|pixel| pixel.cmpge(DVec2::ZERO).all() && pixel.cmple(VIEWPORT).all())
+        })
+    }
+
+    fn every_kind_of_view() -> Vec<Camera> {
+        let [min, max] = volume(250.0);
+        let mut below = Camera::framing(min, max);
+        below.orbit(DVec3::ZERO, DVec2::new(100.0, -400.0), VIEWPORT);
+        let flat = [StandardView::Top, StandardView::Front, StandardView::Bottom].map(|view| {
+            let mut camera = Camera::framing(min, max);
+            camera.show(view);
+            settle(&mut camera, |_| {});
+            camera
+        });
+        [Camera::framing(min, max), below]
+            .into_iter()
+            .chain(flat)
+            .collect()
+    }
+
+    #[test]
+    fn seeing_a_box_means_every_corner_is_on_screen() {
+        for (index, camera) in every_kind_of_view().iter().enumerate() {
+            for side in [50.0, 200.0, 250.0, 300.0, 400.0, 1000.0] {
+                assert_eq!(
+                    camera.sees(volume(side), VIEWPORT, 0.0),
+                    all_on_screen(camera, volume(side)),
+                    "view {index}, side {side}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backing_off_brings_the_whole_box_into_view_and_keeps_the_angle() {
+        for (index, mut camera) in every_kind_of_view().into_iter().enumerate() {
+            let (heading, projection) = (camera.orientation(), camera.projection());
+            camera.back_off_to_see(volume(LARGEST), VIEWPORT, 0.0);
+            assert!(camera.is_moving());
+            assert!(
+                camera.sees(volume(LARGEST), VIEWPORT, 0.0),
+                "judged by where it is going"
+            );
+            settle(&mut camera, |_| {});
+            assert!(all_on_screen(&camera, volume(LARGEST)), "view {index}");
+            assert_eq!(camera.orientation(), heading);
+            assert_eq!(camera.projection(), projection);
+        }
+    }
+
+    /// The lowest a box reaches down the window, in pixels.
+    fn lowest_pixel(camera: &Camera, [min, max]: [DVec3; 2], viewport: DVec2) -> f64 {
+        corners_of([min, max])
+            .map(|corner| camera.pixel_of(corner, viewport).expect("in front").y)
+            .fold(0.0, f64::max)
+    }
+
+    #[test]
+    fn a_bar_along_the_bottom_never_hides_the_box() {
+        let [min, max] = volume(250.0);
+        let opening = Camera::framing(min, max);
+        assert!(opening.sees([min, max], VIEWPORT, 44.0));
+        assert!(lowest_pixel(&opening, [min, max], VIEWPORT) < VIEWPORT.y - 44.0);
+        for (viewport, bar) in [(VIEWPORT, 44.0), (DVec2::new(640.0, 400.0), 90.0)] {
+            for mut camera in every_kind_of_view() {
+                camera.back_off_to_see(volume(3000.0), viewport, bar);
+                settle(&mut camera, |_| {});
+                let lowest = lowest_pixel(&camera, volume(3000.0), viewport);
+                assert!(lowest < viewport.y - bar, "{lowest} of {viewport}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_visible_span_of_a_line_ends_at_the_window() {
+        let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(30.0, -90.0, 40.0));
+        let whole = [DVec3::new(-5.0, 0.0, 0.0), DVec3::new(5.0, 0.0, 0.0)];
+        assert_eq!(camera.visible_span(whole, VIEWPORT), Some([0.0, 1.0]));
+        // From far off to the left to behind the camera.
+        let long = [DVec3::new(-9e4, 9e4, 0.0), DVec3::new(30.0, -300.0, 0.0)];
+        let [start, end] = camera
+            .visible_span(long, VIEWPORT)
+            .expect("crosses the view");
+        assert!(0.0 < start && start < end && end < 1.0, "{start} to {end}");
+        for (share, inwards) in [(start, 1e-7), (end, -1e-7)] {
+            let on_screen = |share: f64| {
+                camera
+                    .pixel_of(long[0].lerp(long[1], share), VIEWPORT)
+                    .is_some_and(|at| at.cmpge(DVec2::ZERO).all() && at.cmple(VIEWPORT).all())
+            };
+            assert!(on_screen(share + inwards) && !on_screen(share - inwards));
+        }
+        let behind = [
+            DVec3::new(-5.0, -200.0, 90.0),
+            DVec3::new(5.0, -200.0, 90.0),
+        ];
+        assert_eq!(camera.visible_span(behind, VIEWPORT), None);
+    }
+
+    #[test]
+    fn backing_off_never_moves_closer() {
+        for mut camera in every_kind_of_view() {
+            let distance = camera.distance();
+            camera.back_off_to_see(volume(10.0), VIEWPORT, 0.0);
+            assert!(!camera.is_moving());
+            assert_eq!(camera.distance(), distance);
+        }
+    }
+
+    #[test]
+    fn taking_control_stops_backing_off() {
+        type Move = fn(&mut Camera);
+        let moves: [Move; 3] = [
+            |camera| camera.orbit(DVec3::ZERO, DVec2::new(5.0, 0.0), VIEWPORT),
+            |camera| camera.zoom(DVec3::ZERO, 0.9),
+            |camera| camera.look(DVec2::new(0.1, 0.0)),
+        ];
+        for take_control in moves {
+            let [min, max] = volume(250.0);
+            let mut camera = Camera::framing(min, max);
+            camera.back_off_to_see(volume(LARGEST), VIEWPORT, 0.0);
+            camera.advance(Duration::from_millis(16));
+            take_control(&mut camera);
+            assert!(!camera.is_moving());
         }
     }
 }

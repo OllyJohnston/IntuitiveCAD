@@ -42,10 +42,11 @@ fn overlapping_boxes() -> Mesh {
 mod tests {
     use glam::DVec2;
 
+    use super::super::axes::WorkPlane;
     use super::super::camera::Camera;
     use super::super::floor_contact::{FloorContact, Standing};
-    use super::super::guides::BuildVolume;
     use super::*;
+    use crate::workspace::Workspace;
 
     #[test]
     fn samples_cover_every_way_of_standing() {
@@ -66,16 +67,16 @@ mod tests {
 
     #[test]
     fn whole_scene_is_in_the_opening_view_at_common_window_shapes() {
-        let volume = BuildVolume::default();
-        let opening_view = Camera::framing(volume.min(), volume.max());
-        let mut corners = Mesh::default();
-        corners.push_box(volume.min().as_vec3(), volume.max().as_vec3(), Vec3::ONE);
+        let [min, max] = Workspace::default().sheet(WorkPlane::XY);
+        let opening_view = Camera::framing(min, max);
+        let corners =
+            [min, max, min.with_x(max.x), min.with_y(max.y)].map(|corner| corner.as_vec3());
         for viewport in [(1024.0, 768.0), (1920.0, 1080.0), (3840.0, 1080.0)] {
             let transform = opening_view.view_projection(DVec2::from(viewport));
             let bodies = bodies();
             let vertices = bodies.iter().flat_map(|body| &body.vertices);
-            for vertex in vertices.chain(&corners.vertices) {
-                let ndc = transform.project_point3(vertex.position);
+            for point in vertices.map(|vertex| vertex.position).chain(corners) {
+                let ndc = transform.project_point3(point);
                 assert!(
                     ndc.x.abs() < 1.0 && ndc.y.abs() < 1.0,
                     "{ndc} at {viewport:?}"

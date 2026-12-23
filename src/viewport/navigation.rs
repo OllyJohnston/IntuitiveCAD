@@ -48,6 +48,8 @@ pub struct Navigator {
     held_keys: HashSet<KeyCode>,
     modifiers: ModifiersState,
     last_advance: Option<Instant>,
+    /// Whether the whole workspace was in view before it last began to change.
+    saw_workspace: bool,
 }
 
 impl Navigator {
@@ -60,6 +62,7 @@ impl Navigator {
             held_keys: HashSet::new(),
             modifiers: ModifiersState::empty(),
             last_advance: None,
+            saw_workspace: false,
         }
     }
 
@@ -83,6 +86,24 @@ impl Navigator {
         // Coming up from below turns about the model rather than wherever the pivot was left.
         self.camera.focus_on(self.view_center(bodies));
         self.camera.lock_floor(locked);
+    }
+
+    /// Backs off if the workspace outgrows a view it was wholly in, so that a close-up of some
+    /// detail is left alone. While `mid_edit`, the view from before the edit still decides.
+    /// `covered` is how many pixels along the bottom are hidden by a panel.
+    pub fn follow_workspace(
+        &mut self,
+        before: [DVec3; 2],
+        after: [DVec3; 2],
+        covered: f64,
+        mid_edit: bool,
+    ) {
+        if !mid_edit {
+            self.saw_workspace = self.camera.sees(before, self.viewport, covered);
+        }
+        if self.saw_workspace && after != before {
+            self.camera.back_off_to_see(after, self.viewport, covered);
+        }
     }
 
     pub fn set_viewport(&mut self, viewport: DVec2) {
@@ -252,14 +273,20 @@ impl Navigator {
     }
 
     fn scroll(&mut self, lines: f64, bodies: &[Mesh]) {
+        if lines == 0.0 {
+            return;
+        }
         let scale = ZOOM_PER_LINE.powf(lines);
         let aim = self.aim(self.is_looking());
-        if let Some(surface) = self.surface_under(aim, bodies) {
-            self.camera.focus_on(surface);
-            self.camera.zoom(surface, scale);
-        } else {
-            let ahead = self.camera.pivot_plane_point(aim, self.viewport);
-            self.camera.dolly(ahead, scale);
+        match self.surface_under(aim, bodies) {
+            Some(point) => {
+                self.camera.focus_on(point);
+                self.camera.zoom(point, scale);
+            }
+            None => {
+                let ahead = self.camera.pivot_plane_point(aim, self.viewport);
+                self.camera.dolly(ahead, scale);
+            }
         }
     }
 
@@ -693,6 +720,78 @@ mod tests {
         assert!((rig.eye().distance(target) - distance).abs() < 1e-6);
     }
 
+    /// On the corner of the box, well away from the middle of the view.
+    const OFF_CENTER: DVec2 = DVec2::new(560.0, 430.0);
+
+    /// A rig in a free view, then in two flat ones, with the pointer over something off-centre.
+    fn rigs_pointing_off_center() -> [(Rig, DVec3); 3] {
+        [None, Some(KeyCode::Digit1), Some(KeyCode::Digit3)].map(|view| {
+            let mut rig = Rig::new();
+            if let Some(view) = view {
+                rig.show(view);
+            }
+            rig.move_to(OFF_CENTER.x, OFF_CENTER.y);
+            let target = rig.surface_at(OFF_CENTER);
+            (rig, target)
+        })
+    }
+
+    #[test]
+    fn what_is_pointed_at_stays_under_the_pointer_throughout_a_zoom() {
+        for (mut rig, target) in rigs_pointing_off_center() {
+            for lines in [1.0; 12].into_iter().chain([-1.0; 20]) {
+                rig.scroll(lines, IN_VIEWPORT);
+                for _ in 0..4 {
+                    rig.frames(1);
+                    let off = rig.pixel(target).distance(OFF_CENTER);
+                    assert!(off < 0.5, "it is {off} pixels away");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_hand_that_drifts_while_scrolling_never_makes_the_view_slide() {
+        for (mut rig, _) in rigs_pointing_off_center() {
+            for step in 0..12 {
+                let cursor = OFF_CENTER + DVec2::new(5.0, 3.0) * f64::from(step);
+                rig.move_to(cursor.x, cursor.y);
+                let target = rig.surface_at(cursor);
+                rig.scroll(1.0, IN_VIEWPORT);
+                rig.frames(4);
+                let off = rig.pixel(target).distance(cursor);
+                assert!(off < 0.5, "step {step}: it is {off} pixels away");
+            }
+        }
+    }
+
+    #[test]
+    fn zooming_in_on_the_locked_floor_stops_there_without_sliding() {
+        let mut rig = Rig::new();
+        rig.key(KeyCode::KeyG);
+        let cursor = DVec2::new(300.0, 600.0);
+        rig.move_to(cursor.x, cursor.y);
+        let target = rig.surface_at(cursor);
+        assert!(target.z.abs() < 1e-9, "{target} is not on the floor");
+        for _ in 0..60 {
+            rig.scroll(1.0, IN_VIEWPORT);
+            rig.frames(2);
+            assert!(rig.eye().z >= 1.0 - 1e-6, "{}", rig.eye());
+            let off = rig.pixel(target).distance(cursor);
+            assert!(off < 0.5, "it is {off} pixels away");
+        }
+        assert!(rig.eye().z < 1.01, "{}", rig.eye());
+        assert!(!rig.navigator.is_moving());
+    }
+
+    #[test]
+    fn scrolling_sideways_does_nothing() {
+        let (mut rig, target) = rigs_pointing_off_center().into_iter().next().unwrap();
+        rig.scroll(0.0, IN_VIEWPORT);
+        rig.frames(30);
+        assert!(rig.pixel(target).distance(OFF_CENTER) < 0.01);
+    }
+
     #[test]
     fn scrolling_at_the_sky_keeps_moving() {
         let mut rig = Rig::new();
@@ -947,5 +1046,41 @@ mod tests {
         assert!(rig.eye().z > 0.0);
         let shown = rig.pixel(BODY_CENTER);
         assert!(shown.distance(VIEWPORT / 2.0) < 250.0, "{shown}");
+    }
+
+    fn workspace(side: f64) -> [DVec3; 2] {
+        [
+            DVec3::new(-side / 2.0, -side / 2.0, 0.0),
+            DVec3::new(side / 2.0, side / 2.0, side),
+        ]
+    }
+
+    #[test]
+    fn a_growing_workspace_is_kept_in_view() {
+        let mut rig = Rig::new();
+        let [min, max] = workspace(250.0);
+        rig.navigator.camera = Camera::framing(min, max);
+        // Typing 3000 passes through smaller sizes, and through ones that do not fit.
+        let sizes = [250.0, 3.0, 30.0, 300.0, 3000.0];
+        for (index, pair) in sizes.windows(2).enumerate() {
+            rig.navigator
+                .follow_workspace(workspace(pair[0]), workspace(pair[1]), 44.0, index > 0);
+        }
+        rig.frames(120);
+        assert!(rig.navigator.camera.sees(workspace(3000.0), VIEWPORT, 44.0));
+        assert!(!rig.navigator.is_moving());
+    }
+
+    #[test]
+    fn a_close_up_is_left_alone_when_the_workspace_changes() {
+        let mut rig = Rig::new();
+        let eye = rig.eye();
+        assert!(!rig.navigator.camera.sees(workspace(250.0), VIEWPORT, 44.0));
+        for (before, after, mid_edit) in [(250.0, 3.0, false), (3.0, 3000.0, true)] {
+            rig.navigator
+                .follow_workspace(workspace(before), workspace(after), 44.0, mid_edit);
+        }
+        rig.frames(60);
+        assert_eq!(rig.eye(), eye);
     }
 }

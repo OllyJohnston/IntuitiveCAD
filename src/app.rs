@@ -15,17 +15,19 @@ use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::ui;
 use crate::ui::compass::{self, ViewStatus};
-use crate::ui::floor_tags;
 use crate::ui::painter::EguiPainter;
-use crate::ui::view_panel::{FloorView, ViewPanel};
+use crate::ui::workspace_panel::WorkspacePanel;
+use crate::ui::{edge_numbers, floor_tags, stats_readout, toolbar};
+use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
 use crate::viewport::floor_contact::FloorContact;
-use crate::viewport::guides::{BuildVolume, Guides, visible_plane, visible_spacing};
+use crate::viewport::guides::{Guides, visible_plane, visible_spacing};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::Navigator;
 use crate::viewport::renderer::{GpuMesh, SceneRenderer};
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::viewport::test_scene;
+use crate::workspace::Workspace;
 
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
 const MINIMUM_SIZE: LogicalSize<u32> = LogicalSize::new(640, 400);
@@ -131,12 +133,12 @@ struct Session {
     bodies: Vec<Mesh>,
     meshes: Vec<GpuMesh>,
     contacts: Vec<FloorContact>,
-    volume: BuildVolume,
+    workspace: Workspace,
     navigator: Navigator,
     pointer_locked: bool,
     egui: egui_winit::State,
     painter: EguiPainter,
-    panel: ViewPanel,
+    panel: WorkspacePanel,
     stats: FrameStats,
     /// When the process started, until the first frame has been presented.
     awaiting_first_frame: Option<Instant>,
@@ -174,7 +176,8 @@ impl Session {
             Some(gpu.max_texture_dimension() as usize),
         );
         let bodies = test_scene::bodies();
-        let volume = BuildVolume::default();
+        let workspace = Workspace::default();
+        let [min, max] = workspace.sheet(WorkPlane::XY);
         let mut session = Self {
             targets: RenderTargets::new(&gpu.device, size, surface.scene_format()),
             scene: SceneRenderer::new(&gpu.device, surface.scene_format()),
@@ -184,11 +187,11 @@ impl Session {
                 .collect(),
             contacts: bodies.iter().filter_map(FloorContact::of).collect(),
             bodies,
-            volume,
-            navigator: Navigator::new(Camera::framing(volume.min(), volume.max()), size.as_dvec2()),
+            workspace,
+            navigator: Navigator::new(Camera::framing(min, max), size.as_dvec2()),
             pointer_locked: false,
             painter: EguiPainter::new(&gpu.device, surface.overlay_format()),
-            panel: ViewPanel { show_stats },
+            panel: WorkspacePanel::new(show_stats),
             stats: FrameStats::new(STATS_WINDOW_FRAMES),
             awaiting_first_frame: Some(started),
             last_frame: None,
@@ -271,30 +274,52 @@ impl Session {
         let ctx = self.egui.egui_ctx().clone();
         let summary = self.stats.summary();
         let camera = self.navigator.camera();
-        let floor = FloorView {
-            locked: camera.is_floor_locked(),
-            beneath: camera.is_beneath_floor(),
-        };
-        let status = ViewStatus {
-            orientation: camera.orientation(),
-            plane: visible_plane(camera),
-            view: camera.standard_view(),
-            projection: camera.projection(),
-            beneath_floor: camera.is_beneath_floor(),
-            build_volume: self.volume.size,
-            grid_spacing: visible_spacing(camera, size.as_dvec2()),
-        };
-        let mut lock_floor = floor.locked;
+        let plane = visible_plane(camera);
+        let sheet_before = self.workspace.sheet(plane);
+        let mid_edit = self.panel.is_editing();
+        let was_locked = camera.is_floor_locked();
+        let mut lock_floor = was_locked;
         let mut chosen_view = None;
+        let mut covered = 0.0;
         let mut output = ctx.run_pass(input, |ctx| {
-            lock_floor = self.panel.show(ctx, summary, floor);
+            // First, so that everything else shows the unit and size just chosen.
+            self.panel.show(ctx, &mut self.workspace, &self.contacts);
+            let bar = toolbar::show(ctx, &mut lock_floor);
+            if self.panel.show_stats {
+                stats_readout::show(ctx, summary);
+            }
+            let unit = self.workspace.unit;
+            let status = ViewStatus {
+                orientation: camera.orientation(),
+                plane,
+                view: camera.standard_view(),
+                projection: camera.projection(),
+                beneath_floor: camera.is_beneath_floor(),
+                grid_spacing: visible_spacing(camera, size.as_dvec2(), unit),
+                unit,
+            };
             chosen_view = compass::show(ctx, status);
-            floor_tags::show(ctx, camera, size.as_dvec2(), &self.contacts);
+            let screen = ctx.content_rect();
+            covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
+            let room = screen.with_max_y(bar.top());
+            let viewport = size.as_dvec2();
+            edge_numbers::show(
+                ctx,
+                camera,
+                viewport,
+                &self.workspace,
+                &self.contacts,
+                screen,
+            );
+            floor_tags::show(ctx, camera, viewport, &self.contacts, &self.workspace, room);
         });
+        let sheet = self.workspace.sheet(plane);
+        self.navigator
+            .follow_workspace(sheet_before, sheet, covered, mid_edit);
         if let Some(view) = chosen_view {
             self.navigator.show(view, &self.bodies);
         }
-        if lock_floor != floor.locked {
+        if lock_floor != was_locked {
             self.navigator.lock_floor(lock_floor, &self.bodies);
         }
         if self.navigator.is_looking() {
@@ -319,7 +344,7 @@ impl Session {
         let guides = Guides::new(
             self.navigator.camera(),
             size.as_dvec2(),
-            self.volume,
+            self.workspace,
             &self.contacts,
         );
         self.scene.draw(
