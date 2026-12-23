@@ -3,12 +3,16 @@
 use egui::{Button, Id, LayerId, Popup, PopupCloseBehavior, PopupKind, Pos2, RichText, Ui};
 
 use super::length_box::pad_rows;
+use crate::viewport::floor_contact::Standing;
 
 const WIDTH: f32 = 170.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
     SelectWhole,
+    /// The face that was right-clicked.
+    SelectFace(u32),
+    SnapToFloor,
     Move,
     Delete,
 }
@@ -16,6 +20,8 @@ pub enum Choice {
 #[derive(Debug, Default)]
 pub struct BodyMenu {
     at: Pos2,
+    /// The face there.
+    face: Option<u32>,
 }
 
 impl BodyMenu {
@@ -23,9 +29,10 @@ impl BodyMenu {
         Id::unique("body menu")
     }
 
-    /// Opens the menu at a position in points, or moves it there.
-    pub fn open(&mut self, ctx: &egui::Context, at: Pos2) {
+    /// Opens the menu at a position in points, or moves it there. `face` is what is under it.
+    pub fn open(&mut self, ctx: &egui::Context, at: Pos2, face: Option<u32>) {
         self.at = at;
+        self.face = face;
         Popup::open_id(ctx, Self::id());
     }
 
@@ -35,35 +42,44 @@ impl BodyMenu {
         }
     }
 
-    /// Draws the menu if it is open, and returns what was chosen from it. `is_whole` says whether
-    /// the whole body is selected already.
-    pub fn show(&self, ctx: &egui::Context, is_whole: bool) -> Option<Choice> {
+    /// Draws the menu if it is open, and returns what was chosen from it. `whole` says how the
+    /// body stands on the floor, if all of it is selected already.
+    pub fn show(&self, ctx: &egui::Context, whole: Option<Standing>) -> Option<Choice> {
         let shown = Popup::new(Self::id(), ctx.clone(), self.at, LayerId::background())
             .kind(PopupKind::Menu)
             .open_memory(None)
             .close_behavior(PopupCloseBehavior::CloseOnClick)
             .width(WIDTH)
-            .show(|ui| rows(ui, is_whole));
+            .show(|ui| rows(ui, whole, self.face));
         shown.and_then(|shown| shown.inner)
     }
 }
 
-fn rows(ui: &mut Ui, is_whole: bool) -> Option<Choice> {
+fn rows(ui: &mut Ui, whole: Option<Standing>, face: Option<u32>) -> Option<Choice> {
     pad_rows(ui);
     let mut chosen = None;
-    let mut row = |choice: Choice, name: &str, key: &str| {
-        let row = Button::selectable(false, name).right_text(RichText::new(key).weak());
-        if ui.add(row).clicked() {
-            chosen = Some(choice);
+    let mut row = |choice: Option<Choice>, name: &str, aside: &str| {
+        let row = Button::selectable(false, name).right_text(RichText::new(aside).weak());
+        if ui.add_enabled(choice.is_some(), row).clicked() {
+            chosen = choice;
             // The menu closes by itself for the mouse, but not for the keyboard.
             ui.close();
         }
     };
-    if !is_whole {
-        row(Choice::SelectWhole, "Select whole object", "");
+    if let Some(standing) = whole {
+        if let Some(face) = face {
+            row(Some(Choice::SelectFace(face)), "Single face", "");
+        }
+        if standing == Standing::Touching {
+            row(None, "Snap to floor", "On the floor");
+        } else {
+            row(Some(Choice::SnapToFloor), "Snap to floor", "");
+        }
+    } else {
+        row(Some(Choice::SelectWhole), "Select whole object", "");
     }
-    row(Choice::Move, "Move", "");
-    row(Choice::Delete, "Delete object", "Del");
+    row(Some(Choice::Move), "Move", "");
+    row(Some(Choice::Delete), "Delete object", "Del");
     chosen
 }
 
@@ -79,7 +95,7 @@ mod tests {
     struct Rig {
         screen: Screen,
         menu: BodyMenu,
-        is_whole: bool,
+        whole: Option<Standing>,
         chosen: Vec<Choice>,
     }
 
@@ -88,18 +104,18 @@ mod tests {
             let mut rig = Self {
                 screen: Screen::new(vec2(640.0, 400.0)),
                 menu: BodyMenu::default(),
-                is_whole: false,
+                whole: None,
                 chosen: Vec::new(),
             };
             rig.settle();
-            rig.menu.open(&rig.screen.ctx, at);
+            rig.menu.open(&rig.screen.ctx, at, Some(3));
             rig.settle();
             rig
         }
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
-                self.chosen.extend(self.menu.show(ctx, self.is_whole));
+                self.chosen.extend(self.menu.show(ctx, self.whole));
             });
         }
 
@@ -121,6 +137,37 @@ mod tests {
             assert_eq!(rig.chosen, [choice]);
             assert!(!rig.screen.shows("Move"), "it stays open");
         }
+    }
+
+    #[test]
+    fn a_body_that_is_selected_whole_can_be_let_go_of_but_for_one_face() {
+        let mut rig = Rig::opened_at(AT);
+        assert!(!rig.screen.shows("Single face"), "that is what is selected");
+        rig.whole = Some(Standing::Touching);
+        rig.settle();
+        rig.with(|screen, ui| screen.click("Single face", 0, ui));
+        assert_eq!(rig.chosen, [Choice::SelectFace(3)]);
+        rig.menu.open(&rig.screen.ctx, AT, None);
+        rig.settle();
+        assert!(rig.screen.shows("Move") && !rig.screen.shows("Single face"));
+    }
+
+    #[test]
+    fn only_a_whole_body_that_is_off_the_floor_can_be_snapped_to_it() {
+        let mut rig = Rig::opened_at(AT);
+        assert!(!rig.screen.shows("Snap to floor"));
+        for standing in [Standing::Above(0.02), Standing::Below(7.0)] {
+            let mut rig = Rig::opened_at(AT);
+            rig.whole = Some(standing);
+            rig.settle();
+            rig.with(|screen, ui| screen.click("Snap to floor", 0, ui));
+            assert_eq!(rig.chosen, [Choice::SnapToFloor]);
+        }
+        rig.whole = Some(Standing::Touching);
+        rig.settle();
+        assert!(rig.screen.shows("On the floor"));
+        rig.with(|screen, ui| screen.click("Snap to floor", 0, ui));
+        assert_eq!(rig.chosen, [], "it is there already");
     }
 
     #[test]
@@ -162,7 +209,7 @@ mod tests {
     fn a_body_that_is_selected_whole_is_not_offered_that_again() {
         let mut rig = Rig::opened_at(AT);
         assert!(rig.screen.shows("Select whole object"));
-        rig.is_whole = true;
+        rig.whole = Some(Standing::Touching);
         rig.settle();
         assert!(!rig.screen.shows("Select whole object") && rig.screen.shows("Move"));
     }
@@ -170,7 +217,7 @@ mod tests {
     #[test]
     fn the_menu_moves_when_it_is_opened_again_somewhere_else() {
         let mut rig = Rig::opened_at(AT);
-        rig.menu.open(&rig.screen.ctx, pos2(100.0, 100.0));
+        rig.menu.open(&rig.screen.ctx, pos2(100.0, 100.0), None);
         rig.settle();
         let area = rig.screen.area(BodyMenu::id());
         assert!(area.min.distance(pos2(100.0, 100.0)) < 4.0, "{area}");

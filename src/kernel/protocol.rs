@@ -8,10 +8,14 @@ use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 
 /// Names a body. The app chooses these, so it can refer to a body before that has been made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BodyId(pub u32);
 
-#[derive(Clone, Debug)]
+/// Names one edit in the history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StepId(pub u32);
+
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(
     not(test),
     expect(
@@ -58,6 +62,10 @@ pub enum KernelCommand {
         body: BodyId,
         by: DVec3,
     },
+    /// Moves a body straight up or down until its lowest point is on the floor.
+    SnapToFloor {
+        body: BodyId,
+    },
     FilletEdges {
         body: BodyId,
         edges: Vec<u32>,
@@ -71,6 +79,15 @@ pub enum KernelCommand {
     },
     DeleteBody {
         body: BodyId,
+    },
+    /// Makes everything so far the starting point, which cannot be undone.
+    StartHistory,
+    Undo,
+    Redo,
+    /// Leaves one edit out, or puts it back, without undoing those after it.
+    SwitchStep {
+        step: StepId,
+        on: bool,
     },
     ExportStep {
         bodies: Vec<BodyId>,
@@ -96,10 +113,34 @@ impl KernelCommand {
             | Self::ExtrudeFace { body, .. }
             | Self::ResizeBody { body, .. }
             | Self::MoveBody { body, .. }
+            | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body } => Some(*body),
-            Self::ExportStep { .. } | Self::ExportStl { .. } => None,
+            Self::StartHistory
+            | Self::Undo
+            | Self::Redo
+            | Self::SwitchStep { .. }
+            | Self::ExportStep { .. }
+            | Self::ExportStl { .. } => None,
+        }
+    }
+
+    /// The body that this uses up, if any.
+    pub fn tool(&self) -> Option<BodyId> {
+        match self {
+            Self::BooleanOp { tool, .. } => Some(*tool),
+            _ => None,
+        }
+    }
+
+    /// What kind of body this makes, if it makes a new one.
+    pub fn kind_made(&self) -> Option<&'static str> {
+        match self {
+            Self::CreateBox { .. } => Some("box"),
+            Self::CreateCylinder { .. } => Some("cylinder"),
+            Self::CreatePrism { .. } => Some("shape"),
+            _ => None,
         }
     }
 
@@ -112,9 +153,14 @@ impl KernelCommand {
             Self::ExtrudeFace { .. } => "ExtrudeFace",
             Self::ResizeBody { .. } => "ResizeBody",
             Self::MoveBody { .. } => "MoveBody",
+            Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::DeleteBody { .. } => "DeleteBody",
+            Self::StartHistory => "StartHistory",
+            Self::Undo => "Undo",
+            Self::Redo => "Redo",
+            Self::SwitchStep { .. } => "SwitchStep",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
         }
@@ -147,6 +193,14 @@ pub enum Boolean {
     Intersect,
 }
 
+/// What came of one command.
+#[derive(Clone, Debug)]
+pub struct Answer {
+    pub result: KernelResult,
+    /// The history after it, unless the command could not be finished.
+    pub past: Option<Past>,
+}
+
 #[derive(Clone, Debug)]
 pub enum KernelResult {
     MeshUpdate {
@@ -159,6 +213,12 @@ pub enum KernelResult {
     },
     BodyDeleted {
         body: BodyId,
+    },
+    /// The model after a change to its history.
+    Rebuilt {
+        /// Only the bodies that came out differently.
+        updated: Vec<Updated>,
+        removed: Vec<BodyId>,
     },
     ExportComplete {
         path: PathBuf,
@@ -173,12 +233,62 @@ pub enum KernelResult {
 }
 
 impl KernelResult {
-    /// The body that this is about, if it is about just one.
-    pub fn body(&self) -> Option<BodyId> {
+    /// The bodies that this is about.
+    pub fn bodies(&self) -> Vec<BodyId> {
         match self {
-            Self::MeshUpdate { body, .. } | Self::BodyDeleted { body } => Some(*body),
-            Self::KernelError { body, .. } => *body,
-            Self::ExportComplete { .. } => None,
+            Self::MeshUpdate { body, .. } | Self::BodyDeleted { body } => vec![*body],
+            Self::Rebuilt { updated, removed } => {
+                let updated = updated.iter().map(|updated| updated.body);
+                updated.chain(removed.iter().copied()).collect()
+            }
+            Self::KernelError { body, .. } => Vec::from_iter(*body),
+            Self::ExportComplete { .. } => Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct Updated {
+    pub body: BodyId,
+    pub mesh: Mesh,
+    /// How the body stands on the floor.
+    pub contact: FloorContact,
+}
+
+/// One thing that Undo takes back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    Edit(StepId),
+    Switch { step: StepId, on: bool },
+}
+
+/// Every edit since the start of the history, as it stands now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Past {
+    /// Oldest first, with those that have been undone at the end.
+    pub rows: Vec<Row>,
+    /// What Undo and Redo would do next.
+    pub undo: Option<Turn>,
+    pub redo: Option<Turn>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub step: StepId,
+    pub command: KernelCommand,
+    /// What to call the body that it is about, such as "box 2".
+    pub name: String,
+    pub state: RowState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowState {
+    InEffect,
+    /// Switched off.
+    Off,
+    /// Its body is not there, because of another edit that is switched off or not possible.
+    Resting,
+    /// Not possible any more, with the reason in words for the user.
+    Failed(String),
+    Undone,
 }

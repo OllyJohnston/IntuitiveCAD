@@ -22,6 +22,7 @@ const LIT: Color32 = Color32::from_rgb(245, 246, 250);
 const UNLIT: Color32 = Color32::from_rgb(150, 153, 162);
 const ON_FILL: Color32 = Color32::from_rgb(46, 66, 112);
 const ON_EDGE: Color32 = Color32::from_rgb(96, 132, 210);
+const IMPOSSIBLE: Color32 = Color32::from_rgb(78, 80, 88);
 const HOVER_FILL: Color32 = Color32::from_rgb(48, 50, 57);
 const KEY_FILL: Color32 = Color32::from_rgb(52, 55, 64);
 
@@ -29,6 +30,9 @@ const KEY_FILL: Color32 = Color32::from_rgb(52, 55, 64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
     Select,
+    Undo,
+    Redo,
+    History,
     Shape(ShapeKind),
     Plane,
     Lock,
@@ -49,7 +53,7 @@ pub struct Hint<'a> {
     pub name: &'a str,
     /// The key that does the same.
     pub key: Option<&'static str>,
-    pub purpose: &'static str,
+    pub purpose: &'a str,
 }
 
 /// Shows whether something is on, and switches it when pressed.
@@ -66,6 +70,16 @@ pub fn switch(ui: &mut Ui, tool: Tool, icon: Icon, is_on: bool, hint: &Hint<'_>)
     response.widget_info(info);
     let state = if is_on { "Now on." } else { "Now off." };
     explain(response, hint, state)
+}
+
+/// Does something when pressed, unless there is nothing to do.
+pub fn action(ui: &mut Ui, tool: Tool, icon: Icon, is_possible: bool, hint: &Hint<'_>) -> Response {
+    let response = background(ui, tool, SIZE, false);
+    let color = if is_possible { LIT } else { IMPOSSIBLE };
+    let square = Rect::from_center_size(response.rect.center(), Vec2::splat(ICON_SIZE));
+    icon.paint(ui.painter(), square, color, Accent::Plain);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, is_possible, hint.name));
+    explain(response, hint, "")
 }
 
 /// Shows a picture of what is chosen from a list.

@@ -61,6 +61,7 @@ mod tests {
     use glam::DVec3;
 
     use super::*;
+    use crate::kernel::protocol::Past;
     use crate::ui::PANEL_GAP;
     use crate::ui::test_support::{Screen, key_event};
     use crate::ui::toolbar::{self, Tools};
@@ -104,7 +105,8 @@ mod tests {
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
-                let bar = toolbar::show(ctx, &mut self.tools, self.plane, self.unit);
+                let past = Past::default();
+                let bar = toolbar::show(ctx, &mut self.tools, &past, self.plane, self.unit).rect;
                 let Some(kind) = self.tools.shape else {
                     return;
                 };

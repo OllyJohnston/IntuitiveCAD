@@ -1,15 +1,19 @@
-//! Holds every solid, and carries out one command at a time on them.
+//! Holds every solid and how it came to be, and carries out one command at a time on them.
 
 use std::collections::HashMap;
 use std::fs;
+use std::mem;
 use std::path::PathBuf;
+use std::rc::Rc;
 
-use cadrum::{Solid, Step, Tessellation};
+use cadrum::{Solid, Tessellation};
 
-use super::protocol::{BodyId, KernelCommand, KernelResult};
-use super::shape::{Outcome, Shape, explain};
-use super::tessellator::mesh_of;
-use crate::viewport::floor_contact::FloorContact;
+use super::protocol::{BodyId, KernelCommand, KernelResult, Past, StepId, Updated};
+use super::shape::{Outcome, explain};
+use super::steps::{Bodies, Body, Made, apply, inputs, work_out};
+use super::timeline::{Step, Timeline, Trouble};
+
+const GONE: &str = "That body is no longer there.";
 
 /// Finer than a 3D printer can follow.
 const PRINT_DETAIL: Tessellation = Tessellation {
@@ -18,9 +22,29 @@ const PRINT_DETAIL: Tessellation = Tessellation {
     relative_linear: false,
 };
 
+/// What came of a step the last time, and what it was worked out from.
+struct Done {
+    from: Vec<Option<Rc<Body>>>,
+    made: Made,
+}
+
+impl Done {
+    fn is_from(&self, inputs: &[Option<Rc<Body>>]) -> bool {
+        let is_same = |(a, b): (&Option<Rc<Body>>, &Option<Rc<Body>>)| match (a, b) {
+            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.from.iter().zip(inputs).all(is_same)
+    }
+}
+
 #[derive(Default)]
 pub struct Modeler {
-    shapes: HashMap<BodyId, Shape>,
+    bodies: Bodies,
+    timeline: Timeline,
+    /// Spares working out again whatever a change to the history makes no difference to.
+    done: HashMap<StepId, Done>,
 }
 
 impl Modeler {
@@ -35,64 +59,16 @@ impl Modeler {
             })
     }
 
+    /// Every edit so far, as it stands now.
+    pub fn past(&self) -> Past {
+        self.timeline.past()
+    }
+
     fn try_execute(&mut self, command: KernelCommand) -> Outcome<KernelResult> {
         match command {
-            KernelCommand::CreateBox {
-                body,
-                min,
-                size,
-                color,
-            } => self.add(body, || Shape::cuboid(min, size, color)),
-            KernelCommand::CreateCylinder {
-                body,
-                base,
-                height,
-                radius,
-                color,
-            } => self.add(body, || Shape::cylinder(base, height, radius, color)),
-            KernelCommand::CreatePrism {
-                body,
-                outline,
-                sweep,
-                color,
-            } => self.add(body, || Shape::prism(&outline, sweep, color)),
-            KernelCommand::ExtrudeFace {
-                body,
-                face,
-                distance,
-            } => self.change(body, |shape| shape.extrude(face, distance)),
-            KernelCommand::ResizeBody {
-                body,
-                size,
-                anchors,
-            } => self.change(body, |shape| shape.resize(size, anchors)),
-            KernelCommand::MoveBody { body, by } => self.change(body, |shape| shape.moved_by(by)),
-            KernelCommand::FilletEdges {
-                body,
-                edges,
-                radius,
-            } => self.change(body, |shape| shape.fillet(&edges, radius)),
-            KernelCommand::BooleanOp {
-                body,
-                tool,
-                operation,
-            } => {
-                if body == tool {
-                    return Err("A body cannot be combined with itself.".into());
-                }
-                let combined = self.shape(body)?.combine(self.shape(tool)?, operation)?;
-                let result = self.store(body, combined, Some(tool))?;
-                self.shapes.remove(&tool);
-                Ok(result)
-            }
-            KernelCommand::DeleteBody { body } => {
-                self.shape(body)?;
-                self.shapes.remove(&body);
-                Ok(KernelResult::BodyDeleted { body })
-            }
             KernelCommand::ExportStep { bodies, path } => {
                 let mut file = Vec::new();
-                Solid::write_step(self.solids(&bodies)?, &mut file, Step::default())
+                Solid::write_step(self.solids(&bodies)?, &mut file, cadrum::Step::default())
                     .map_err(explain)?;
                 save(path, &file)
             }
@@ -103,62 +79,111 @@ impl Modeler {
                     .map_err(explain)?;
                 save(path, &file)
             }
+            KernelCommand::StartHistory => Ok(self.rebuild(Timeline::start)),
+            KernelCommand::Undo => Ok(self.rebuild(Timeline::undo)),
+            KernelCommand::Redo => Ok(self.rebuild(Timeline::redo)),
+            KernelCommand::SwitchStep { step, on } => {
+                Ok(self.rebuild(|timeline| timeline.switch(step, on)))
+            }
+            edit => self.edit(edit),
         }
     }
 
-    fn add(
-        &mut self,
-        body: BodyId,
-        make: impl FnOnce() -> Outcome<Shape>,
-    ) -> Outcome<KernelResult> {
-        if self.shapes.contains_key(&body) {
+    /// Carries out something new. Only what works goes down in the history.
+    fn edit(&mut self, edit: KernelCommand) -> Outcome<KernelResult> {
+        let body = edit.body().ok_or("There is nothing to change.")?;
+        if edit.kind_made().is_some() && self.bodies.contains_key(&body) {
             return Err("There is already a body with that number.".into());
         }
-        self.store(body, make()?, None)
+        if edit.tool() == Some(body) {
+            return Err("A body cannot be combined with itself.".into());
+        }
+        let from = inputs(&edit, &self.bodies);
+        let made = work_out(&edit, &self.bodies).map_err(|trouble| match trouble {
+            Trouble::Resting => GONE.into(),
+            Trouble::Failed(reason) => reason,
+        })?;
+        apply(&edit, made.clone(), &mut self.bodies);
+        let consumed = edit.tool();
+        let step = self.timeline.add(edit);
+        let result = made.as_ref().map_or_else(
+            || KernelResult::BodyDeleted { body },
+            |made| KernelResult::MeshUpdate {
+                body,
+                mesh: made.mesh.clone().into(),
+                contact: made.contact.clone(),
+                consumed,
+            },
+        );
+        let made = Ok(made);
+        self.done.insert(step, Done { from, made });
+        Ok(result)
     }
 
-    fn change(
-        &mut self,
-        body: BodyId,
-        change: impl FnOnce(&Shape) -> Outcome<Shape>,
-    ) -> Outcome<KernelResult> {
-        let changed = change(self.shape(body)?)?;
-        self.store(body, changed, None)
+    /// Changes the history, and works out the model that it leads to. Nothing is kept until all of
+    /// it has been worked out.
+    fn rebuild(&mut self, change: impl FnOnce(&mut Timeline)) -> KernelResult {
+        let mut timeline = self.timeline.clone();
+        change(&mut timeline);
+        self.done.retain(|&step, _| timeline.has(step));
+        let mut bodies = Bodies::new();
+        let mut troubles = HashMap::new();
+        for step in timeline.wanted() {
+            match self.recall(step, &bodies) {
+                Ok(made) => apply(&step.command, made, &mut bodies),
+                Err(trouble) => {
+                    troubles.insert(step.id, trouble);
+                }
+            }
+        }
+        timeline.note(troubles);
+        self.timeline = timeline;
+        let before = mem::replace(&mut self.bodies, bodies);
+        changes(&before, &self.bodies)
     }
 
-    /// Keeps a shape once it has proved that it can be drawn.
-    fn store(
-        &mut self,
-        body: BodyId,
-        shape: Shape,
-        consumed: Option<BodyId>,
-    ) -> Outcome<KernelResult> {
-        let mesh = mesh_of(&shape).map_err(explain)?;
-        let contact = FloorContact::of(&mesh).ok_or("Nothing would be left of the body.")?;
-        self.shapes.insert(body, shape);
-        Ok(KernelResult::MeshUpdate {
-            body,
-            mesh: mesh.into(),
-            contact,
-            consumed,
-        })
-    }
-
-    fn shape(&self, body: BodyId) -> Outcome<&Shape> {
-        self.shapes
-            .get(&body)
-            .ok_or_else(|| "That body is no longer there.".into())
+    /// What a step makes of these bodies, which is often what it made of them before.
+    fn recall(&mut self, step: &Step, bodies: &Bodies) -> Made {
+        let from = inputs(&step.command, bodies);
+        if let Some(done) = self.done.get(&step.id).filter(|done| done.is_from(&from)) {
+            return done.made.clone();
+        }
+        let made = work_out(&step.command, bodies);
+        let done = Done {
+            from,
+            made: made.clone(),
+        };
+        self.done.insert(step.id, done);
+        made
     }
 
     fn solids(&self, bodies: &[BodyId]) -> Outcome<Vec<&Solid>> {
         if bodies.is_empty() {
             return Err("No bodies were chosen.".into());
         }
-        bodies
-            .iter()
-            .map(|&body| self.shape(body).map(|shape| &shape.solid))
-            .collect()
+        let solid = |body| self.bodies.get(body).map(|body| &body.shape.solid);
+        let solids = bodies.iter().map(|body| solid(body).ok_or(GONE.into()));
+        solids.collect()
     }
+}
+
+/// What to tell the app about, in the order that the bodies were made.
+fn changes(before: &Bodies, after: &Bodies) -> KernelResult {
+    let is_new = |(id, body): &(&BodyId, &Rc<Body>)| {
+        let old = before.get(id);
+        old.is_none_or(|old| !Rc::ptr_eq(old, body))
+    };
+    let updated = after.iter().filter(is_new).map(|(&body, made)| Updated {
+        body,
+        mesh: made.mesh.clone(),
+        contact: made.contact.clone(),
+    });
+    let mut updated: Vec<_> = updated.collect();
+    updated.sort_by_key(|updated| updated.body);
+    let removed = before.keys().filter(|&body| !after.contains_key(body));
+    let mut removed: Vec<_> = removed.copied().collect();
+    removed.sort();
+    KernelResult::Rebuilt { updated, removed }
 }
 
 fn save(path: PathBuf, file: &[u8]) -> Outcome<KernelResult> {
@@ -173,7 +198,7 @@ mod tests {
 
     use glam::{DVec3, Vec3};
 
-    use super::super::protocol::{Anchor, Boolean};
+    use super::super::protocol::{Anchor, Boolean, RowState};
     use super::*;
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::mesh::Mesh;
@@ -252,7 +277,7 @@ mod tests {
     fn a_name_in_use_is_not_given_to_a_second_body() {
         let mut modeler = modeler();
         assert_refused(modeler.execute(block()));
-        assert_eq!(modeler.shapes.len(), 2);
+        assert_eq!(modeler.bodies.len(), 2);
     }
 
     #[test]
@@ -271,7 +296,7 @@ mod tests {
         assert!(matches!(deleted, KernelResult::BodyDeleted { body: BLOCK }));
         assert_refused(modeler.execute(cut()));
         assert_refused(modeler.execute(delete()));
-        assert_eq!(modeler.shapes.len(), 1);
+        assert_eq!(modeler.bodies.len(), 1);
     }
 
     #[test]
@@ -363,7 +388,7 @@ mod tests {
             tool: BLOCK,
             operation: Boolean::Union,
         }));
-        assert_eq!(modeler.shapes.len(), 2);
+        assert_eq!(modeler.bodies.len(), 2);
     }
 
     #[test]
@@ -396,7 +421,7 @@ mod tests {
     #[test]
     fn a_failed_command_leaves_every_body_as_it_was() {
         let mut modeler = modeler();
-        let before = modeler.shapes[&BLOCK].solid.id();
+        let before = modeler.bodies[&BLOCK].shape.solid.id();
         for command in [
             KernelCommand::ExtrudeFace {
                 body: BLOCK,
@@ -416,8 +441,242 @@ mod tests {
         ] {
             assert_refused(modeler.execute(command));
         }
-        assert_eq!(modeler.shapes[&BLOCK].solid.id(), before);
-        assert_eq!(modeler.shapes.len(), 2);
+        assert_eq!(modeler.bodies[&BLOCK].shape.solid.id(), before);
+        assert_eq!(modeler.bodies.len(), 2);
+    }
+
+    fn step(modeler: &Modeler, row: usize) -> StepId {
+        modeler.past().rows[row].step
+    }
+
+    fn switch(modeler: &mut Modeler, row: usize, on: bool) -> KernelResult {
+        let step = step(modeler, row);
+        modeler.execute(KernelCommand::SwitchStep { step, on })
+    }
+
+    fn slide(by: DVec3) -> KernelCommand {
+        KernelCommand::MoveBody { body: BLOCK, by }
+    }
+
+    /// Everything that can be told about every body, and in what order.
+    fn model(modeler: &Modeler) -> Vec<(u32, Vec<(u32, String)>)> {
+        let bodies = modeler.bodies.iter();
+        let mut model: Vec<_> = bodies
+            .map(|(id, body)| (id.0, parts(&body.mesh, DVec3::ZERO)))
+            .collect();
+        model.sort();
+        model
+    }
+
+    fn rebuilt(result: KernelResult) -> (Vec<BodyId>, Vec<BodyId>) {
+        match result {
+            KernelResult::Rebuilt { updated, removed } => {
+                let updated = updated.into_iter().map(|updated| updated.body);
+                (updated.collect(), removed)
+            }
+            other => panic!("not rebuilt: {other:?}"),
+        }
+    }
+
+    /// A block with a hole, moved and stretched.
+    fn edited() -> Modeler {
+        let mut modeler = modeler();
+        let stretch = KernelCommand::ExtrudeFace {
+            body: BLOCK,
+            face: 0,
+            distance: 7.0,
+        };
+        for command in [
+            stretch,
+            cut(),
+            slide(DVec3::X * 40.0),
+            slide(DVec3::Y * 9.0),
+        ] {
+            updated(modeler.execute(command));
+        }
+        modeler
+    }
+
+    #[test]
+    fn undoing_and_redoing_everything_ends_where_it_began() {
+        let mut modeler = edited();
+        let mut models = vec![model(&modeler)];
+        for _ in 0..6 {
+            modeler.execute(KernelCommand::Undo);
+            models.push(model(&modeler));
+            assert!(models[models.len() - 2] != models[models.len() - 1]);
+        }
+        assert!(modeler.bodies.is_empty());
+        while let Some(expected) = models.pop() {
+            assert_eq!(model(&modeler), expected);
+            modeler.execute(KernelCommand::Redo);
+        }
+    }
+
+    #[test]
+    fn a_deleted_body_and_a_used_up_one_come_back() {
+        let mut modeler = modeler();
+        modeler.execute(KernelCommand::DeleteBody { body: DRILL });
+        assert_eq!(
+            rebuilt(modeler.execute(KernelCommand::Undo)),
+            (vec![DRILL], vec![])
+        );
+        updated(modeler.execute(cut()));
+        let undone = rebuilt(modeler.execute(KernelCommand::Undo));
+        assert_eq!(undone, (vec![BLOCK, DRILL], vec![]));
+        assert_eq!(
+            rebuilt(modeler.execute(KernelCommand::Redo)),
+            (vec![BLOCK], vec![DRILL])
+        );
+    }
+
+    #[test]
+    fn switching_an_edit_off_keeps_the_later_ones_and_on_again_brings_it_back() {
+        let mut modeler = edited();
+        let before = model(&modeler);
+        let lowest = |modeler: &Modeler| modeler.bodies[&BLOCK].contact.bounds[0];
+        let at = lowest(&modeler);
+        assert_eq!(
+            rebuilt(switch(&mut modeler, 4, false)),
+            (vec![BLOCK], vec![])
+        );
+        assert!(lowest(&modeler).abs_diff_eq(at - DVec3::X * 40.0, 1e-9));
+        for row in 0..6 {
+            switch(&mut modeler, row, false);
+            switch(&mut modeler, row, true);
+        }
+        switch(&mut modeler, 4, true);
+        assert_eq!(model(&modeler), before);
+    }
+
+    #[test]
+    fn only_what_comes_out_differently_is_worked_out_and_sent_again() {
+        let mut modeler = modeler();
+        updated(modeler.execute(slide(DVec3::X)));
+        updated(modeler.execute(slide(DVec3::Y)));
+        let drill = Rc::clone(&modeler.bodies[&DRILL]);
+        let block = Rc::clone(&modeler.bodies[&BLOCK]);
+        assert_eq!(
+            rebuilt(switch(&mut modeler, 2, false)),
+            (vec![BLOCK], vec![])
+        );
+        assert!(Rc::ptr_eq(&drill, &modeler.bodies[&DRILL]));
+        switch(&mut modeler, 2, true);
+        modeler.execute(KernelCommand::Undo);
+        modeler.execute(KernelCommand::Undo);
+        // Undoing and redoing find everything as it was, however long it took to make.
+        let last = Rc::clone(&modeler.bodies[&BLOCK]);
+        modeler.execute(KernelCommand::Undo);
+        modeler.execute(KernelCommand::Redo);
+        assert!(Rc::ptr_eq(&last, &modeler.bodies[&BLOCK]) && !Rc::ptr_eq(&last, &block));
+    }
+
+    #[test]
+    fn what_was_there_to_begin_with_cannot_be_undone() {
+        let mut modeler = modeler();
+        modeler.execute(KernelCommand::StartHistory);
+        assert_eq!(modeler.past(), Past::default());
+        assert_eq!(
+            rebuilt(modeler.execute(KernelCommand::Undo)),
+            (vec![], vec![])
+        );
+        assert_eq!(modeler.bodies.len(), 2);
+    }
+
+    #[test]
+    fn edits_wait_for_a_body_that_is_not_there() {
+        let mut modeler = edited();
+        assert_eq!(
+            rebuilt(switch(&mut modeler, 0, false)),
+            (vec![DRILL], vec![BLOCK])
+        );
+        let states = |modeler: &Modeler| -> Vec<_> {
+            let rows = modeler.past().rows.into_iter();
+            rows.map(|row| row.state).collect()
+        };
+        use RowState::{InEffect, Off, Resting};
+        let expected = [Off, InEffect, Resting, Resting, Resting, Resting];
+        assert_eq!(states(&modeler), expected);
+        switch(&mut modeler, 0, true);
+        assert_eq!(states(&modeler), [const { InEffect }; 6]);
+        // Moved after its deletion was switched off, and then deleted all the same.
+        let mut modeler = self::modeler();
+        modeler.execute(KernelCommand::DeleteBody { body: BLOCK });
+        switch(&mut modeler, 2, false);
+        updated(modeler.execute(slide(DVec3::X)));
+        switch(&mut modeler, 2, true);
+        assert_eq!(states(&modeler)[2..], [InEffect, Resting]);
+    }
+
+    #[test]
+    fn an_edit_that_is_no_longer_possible_says_why_and_the_rest_still_works() {
+        let mut modeler = modeler();
+        let tall = KernelCommand::ResizeBody {
+            body: BLOCK,
+            size: DVec3::splat(60.0),
+            anchors: [Anchor::Min; 3],
+        };
+        updated(modeler.execute(tall));
+        let edge = modeler.bodies[&BLOCK].mesh.outline[0].edge;
+        let round = KernelCommand::FilletEdges {
+            body: BLOCK,
+            edges: vec![edge],
+            radius: 25.0,
+        };
+        updated(modeler.execute(round));
+        updated(modeler.execute(slide(DVec3::X * 5.0)));
+        switch(&mut modeler, 2, false);
+        let rows = modeler.past().rows;
+        let RowState::Failed(reason) = &rows[3].state else {
+            panic!("{:?}", rows[3].state);
+        };
+        assert!(!reason.is_empty());
+        assert_eq!(rows[4].state, RowState::InEffect);
+        assert_eq!(modeler.bodies[&BLOCK].contact.bounds[0].x, 5.0);
+        switch(&mut modeler, 2, true);
+        assert_eq!(modeler.past().rows[3].state, RowState::InEffect);
+    }
+
+    #[test]
+    fn an_edit_that_fails_at_first_never_enters_the_history() {
+        let mut modeler = modeler();
+        let before = modeler.past();
+        assert_refused(modeler.execute(KernelCommand::ExtrudeFace {
+            body: BLOCK,
+            face: 9999,
+            distance: 5.0,
+        }));
+        assert_eq!(modeler.past(), before);
+    }
+
+    #[test]
+    fn a_body_snapped_to_the_floor_stays_there_whatever_is_switched_off_before() {
+        let on_its_side = KernelCommand::CreateCylinder {
+            body: BLOCK,
+            base: DVec3::new(3.0, 4.0, 55.5),
+            height: DVec3::X * 30.0,
+            radius: 7.3,
+            color: Vec3::ONE,
+        };
+        for made in [block(), on_its_side] {
+            for lift in [40.3, -77.7] {
+                let mut modeler = Modeler::default();
+                updated(modeler.execute(made.clone()));
+                updated(modeler.execute(slide(DVec3::new(6.0, 0.0, lift))));
+                let before = modeler.bodies[&BLOCK].contact.bounds[0];
+                updated(modeler.execute(KernelCommand::SnapToFloor { body: BLOCK }));
+                let is_down = |modeler: &Modeler| {
+                    let contact = &modeler.bodies[&BLOCK].contact;
+                    assert_eq!(contact.standing, Standing::Touching);
+                    assert!(contact.bounds[0].z.abs() < 1e-9, "{}", contact.bounds[0].z);
+                    contact.bounds[0].truncate()
+                };
+                let across = is_down(&modeler);
+                assert!(across.abs_diff_eq(before.truncate(), 1e-9));
+                switch(&mut modeler, 1, false);
+                assert!(is_down(&modeler).abs_diff_eq(across - glam::DVec2::X * 6.0, 1e-9));
+            }
+        }
     }
 
     /// One test, because the library keeps the state of its STEP reader and writer globally.

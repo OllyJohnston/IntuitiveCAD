@@ -1,0 +1,691 @@
+//! The list of everything done so far, down the left side, where any one thing can be switched off.
+
+use egui::{
+    Align, Area, Color32, Frame, Id, Label, Rect, Response, RichText, Role, ScrollArea, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
+};
+use glam::DVec3;
+
+use super::{BACKDROP, MARGIN, PANEL_GAP, to_color};
+use crate::kernel::protocol::{BodyId, Boolean, KernelCommand, Past, Row, RowState, StepId, Turn};
+use crate::units::LengthUnit;
+use crate::viewport::axes::Axis;
+use crate::viewport::guides::OVERHANG_COLOR;
+
+const PADDING: i8 = 10;
+const WIDTH: f32 = 230.0;
+const TITLE_SIZE: f32 = 13.0;
+const DETAIL_SIZE: f32 = 12.0;
+const ROW_PADDING: Vec2 = Vec2::new(4.0, 4.0);
+const SWITCH_SIZE: Vec2 = Vec2::new(28.0, 16.0);
+/// Between a switch and the words beside it.
+const SWITCH_GAP: f32 = 8.0;
+
+const PLAIN: Color32 = Color32::from_rgb(225, 227, 233);
+const FAINT: Color32 = Color32::from_rgb(150, 153, 162);
+/// For what has been switched off or undone.
+const FADED: Color32 = Color32::from_rgb(112, 115, 124);
+const ROW_FILL: Color32 = Color32::from_rgb(40, 43, 51);
+const ON_FILL: Color32 = Color32::from_rgb(62, 98, 184);
+const HERE: Color32 = Color32::from_rgb(255, 225, 40);
+
+pub fn list_id() -> Id {
+    Id::unique("history list")
+}
+
+fn switch_id(step: StepId) -> Id {
+    Id::unique(("history switch", step))
+}
+
+/// What happened on the list.
+#[derive(Debug)]
+pub struct Shown {
+    /// The space it takes up.
+    pub area: Rect,
+    /// The body of the edit being pointed at.
+    pub pointed_at: Option<BodyId>,
+    /// What to ask of the kernel.
+    pub asked: Option<KernelCommand>,
+}
+
+/// Where on the screen the list may go: down the left side, below the frame stats, and above
+/// whichever of the bars along the bottom reach that far across.
+pub fn room(screen: Rect, stats: Option<Rect>, bars: [Rect; 2]) -> Rect {
+    let mut room = screen.shrink(MARGIN);
+    if let Some(stats) = stats {
+        room.min.y = stats.bottom() + PANEL_GAP;
+    }
+    let right = room.left() + WIDTH + 2.0 * f32::from(PADDING);
+    for bar in bars.into_iter().filter(|bar| bar.left() < right) {
+        room.max.y = room.bottom().min(bar.top() - PANEL_GAP);
+    }
+    room
+}
+
+/// Draws the list in as much of `room` as it needs.
+pub fn show(ctx: &egui::Context, past: &Past, unit: LengthUnit, room: Rect) -> Shown {
+    let (mut pointed_at, mut asked) = (None, None);
+    let area = Area::new(list_id()).fixed_pos(room.min).show(ctx, |ui| {
+        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
+        frame.inner_margin(PADDING).show(ui, |ui| {
+            ui.set_width(WIDTH);
+            ui.label(RichText::new("History").strong().size(14.0));
+            if past.rows.is_empty() {
+                let purpose = "Each change you make will be listed here.";
+                ui.label(RichText::new(purpose).color(FAINT));
+            }
+            let height = room.bottom() - ui.cursor().top() - f32::from(PADDING);
+            let height = height.max(0.0);
+            // Otherwise it would keep to the height that it had with fewer edits.
+            let list = ScrollArea::vertical().min_scrolled_height(height);
+            let list = list.max_height(height);
+            list.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                let in_effect = |row: &&Row| row.state != RowState::Undone;
+                let done = past.rows.iter().filter(in_effect).count();
+                for (index, row) in past.rows.iter().enumerate() {
+                    if index == done {
+                        here(ui);
+                    }
+                    let (shown, switch) = edit(ui, row, unit);
+                    if shown.contains_pointer() {
+                        pointed_at = row.command.body();
+                    }
+                    if switch.is_some_and(|switch| switch.clicked()) {
+                        let (step, on) = (row.step, row.state == RowState::Off);
+                        asked = Some(KernelCommand::SwitchStep { step, on });
+                    }
+                    if index + 1 == done {
+                        follow(ui, row.step, shown.rect);
+                    }
+                }
+            });
+        });
+    });
+    Shown {
+        area: area.response.rect,
+        pointed_at,
+        asked,
+    }
+}
+
+/// Scrolls to the latest edit in effect, whenever that has become a different one.
+fn follow(ui: &Ui, latest: StepId, rect: Rect) {
+    let before = ui.data_mut(|data| {
+        let last = data.get_temp_mut_or(list_id(), None);
+        last.replace(latest)
+    });
+    if before != Some(latest) {
+        ui.scroll_to_rect(rect, Some(Align::Center));
+    }
+}
+
+/// The line between what is in effect and what has been undone.
+fn here(ui: &mut Ui) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("You are here").color(HERE).size(DETAIL_SIZE));
+        let (_, rest) = ui.allocate_space(Vec2::new(ui.available_width(), 1.0));
+        ui.painter()
+            .hline(rest.x_range(), rest.center().y, Stroke::new(1.0, HERE));
+    });
+}
+
+/// One edit, with its switch unless it has been undone. Out of sight, only its place is kept, so
+/// that a long history costs no more to show than a short one.
+fn edit(ui: &mut Ui, row: &Row, unit: LengthUnit) -> (Response, Option<Response>) {
+    let height_id = Id::unique(("history row", row.step));
+    if let Some(height) = ui.data(|data| data.get_temp(height_id)) {
+        let size = Vec2::new(WIDTH, height);
+        if !ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, size)) {
+            return (ui.allocate_response(size, Sense::hover()), None);
+        }
+    }
+    let (shown, switch) = edit_in_sight(ui, row, unit);
+    ui.data_mut(|data| data.insert_temp(height_id, shown.rect.height()));
+    (shown, switch)
+}
+
+fn edit_in_sight(ui: &mut Ui, row: &Row, unit: LengthUnit) -> (Response, Option<Response>) {
+    let behind = ui.painter().add(egui::Shape::Noop);
+    let whole = UiBuilder::new().sense(Sense::hover());
+    let shown = ui.scope_builder(whole, |ui| {
+        let frame = Frame::new().inner_margin(ROW_PADDING);
+        let shown = frame.show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = SWITCH_GAP;
+                let switch = switch(ui, row);
+                ui.vertical(|ui| words(ui, row, unit));
+                ui.add_space(ui.available_width());
+                switch
+            })
+            .inner
+        });
+        shown.inner
+    });
+    if shown.response.contains_pointer() {
+        let fill = egui::Shape::rect_filled(shown.response.rect, 4.0, ROW_FILL);
+        ui.painter().set(behind, fill);
+    }
+    (shown.response, shown.inner)
+}
+
+fn words(ui: &mut Ui, row: &Row, unit: LengthUnit) {
+    let [what, how] = describe(row, unit);
+    let [bright, faint] = colors(&row.state);
+    let mut line = |words: &str, size: f32, color: Color32, is_struck: bool| {
+        let mut words = RichText::new(words).size(size).color(color);
+        if is_struck {
+            words = words.strikethrough();
+        }
+        ui.add(Label::new(words).selectable(false).wrap());
+    };
+    let is_off = row.state == RowState::Off;
+    line(&what, TITLE_SIZE, bright, is_off);
+    if !how.is_empty() {
+        line(&capitalised(&how), DETAIL_SIZE, faint, is_off);
+    }
+    match &row.state {
+        RowState::Failed(reason) => line(reason, DETAIL_SIZE, to_color(OVERHANG_COLOR), false),
+        RowState::Resting => {
+            line(
+                "Waiting for its object to come back.",
+                DETAIL_SIZE,
+                HERE,
+                false,
+            );
+        }
+        RowState::InEffect | RowState::Off | RowState::Undone => {}
+    }
+}
+
+/// What to write an edit in, and what goes under it.
+fn colors(state: &RowState) -> [Color32; 2] {
+    match state {
+        RowState::InEffect | RowState::Resting => [PLAIN, FAINT],
+        RowState::Off | RowState::Undone => [FADED, FADED],
+        RowState::Failed(_) => [to_color(OVERHANG_COLOR), FAINT],
+    }
+}
+
+fn switch(ui: &mut Ui, row: &Row) -> Option<Response> {
+    let (_, rect) = ui.allocate_space(SWITCH_SIZE);
+    if row.state == RowState::Undone {
+        return None;
+    }
+    let is_on = row.state != RowState::Off;
+    let response = ui.interact(rect, switch_id(row.step), Sense::click());
+    let edge = if response.hovered() || response.has_focus() {
+        Color32::WHITE
+    } else {
+        FAINT
+    };
+    let (fill, knob) = if is_on {
+        (ON_FILL, rect.right() - rect.height() / 2.0)
+    } else {
+        (Color32::TRANSPARENT, rect.left() + rect.height() / 2.0)
+    };
+    let round = rect.height() / 2.0;
+    let stroke = Stroke::new(1.0, edge);
+    let painter = ui.painter();
+    painter.rect(rect, round, fill, stroke, StrokeKind::Inside);
+    painter.circle_filled(egui::pos2(knob, rect.center().y), round - 4.0, edge);
+    response.widget_info(|| WidgetInfo::selected(Role::Switch, true, is_on, "In effect"));
+    Some(response)
+}
+
+/// What Undo or Redo would do, in words.
+pub fn describe_turn(past: &Past, turn: Turn, is_undo: bool, unit: LengthUnit) -> String {
+    let (Turn::Edit(step) | Turn::Switch { step, .. }) = turn;
+    let does = match turn {
+        Turn::Edit(_) if is_undo => "Takes back",
+        Turn::Edit(_) => "Does again",
+        Turn::Switch { on, .. } if on == is_undo => "Switches off",
+        Turn::Switch { .. } => "Switches back on",
+    };
+    let row = past.rows.iter().find(|row| row.step == step);
+    let [what, how] = row.map(|row| describe(row, unit)).unwrap_or_default();
+    if how.is_empty() {
+        format!("{does}: {what}.")
+    } else {
+        format!("{does}: {what}, {how}.")
+    }
+}
+
+/// What an edit did, and by how much.
+fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
+    let name = &row.name;
+    let sides = |size: DVec3| {
+        let [x, y, z] = size.to_array().map(|side| unit.figure(side));
+        format!("{x} × {y} × {z} {}", unit.symbol())
+    };
+    let nothing = String::new;
+    match &row.command {
+        KernelCommand::CreateBox { size, .. } => [format!("Add {name}"), sides(*size)],
+        KernelCommand::CreateCylinder { height, radius, .. } => {
+            let across = unit.figure(2.0 * radius);
+            let length = unit.describe(height.length());
+            [format!("Add {name}"), format!("Ø {across} × {length}")]
+        }
+        KernelCommand::CreatePrism { .. } => [format!("Add {name}"), nothing()],
+        KernelCommand::ExtrudeFace { distance, .. } => {
+            let by = unit.describe_change(*distance);
+            [format!("Extrude a face of {name}"), by]
+        }
+        KernelCommand::ResizeBody { size, .. } => [format!("Resize {name}"), sides(*size)],
+        KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
+        KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
+        KernelCommand::FilletEdges { radius, .. } => {
+            let radius = unit.describe(*radius);
+            [format!("Round edges of {name}"), format!("radius {radius}")]
+        }
+        KernelCommand::BooleanOp { operation, .. } => {
+            let what = match operation {
+                Boolean::Union => format!("Join an object to {name}"),
+                Boolean::Subtract => format!("Cut an object out of {name}"),
+                Boolean::Intersect => format!("Keep where an object meets {name}"),
+            };
+            [what, nothing()]
+        }
+        KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
+        KernelCommand::StartHistory
+        | KernelCommand::Undo
+        | KernelCommand::Redo
+        | KernelCommand::SwitchStep { .. }
+        | KernelCommand::ExportStep { .. }
+        | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
+    }
+}
+
+/// How far a move went each way, leaving out what is too little to show.
+fn distances(by: DVec3, unit: LengthUnit) -> String {
+    let moved = Axis::ALL.into_iter().filter_map(|axis| {
+        let by = by[axis as usize];
+        let name = match axis {
+            Axis::X | Axis::Y => axis.name(),
+            Axis::Z => "height",
+        };
+        (unit.figure(by) != "0").then(|| format!("{name} {}", unit.describe_change(by)))
+    });
+    moved.collect::<Vec<_>>().join(", ")
+}
+
+fn capitalised(words: &str) -> String {
+    let mut letters = words.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Key, Pos2, Shape, pos2, vec2};
+    use glam::{DVec3, Vec3};
+
+    use super::*;
+    use crate::ui::test_support::Screen;
+
+    const UNIT: LengthUnit = LengthUnit::Millimetre;
+    const ROOM: Rect = Rect::from_min_max(pos2(12.0, 12.0), pos2(400.0, 500.0));
+
+    fn row(step: u32, command: KernelCommand, state: RowState) -> Row {
+        Row {
+            step: StepId(step),
+            command,
+            name: "box 1".into(),
+            state,
+        }
+    }
+
+    fn slide(by: DVec3) -> KernelCommand {
+        KernelCommand::MoveBody {
+            body: BodyId(6),
+            by,
+        }
+    }
+
+    fn block() -> KernelCommand {
+        KernelCommand::CreateBox {
+            body: BodyId(6),
+            min: DVec3::ZERO,
+            size: DVec3::new(25.0, 30.5, 20.0),
+            color: Vec3::ONE,
+        }
+    }
+
+    /// An edit in every state there is.
+    fn past() -> Past {
+        let failed = RowState::Failed("The radius is too large for these edges.".into());
+        let body = BodyId(6);
+        let rows = vec![
+            row(0, block(), RowState::InEffect),
+            row(1, slide(DVec3::X * 40.0), RowState::Off),
+            row(2, slide(DVec3::Z * -12.0), failed),
+            row(3, KernelCommand::SnapToFloor { body }, RowState::Resting),
+            row(4, KernelCommand::DeleteBody { body }, RowState::Undone),
+        ];
+        Past {
+            rows,
+            undo: Some(Turn::Edit(StepId(3))),
+            redo: Some(Turn::Edit(StepId(4))),
+        }
+    }
+
+    struct Rig {
+        screen: Screen,
+        past: Past,
+        room: Rect,
+        last: Shown,
+        asked: Vec<KernelCommand>,
+    }
+
+    impl Rig {
+        fn new(past: Past) -> Self {
+            Self::in_room(past, ROOM)
+        }
+
+        fn in_room(past: Past, room: Rect) -> Self {
+            let mut rig = Self {
+                screen: Screen::new(vec2(800.0, 600.0)),
+                past,
+                room,
+                last: Shown {
+                    area: Rect::NOTHING,
+                    pointed_at: None,
+                    asked: None,
+                },
+                asked: Vec::new(),
+            };
+            rig.settle();
+            rig
+        }
+
+        fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
+            act(&mut self.screen, &mut |ctx| {
+                self.last = show(ctx, &self.past, UNIT, self.room);
+                self.asked.extend(self.last.asked.clone());
+            });
+        }
+
+        fn settle(&mut self) {
+            self.with(|screen, ui| screen.settle(ui));
+        }
+
+        fn flip(&mut self, step: u32) {
+            let at = self.screen.widget(switch_id(StepId(step))).center();
+            self.with(|screen, ui| screen.click_at(at, ui));
+        }
+
+        fn hover(&mut self, at: Pos2) {
+            self.with(|screen, ui| screen.hover(at, ui));
+        }
+
+        fn area(&self) -> Rect {
+            self.screen.area(list_id())
+        }
+    }
+
+    #[test]
+    fn an_edit_is_told_in_plain_words_and_the_unit_in_use() {
+        let told = |command: KernelCommand, unit| {
+            let [what, how] = describe(&row(0, command, RowState::InEffect), unit);
+            format!("{what} | {how}")
+        };
+        let millimetre = |command| told(command, UNIT);
+        assert_eq!(millimetre(block()), "Add box 1 | 25 × 30.5 × 20 mm");
+        assert_eq!(
+            told(block(), LengthUnit::Centimetre),
+            "Add box 1 | 2.5 × 3.05 × 2 cm"
+        );
+        let round = KernelCommand::CreateCylinder {
+            body: BodyId(6),
+            base: DVec3::ZERO,
+            height: DVec3::Y * -60.0,
+            radius: 12.0,
+            color: Vec3::ONE,
+        };
+        assert_eq!(millimetre(round), "Add box 1 | Ø 24 × 60 mm");
+        assert_eq!(millimetre(slide(DVec3::X * 40.0)), "Move box 1 | X +40 mm");
+        // What is too little to show is left out.
+        let both = slide(DVec3::new(1e-9, -3.0, 12.5));
+        assert_eq!(millimetre(both), "Move box 1 | Y -3 mm, height +12.5 mm");
+        let body = BodyId(6);
+        let snap = KernelCommand::SnapToFloor { body };
+        assert_eq!(millimetre(snap), "Snap box 1 to floor | ");
+        assert_eq!(
+            millimetre(KernelCommand::DeleteBody { body }),
+            "Delete box 1 | "
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_say_what_they_would_do() {
+        let past = past();
+        let step = StepId(1);
+        let say = |turn, is_undo| describe_turn(&past, turn, is_undo, UNIT);
+        assert_eq!(
+            say(Turn::Edit(step), true),
+            "Takes back: Move box 1, X +40 mm."
+        );
+        assert_eq!(
+            say(Turn::Edit(StepId(4)), false),
+            "Does again: Delete box 1."
+        );
+        for (on, is_undo) in [(false, true), (true, false)] {
+            let said = say(Turn::Switch { step, on }, is_undo);
+            assert_eq!(said, "Switches back on: Move box 1, X +40 mm.");
+        }
+        for (on, is_undo) in [(true, true), (false, false)] {
+            let said = say(Turn::Switch { step, on }, is_undo);
+            assert_eq!(said, "Switches off: Move box 1, X +40 mm.");
+        }
+    }
+
+    #[test]
+    fn every_edit_is_listed_oldest_first_with_the_undone_ones_below_a_line() {
+        let rig = Rig::new(past());
+        let height = |words: &str| rig.screen.find(words, 0).y;
+        let order = [
+            "History",
+            "Add box 1",
+            "X +40 mm",
+            "Height -12 mm",
+            "Snap box 1 to floor",
+            "You are here",
+            "Delete box 1",
+        ];
+        assert!(order.map(height).is_sorted(), "{:?}", order.map(height));
+        let mut all_done = past();
+        all_done.rows.truncate(2);
+        assert!(!Rig::new(all_done).screen.shows("You are here"));
+    }
+
+    #[test]
+    fn an_edit_that_is_not_in_effect_says_why() {
+        let rig = Rig::new(past());
+        assert!(rig.screen.shows("The radius is too large for these edges."));
+        assert!(rig.screen.shows("Waiting for its object to come back."));
+    }
+
+    #[test]
+    fn an_edit_that_is_not_possible_stands_out_in_red() {
+        let [title, _] = colors(&RowState::Failed("Too far.".into()));
+        assert!(
+            title.r() > 200 && title.g() < 120 && title.b() < 120,
+            "{title:?}"
+        );
+        assert_ne!(title, colors(&RowState::InEffect)[0]);
+    }
+
+    #[test]
+    fn an_empty_history_says_what_it_is_for() {
+        let rig = Rig::new(Past::default());
+        assert!(rig.screen.shows("History"));
+        assert!(
+            rig.screen
+                .shows("Each change you make will be listed here.")
+        );
+    }
+
+    #[test]
+    fn a_switch_asks_once_for_that_edit_only() {
+        for (step, on) in [(0, false), (1, true), (2, false), (3, false)] {
+            let mut rig = Rig::new(past());
+            rig.flip(step);
+            let step = StepId(step);
+            assert_eq!(rig.asked, [KernelCommand::SwitchStep { step, on }]);
+        }
+    }
+
+    #[test]
+    fn what_is_undone_cannot_be_switched() {
+        let mut rig = Rig::new(past());
+        let words = rig.screen.find("Delete box 1", 0);
+        let switches = rig.screen.widget(switch_id(StepId(0)));
+        let beside = pos2(switches.center().x, words.y);
+        rig.with(|screen, ui| screen.click_at(beside, ui));
+        assert_eq!(rig.asked, []);
+    }
+
+    #[test]
+    fn a_switch_looks_different_when_it_is_off() {
+        let rig = Rig::new(past());
+        let look = |step: u32| -> Vec<Shape> {
+            let own = rig.screen.widget(switch_id(StepId(step)));
+            let shapes = rig.screen.shapes.iter();
+            let within = |shape: &&Shape| own.contains_rect(shape.visual_bounding_rect());
+            let to_corner = |mut shape: Shape| {
+                shape.translate(-own.min.to_vec2());
+                shape
+            };
+            shapes.filter(within).cloned().map(to_corner).collect()
+        };
+        assert!(!look(0).is_empty());
+        assert_ne!(look(0), look(1));
+    }
+
+    #[test]
+    fn pointing_at_an_edit_tells_which_body_it_is_about() {
+        let mut rig = Rig::new(past());
+        for words in ["Add box 1", "X +40 mm", "Delete box 1"] {
+            rig.hover(rig.screen.find(words, 0));
+            assert_eq!(rig.last.pointed_at, Some(BodyId(6)), "{words}");
+        }
+        rig.hover(rig.screen.find("History", 0));
+        assert_eq!(rig.last.pointed_at, None);
+        rig.hover(pos2(700.0, 550.0));
+        assert_eq!(rig.last.pointed_at, None);
+    }
+
+    fn long(count: u32, undone: u32) -> Past {
+        let state = |step| {
+            if step < count - undone {
+                RowState::InEffect
+            } else {
+                RowState::Undone
+            }
+        };
+        let rows = (0..count).map(|step| {
+            let by = DVec3::X * f64::from(step + 1);
+            row(step, slide(by), state(step))
+        });
+        Past {
+            rows: rows.collect(),
+            ..Past::default()
+        }
+    }
+
+    #[test]
+    fn a_long_list_stays_in_its_room_and_follows_the_latest_edit() {
+        let room = Rect::from_min_max(pos2(12.0, 90.0), pos2(400.0, 300.0));
+        let mut rig = Rig::in_room(long(60, 0), room);
+        let is_in_view = |rig: &Rig, words: &str| {
+            let shown = rig.screen.words.iter().find(|(shown, _)| shown == words);
+            shown.is_some_and(|(_, at)| rig.area().contains_rect(*at))
+        };
+        for _ in 0..40 {
+            rig.settle();
+        }
+        assert!(room.contains_rect(rig.area()), "{}", rig.area());
+        assert!(is_in_view(&rig, "X +60 mm") && !is_in_view(&rig, "X +1 mm"));
+        rig.past = long(60, 55);
+        for _ in 0..40 {
+            rig.settle();
+        }
+        assert!(is_in_view(&rig, "X +5 mm") && !is_in_view(&rig, "X +60 mm"));
+        // It can still be scrolled to look at the rest.
+        let at = rig.area().center();
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -200.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        rig.with(|screen, ui| screen.frame(vec![egui::Event::PointerMoved(at), wheel], ui));
+        for _ in 0..40 {
+            rig.settle();
+        }
+        assert!(is_in_view(&rig, "X +60 mm"));
+    }
+
+    #[test]
+    fn the_list_grows_with_each_edit_while_there_is_room() {
+        let mut rig = Rig::new(Past::default());
+        for count in 1..=8 {
+            rig.past = long(count, 0);
+            rig.settle();
+        }
+        assert!(rig.screen.shows("X +1 mm") && rig.screen.shows("X +8 mm"));
+        let first = rig.screen.widget(switch_id(StepId(0)));
+        assert!(rig.area().contains_rect(first), "{first} in {}", rig.area());
+        assert!(rig.area().height() > 8.0 * 36.0, "{}", rig.area());
+    }
+
+    #[test]
+    fn edits_out_of_sight_take_no_time_but_keep_their_place() {
+        let room = Rect::from_min_max(pos2(12.0, 12.0), pos2(400.0, 300.0));
+        let mut rig = Rig::in_room(long(60, 0), room);
+        for _ in 0..40 {
+            rig.settle();
+        }
+        let is_drawn = |step| {
+            let switch = rig.screen.ctx.read_response(switch_id(StepId(step)));
+            switch.is_some()
+        };
+        assert!(is_drawn(59) && !is_drawn(0));
+        assert!((0..60).filter(|&step| is_drawn(step)).count() < 12);
+    }
+
+    #[test]
+    fn the_list_goes_around_whatever_else_is_there() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let bar = Rect::from_min_max(pos2(340.0, 750.0), pos2(940.0, 800.0));
+        let strip = Rect::from_min_max(pos2(420.0, 660.0), pos2(860.0, 742.0));
+        let free = room(screen, None, [bar, strip]);
+        assert_eq!((free.min, free.bottom()), (pos2(12.0, 12.0), 788.0));
+        let stats = Rect::from_min_size(pos2(12.0, 12.0), vec2(120.0, 60.0));
+        assert_eq!(room(screen, Some(stats), [bar, strip]).top(), 80.0);
+        // In a small window both bars reach under it.
+        let small = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
+        let bar = Rect::from_min_max(pos2(20.0, 350.0), pos2(620.0, 400.0));
+        let strip = Rect::from_min_max(pos2(100.0, 260.0), pos2(540.0, 342.0));
+        assert_eq!(room(small, None, [bar, bar]).bottom(), 342.0);
+        assert_eq!(room(small, None, [bar, strip]).bottom(), 252.0);
+    }
+
+    #[test]
+    fn a_short_list_takes_no_more_room_than_it_needs() {
+        let rig = Rig::new(long(2, 0));
+        assert_eq!(rig.area().min, ROOM.min);
+        assert!(rig.area().height() < 170.0, "{}", rig.area());
+        assert!(rig.area().width() < 270.0, "{}", rig.area());
+    }
+
+    #[test]
+    fn a_switch_can_be_reached_and_flipped_from_the_keyboard() {
+        let mut rig = Rig::new(long(2, 0));
+        rig.with(|screen, ui| screen.press(Key::Tab, ui));
+        rig.with(|screen, ui| screen.press(Key::Space, ui));
+        let step = StepId(0);
+        assert_eq!(rig.asked, [KernelCommand::SwitchStep { step, on: false }]);
+    }
+}

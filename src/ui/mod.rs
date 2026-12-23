@@ -4,6 +4,7 @@ pub mod body_menu;
 pub mod compass;
 pub mod edge_numbers;
 pub mod floor_tags;
+pub mod history_list;
 mod icons;
 mod length_box;
 pub mod marker;
@@ -115,6 +116,7 @@ mod tests {
     use super::toolbar::Tools;
     use super::*;
     use crate::grid::Grid;
+    use crate::kernel::protocol::Past;
     use crate::snap::Snap;
     use crate::units::LengthUnit;
     use crate::viewport::axes::WorkPlane;
@@ -137,7 +139,8 @@ mod tests {
     }
 
     fn show_tools(ctx: &egui::Context, tools: &mut Tools) {
-        toolbar::show(ctx, tools, WorkPlane::XY, LengthUnit::Millimetre);
+        let past = Past::default();
+        toolbar::show(ctx, tools, &past, WorkPlane::XY, LengthUnit::Millimetre);
     }
 
     /// On the toolbar's button for staying above the floor.
@@ -261,7 +264,7 @@ mod tests {
             workspace.unit = unit;
             workspace.grid = Grid::Preset(2);
             screen.settle(&mut |ctx| {
-                toolbar::show(ctx, &mut tools, WorkPlane::XY, unit);
+                toolbar::show(ctx, &mut tools, &Past::default(), WorkPlane::XY, unit);
                 let sheet = Sheet {
                     workspace,
                     plane: WorkPlane::XY,

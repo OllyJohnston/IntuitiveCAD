@@ -26,6 +26,7 @@ use winit::event_loop::EventLoop;
 
 use crate::app::{App, KernelReady};
 use crate::gpu::InitError;
+use crate::kernel::protocol::KernelCommand;
 use crate::kernel::worker::Kernel;
 
 const DEFAULT_LOG_FILTER: &str = "warn,IntuitiveCAD=info";
@@ -56,6 +57,7 @@ fn run(started: Instant, show_stats: bool) -> Result<(), InitError> {
     // Asked for first, so that the kernel works on them while the window opens.
     opening_scene::commands()
         .into_iter()
+        .chain([KernelCommand::StartHistory])
         .for_each(|command| kernel.send(command));
     let mut app = App::new(started, show_stats, kernel);
     event_loop.run_app(&mut app)?;

@@ -11,13 +11,13 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use super::modeler::Modeler;
-use super::protocol::{KernelCommand, KernelResult};
+use super::protocol::{Answer, KernelCommand, KernelResult};
 
 /// The app's end of the kernel. Dropping it stops the kernel after the command in hand,
 /// or once the last file already asked for has been saved.
 pub struct Kernel {
     commands: Option<Sender<KernelCommand>>,
-    results: Receiver<KernelResult>,
+    results: Receiver<Answer>,
     closing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -25,12 +25,20 @@ pub struct Kernel {
 impl Kernel {
     /// Calls `wake` from the kernel's thread each time that a result is ready.
     pub fn start(wake: impl Fn() + Send + 'static) -> io::Result<Self> {
-        let mut modeler = Modeler::default();
-        Self::run(move |command| modeler.execute(command), wake)
+        let work = || {
+            let mut modeler = Modeler::default();
+            move |command| {
+                let result = modeler.execute(command);
+                let past = Some(modeler.past());
+                Answer { result, past }
+            }
+        };
+        Self::run(work, wake)
     }
 
-    fn run(
-        mut execute: impl FnMut(KernelCommand) -> KernelResult + Send + 'static,
+    /// `start_work` is called on the new thread, which nothing that it makes ever leaves.
+    fn run<W: FnMut(KernelCommand) -> Answer>(
+        start_work: impl FnOnce() -> W + Send + 'static,
         wake: impl Fn() + Send + 'static,
     ) -> io::Result<Self> {
         let (commands, inbox) = unbounded::<KernelCommand>();
@@ -40,6 +48,7 @@ impl Kernel {
         let thread = thread::Builder::new()
             .name("kernel".into())
             .spawn(move || {
+                let mut execute = start_work();
                 let mut carry_out = |command: KernelCommand| {
                     let result = carry_out(&mut execute, command);
                     if outbox.send(result).is_ok() {
@@ -73,16 +82,13 @@ impl Kernel {
     }
 
     /// The results that are ready, without waiting for more.
-    pub fn results(&self) -> impl Iterator<Item = KernelResult> {
+    pub fn results(&self) -> impl Iterator<Item = Answer> {
         self.results.try_iter()
     }
 }
 
 /// Carries out a command, and reports a crash like any other failure.
-fn carry_out(
-    execute: &mut impl FnMut(KernelCommand) -> KernelResult,
-    command: KernelCommand,
-) -> KernelResult {
+fn carry_out(execute: &mut impl FnMut(KernelCommand) -> Answer, command: KernelCommand) -> Answer {
     let (name, body) = (command.name(), command.body());
     let started = Instant::now();
     // A command replaces a body only once all has gone well, so one that crashes leaves nothing
@@ -90,10 +96,13 @@ fn carry_out(
     let result = catch_unwind(AssertUnwindSafe(|| execute(command)));
     let took = started.elapsed();
     log::debug!(command = name, took:?; "Kernel command finished");
-    result.unwrap_or_else(|_| KernelResult::KernelError {
-        body,
-        command: name,
-        message: "The shape could not be worked out.".into(),
+    result.unwrap_or_else(|_| Answer {
+        result: KernelResult::KernelError {
+            body,
+            command: name,
+            message: "The shape could not be worked out.".into(),
+        },
+        past: None,
     })
 }
 
@@ -139,10 +148,16 @@ mod tests {
         }
     }
 
-    fn done(command: &KernelCommand) -> KernelResult {
-        KernelResult::ExportComplete {
-            path: command.name().into(),
+    fn done(command: &KernelCommand) -> Answer {
+        let path = command.name().into();
+        Answer {
+            result: KernelResult::ExportComplete { path },
+            past: None,
         }
+    }
+
+    fn results(kernel: &Kernel) -> Vec<KernelResult> {
+        kernel.results().map(|answer| answer.result).collect()
     }
 
     #[test]
@@ -151,7 +166,10 @@ mod tests {
         let kernel = Kernel::start(move || wake.send(()).expect("a listener")).expect("a thread");
         kernel.send(block(1, 20.0));
         woken.recv_timeout(PATIENCE).expect("woken");
-        let results: Vec<_> = kernel.results().collect();
+        let answers: Vec<_> = kernel.results().collect();
+        let past = answers[0].past.as_ref().expect("a history");
+        assert_eq!(past.rows[0].command, block(1, 20.0));
+        let results: Vec<_> = answers.into_iter().map(|answer| answer.result).collect();
         assert!(matches!(
             results[..],
             [KernelResult::MeshUpdate {
@@ -169,8 +187,8 @@ mod tests {
             held.recv().expect("released");
             done(&command)
         };
-        let kernel =
-            Kernel::run(slow, move || wake.send(()).expect("a listener")).expect("a thread");
+        let kernel = Kernel::run(move || slow, move || wake.send(()).expect("a listener"))
+            .expect("a thread");
         // Nothing is released until all has been asked for, so this ends only if it never waits.
         for body in 0..1000 {
             kernel.send(block(body, 20.0));
@@ -193,14 +211,14 @@ mod tests {
             }
             done(&command)
         };
-        let kernel =
-            Kernel::run(fragile, move || wake.send(()).expect("a listener")).expect("a thread");
+        let kernel = Kernel::run(move || fragile, move || wake.send(()).expect("a listener"))
+            .expect("a thread");
         kernel.send(block(1, 20.0));
         kernel.send(block(2, 20.0));
         for _ in 0..2 {
             woken.recv_timeout(PATIENCE).expect("woken");
         }
-        let results: Vec<_> = kernel.results().collect();
+        let results = results(&kernel);
         assert!(matches!(
             results[..],
             [
@@ -226,7 +244,7 @@ mod tests {
             finish.send(command.name()).expect("a listener");
             done(&command)
         };
-        let kernel = Kernel::run(work, || ()).expect("a thread");
+        let kernel = Kernel::run(move || work, || ()).expect("a thread");
         for command in commands {
             kernel.send(command);
         }

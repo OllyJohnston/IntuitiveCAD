@@ -84,6 +84,11 @@ impl FloorContact {
             bounds: [min, max],
         })
     }
+
+    /// The move that puts the body's lowest point exactly on the floor.
+    pub fn to_floor(&self) -> DVec3 {
+        DVec3::NEG_Z * self.bounds[0].z
+    }
 }
 
 /// Lines straight down to the floor from the ends of a body's raised undersides, wherever nothing is

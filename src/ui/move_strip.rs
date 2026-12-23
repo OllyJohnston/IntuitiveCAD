@@ -72,7 +72,7 @@ mod tests {
     use egui::{Key, Vec2, pos2, vec2};
 
     use super::*;
-    use crate::kernel::protocol::BodyId;
+    use crate::kernel::protocol::{BodyId, Past};
     use crate::ui::PANEL_GAP;
     use crate::ui::test_support::Screen;
     use crate::ui::test_support::button;
@@ -119,7 +119,8 @@ mod tests {
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
-                let bar = toolbar::show(ctx, &mut Tools::default(), WorkPlane::XY, self.unit);
+                let (mut tools, past) = (Tools::default(), Past::default());
+                let bar = toolbar::show(ctx, &mut tools, &past, WorkPlane::XY, self.unit).rect;
                 let place = Place {
                     position: self.position,
                     by: self.dragged_by,

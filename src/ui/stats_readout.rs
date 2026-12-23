@@ -1,12 +1,13 @@
 //! Corner readout of how quickly frames are being drawn.
 
-use egui::{Align2, Vec2};
+use egui::{Align2, Rect, Vec2};
 
 use super::{BACKDROP, MARGIN};
 use crate::frame_stats::FrameSummary;
 
-pub fn show(ctx: &egui::Context, summary: Option<FrameSummary>) {
-    egui::Area::new(egui::Id::unique("frame stats"))
+/// Returns the space it takes up.
+pub fn show(ctx: &egui::Context, summary: Option<FrameSummary>) -> Rect {
+    let shown = egui::Area::new(egui::Id::unique("frame stats"))
         .anchor(Align2::LEFT_TOP, Vec2::splat(MARGIN))
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -18,6 +19,7 @@ pub fn show(ctx: &egui::Context, summary: Option<FrameSummary>) {
                     ui.add(egui::Label::new(text).extend());
                 });
         });
+    shown.response.rect
 }
 
 fn readout(summary: Option<FrameSummary>) -> String {
@@ -64,7 +66,9 @@ mod tests {
         let mut rows = 0;
         // The panel starts out only as wide as the words shown before the first figures.
         for summary in [None, None, Some(summary), Some(summary)] {
-            let mut output = ctx.run_pass(Default::default(), |ctx| show(ctx, summary));
+            let mut output = ctx.run_pass(Default::default(), |ctx| {
+                show(ctx, summary);
+            });
             output.textures_delta.clear();
             for clipped in output.shapes {
                 if let egui::Shape::Text(text) = clipped.shape {

@@ -15,7 +15,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::bodies::Bodies;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
-use crate::kernel::protocol::{BodyId, KernelCommand};
+use crate::kernel::protocol::{Answer, BodyId, KernelCommand, Past};
 use crate::kernel::worker::Kernel;
 use crate::mover::{Grip, Mover, position_of};
 use crate::opening_scene;
@@ -33,7 +33,8 @@ use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    edge_numbers, floor_tags, move_arrows, move_strip, shape_strip, stats_readout, toolbar,
+    edge_numbers, floor_tags, history_list, move_arrows, move_strip, shape_strip, stats_readout,
+    toolbar,
 };
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
@@ -203,6 +204,8 @@ struct Session {
     preview: Option<Preview>,
     selection: Selection,
     mover: Mover,
+    /// What the kernel last said of the history.
+    past: Past,
     menu: BodyMenu,
     marker: Marker,
     /// The body being looked at close up, whose sizes are shown.
@@ -266,6 +269,7 @@ impl Session {
             preview: None,
             selection: Selection::default(),
             mover: Mover::default(),
+            past: Past::default(),
             menu: BodyMenu::default(),
             marker: Marker::default(),
             focus: None,
@@ -295,7 +299,10 @@ impl Session {
     /// Takes in whatever the kernel has finished, and reports whether there was anything.
     fn take_kernel_results(&mut self) -> bool {
         let mut any = false;
-        for result in self.kernel.results() {
+        for Answer { result, past } in self.kernel.results() {
+            if let Some(past) = past {
+                self.past = past;
+            }
             match self.shapes.hear(&result) {
                 Some(Outcome::Made(body)) => {
                     self.selection.select_body(body);
@@ -306,11 +313,11 @@ impl Session {
                 None => {}
             }
             self.mover.hear(&result);
-            let body = result.body();
+            let bodies = result.bodies();
             let device = &self.gpu.device;
             self.bodies
                 .apply(result, |mesh| GpuMesh::upload(device, mesh));
-            if let Some(body) = body {
+            for body in bodies {
                 show_where_it_is(&mut self.bodies, &self.mover, device, body);
             }
             any = true;
@@ -551,6 +558,8 @@ impl Session {
         let mut chosen_view = None;
         let mut covered = 0.0;
         let mut delete = false;
+        let mut asked = Vec::new();
+        let mut listed = None;
         let mut chosen = None;
         let is_carrying = self.navigator.is_carrying();
         let hovered = cursor
@@ -565,8 +574,8 @@ impl Session {
                 self.menu.close(ctx);
             }
             // Each press of Escape does the first of these that it can: puts back what is being
-            // dragged, ends typing, closes a list, puts a tool away, closes the panel, lets go of
-            // what is selected, and stops selecting.
+            // dragged, ends typing, closes a list, puts a tool away, closes the panel, closes the
+            // history, lets go of what is selected, and stops selecting.
             if let Some((body, ..)) = self.mover.carried().filter(|_| is_carrying)
                 && ui::take_escape(ctx)
             {
@@ -580,11 +589,12 @@ impl Session {
             // First, so that everything else shows the unit and size just chosen.
             self.panel
                 .show(ctx, &mut self.workspace, self.bodies.contacts());
-            let bar = toolbar::show(ctx, &mut self.tools, followed, self.workspace.unit);
-            if self.panel.show_stats {
-                stats_readout::show(ctx, summary);
-            }
             let unit = self.workspace.unit;
+            let bar = toolbar::show(ctx, &mut self.tools, &self.past, followed, unit);
+            asked = bar.asked;
+            let bar = bar.rect;
+            let is_measuring = self.panel.show_stats;
+            let stats = is_measuring.then(|| stats_readout::show(ctx, summary));
             let viewport = size.as_dvec2();
             sheet = Sheet {
                 workspace: self.workspace,
@@ -601,6 +611,9 @@ impl Session {
                 }
             } else {
                 self.shapes.forget_failure();
+            }
+            if escape_is_free && self.tools.show_history && ui::take_escape(ctx) {
+                self.tools.show_history = false;
             }
             if escape_is_free && ui::take_escape(ctx) {
                 if self.selection.get().is_some() {
@@ -629,8 +642,11 @@ impl Session {
             } else {
                 self.mover.forget_failure();
             }
-            if let Some(selected) = self.selection.get() {
-                chosen = self.menu.show(ctx, selected.part == Part::Whole);
+            if self.selection.get().is_some() {
+                let whole = self.selection.body();
+                let whole = whole.and_then(|body| self.bodies.index_of(body));
+                let standing = whole.map(|index| self.bodies.contacts()[index].standing);
+                chosen = self.menu.show(ctx, standing);
             }
             delete = ui::is_pressed(ctx, egui::Key::Delete);
 
@@ -671,9 +687,17 @@ impl Session {
             let screen = ctx.content_rect();
             covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
             let room = screen.with_max_y(strip.top());
+            let list = self.tools.show_history.then(|| {
+                let room = history_list::room(screen, stats, [bar, strip]);
+                history_list::show(ctx, &self.past, unit, room)
+            });
+            if let Some(list) = &list {
+                listed = list.pointed_at;
+                asked.extend(list.asked.clone());
+            }
             let focus = self.focus.and_then(|body| self.bodies.index_of(body));
             let sized = focus.filter(|_| self.tools.show_sizes);
-            let sizes = sized.map_or_else(SizeLabels::default, |body| {
+            let mut sizes = sized.map_or_else(SizeLabels::default, |body| {
                 SizeLabels::place(
                     ctx,
                     camera,
@@ -684,6 +708,7 @@ impl Session {
                     room,
                 )
             });
+            sizes.taken.extend(list.map(|list| list.area));
             edge_numbers::show(
                 ctx,
                 camera,
@@ -752,7 +777,10 @@ impl Session {
                 _ => self.click(click, sheet, size.as_dvec2()),
             }
         }
-        // Whatever is being dragged has to come to rest before it can go.
+        // Whatever is being dragged has to come to rest before anything else about it changes.
+        if !self.navigator.is_gripping() {
+            asked.into_iter().for_each(|asked| self.kernel.send(asked));
+        }
         let deleted = self.selection.body();
         let deleted = deleted.filter(|_| delete && !self.navigator.is_gripping());
         if let Some(body) = deleted {
@@ -806,7 +834,7 @@ impl Session {
             &with_preview(self.bodies.contacts(), self.preview.as_ref()),
         );
         let cursor = cursor.filter(|&cursor| ui::is_over_viewport(&ctx, cursor));
-        self.light_edges(&mut guides, cursor, size.as_dvec2());
+        self.light_edges(&mut guides, cursor, listed, size.as_dvec2());
         self.scene.draw(
             &self.gpu.queue,
             &mut encoder,
@@ -869,12 +897,22 @@ impl Session {
         }
         let [x, y] = click.cursor.as_vec2().to_array();
         let at = egui::pos2(x, y) / ctx.pixels_per_point();
-        self.menu.open(ctx, at);
+        let ray = self.navigator.camera().ray(click.cursor, self.viewport());
+        let index = self.bodies.index_of(on.body);
+        let face = index.and_then(|index| self.bodies.meshes()[index].face_under(ray));
+        self.menu.open(ctx, at, face.map(|(_, face)| face));
     }
 
     fn choose(&mut self, choice: Choice, body: BodyId) {
         match choice {
             Choice::SelectWhole => self.selection.select_body(body),
+            Choice::SelectFace(face) => {
+                let part = Part::Face(face);
+                self.selection.select(Selected { body, part });
+                // It would only pick the whole object again.
+                self.tools.select = false;
+            }
+            Choice::SnapToFloor => self.snap_to_floor(body),
             Choice::Move => {
                 self.selection.select_body(body);
                 self.tools.select = true;
@@ -882,6 +920,15 @@ impl Session {
             Choice::Delete => self.delete(body),
         }
         self.window.request_redraw();
+    }
+
+    fn snap_to_floor(&mut self, body: BodyId) {
+        let Some(index) = self.bodies.index_of(body) else {
+            return;
+        };
+        let to_floor = self.bodies.contacts()[index].to_floor();
+        self.kernel.send(self.mover.snap_to_floor(body, to_floor));
+        show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
     fn delete(&mut self, body: BodyId) {
@@ -916,8 +963,15 @@ impl Session {
         Some((self.bodies.index_of(body)?, part))
     }
 
-    /// Lights up the edges that are selected, about to be, or of a shape not yet in place.
-    fn light_edges(&self, guides: &mut Guides, cursor: Option<DVec2>, viewport: DVec2) {
+    /// Lights up the edges that are selected, about to be, or of a shape not yet in place, and those
+    /// of a body pointed at in the history.
+    fn light_edges(
+        &self,
+        guides: &mut Guides,
+        cursor: Option<DVec2>,
+        listed: Option<BodyId>,
+        viewport: DVec2,
+    ) {
         let camera = self.navigator.camera();
         let meshes = self.bodies.meshes();
         let cursor = cursor.filter(|_| self.tools.shape.is_none());
@@ -929,7 +983,10 @@ impl Session {
                 edge_near(camera, aim, meshes).map(|(body, edge)| (body, Part::Edge(edge)))
             }
         });
-        let lit = [pointed_at, self.selected_part()].into_iter().flatten();
+        let listed = listed.and_then(|body| self.bodies.index_of(body));
+        let listed = listed.map(|body| (body, Part::Whole));
+        let lit = [pointed_at, listed, self.selected_part()];
+        let lit = lit.into_iter().flatten();
         let lit = lit.flat_map(|(body, part)| meshes[body].pieces_of(part));
         let preview = self.preview.iter();
         let preview = preview.flat_map(|preview| preview.mesh.pieces_of(Part::Whole));

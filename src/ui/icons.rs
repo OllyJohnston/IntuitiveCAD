@@ -18,6 +18,10 @@ const PLANE_FILL: f32 = 0.45;
 pub enum Icon {
     /// The usual arrow of a mouse.
     Pointer,
+    /// An arrow that turns back on itself.
+    Undo,
+    Redo,
+    Clock,
     Box,
     Cylinder,
     /// A sheet as it stands, in its own colour.
@@ -42,6 +46,9 @@ impl Icon {
         };
         match self {
             Self::Pointer => pen.pointer(),
+            Self::Undo => pen.turning_arrow(|x| x),
+            Self::Redo => pen.turning_arrow(|x| GRID - x),
+            Self::Clock => pen.clock(),
             Self::Box => pen.cuboid(),
             Self::Cylinder => pen.cylinder(),
             Self::Plane(plane) => pen.plane(plane),
@@ -139,6 +146,28 @@ impl Pen<'_> {
         self.line(&around, LINE_WIDTH);
     }
 
+    /// An arrow to the left, unless `place` puts its left somewhere else.
+    fn turning_arrow(self, place: impl Fn(f32) -> f32) {
+        const STEPS: u8 = 12;
+        let bend = (0..=STEPS).map(|step| {
+            let (sin, cos) = (f32::from(step) / f32::from(STEPS) * TAU / 2.0).sin_cos();
+            (14.5 + 5.0 * sin, 14.0 - 5.0 * cos)
+        });
+        let shaft = [(4.0, 9.0)].into_iter().chain(bend).chain([(8.0, 19.0)]);
+        let place = |(x, y)| (place(x), y);
+        let shaft: Vec<_> = shaft.map(place).collect();
+        self.line(&shaft, LINE_WIDTH);
+        self.line(
+            &[(8.5, 4.5), (4.0, 9.0), (8.5, 13.5)].map(place),
+            LINE_WIDTH,
+        );
+    }
+
+    fn clock(self) {
+        self.arc((12.0, 12.0), (9.0, 9.0), [0.0, 1.0], LINE_WIDTH);
+        self.line(&[(12.0, 6.5), (12.0, 12.0), (15.8, 14.2)], LINE_WIDTH);
+    }
+
     fn cuboid(self) {
         let [top, middle, bottom] = [2.5, 12.0, 21.5];
         let [left, right] = [3.5, 20.5];
@@ -231,7 +260,11 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Icon; 11] = [
+    const ALL: [Icon; 15] = [
+        Icon::Pointer,
+        Icon::Undo,
+        Icon::Redo,
+        Icon::Clock,
         Icon::Box,
         Icon::Cylinder,
         Icon::Plane(WorkPlane::XY),

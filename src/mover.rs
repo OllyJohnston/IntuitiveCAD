@@ -141,12 +141,23 @@ impl Mover {
         if by == DVec3::ZERO {
             return None;
         }
+        self.expect(body, by);
+        Some(KernelCommand::MoveBody { body, by })
+    }
+
+    /// Works out what to ask of the kernel to put a body on the floor, which is this far away.
+    pub fn snap_to_floor(&mut self, body: BodyId, to_floor: DVec3) -> KernelCommand {
+        self.expect(body, to_floor);
+        KernelCommand::SnapToFloor { body }
+    }
+
+    /// Takes note of a move that the kernel is about to be asked for.
+    fn expect(&mut self, body: BodyId, by: DVec3) {
         self.failure = None;
         if let Some(carried) = self.carried.as_mut().filter(|carried| carried.body == body) {
             carried.from += by;
         }
         self.asked.push((body, by));
-        Some(KernelCommand::MoveBody { body, by })
     }
 
     /// What is being carried, and how far it has come.
@@ -189,12 +200,21 @@ impl Mover {
                     self.failure = Some(message.clone());
                 }
             }
-            KernelResult::BodyDeleted { body } => {
-                self.asked.retain(|(moved, _)| moved != body);
-                self.carried.take_if(|carried| carried.body == *body);
+            KernelResult::BodyDeleted { body } => self.forget(*body),
+            KernelResult::Rebuilt { updated, removed } => {
+                removed.iter().for_each(|&body| self.forget(body));
+                // It may not be where it was taken hold of.
+                self.carried
+                    .take_if(|carried| updated.iter().any(|updated| updated.body == carried.body));
             }
             KernelResult::KernelError { body: None, .. } | KernelResult::ExportComplete { .. } => {}
         }
+    }
+
+    /// Lets go of a body that is no longer there.
+    fn forget(&mut self, body: BodyId) {
+        self.asked.retain(|(moved, _)| *moved != body);
+        self.carried.take_if(|carried| carried.body == body);
     }
 
     /// Crosses off the first move of a body, and reports whether there was one.
@@ -209,6 +229,7 @@ mod tests {
     use glam::{DVec2, Vec3};
 
     use super::*;
+    use crate::kernel::protocol::Updated;
     use crate::snap::Step;
     use crate::viewport::camera::Camera;
 
@@ -403,6 +424,65 @@ mod tests {
         assert_eq!(mover.failure(), Some("Too far."));
         mover.move_by(BODY, DVec3::Y);
         assert_eq!(mover.failure(), None);
+    }
+
+    fn rebuilt(updated: &[BodyId], removed: &[BodyId]) -> KernelResult {
+        let updated = updated.iter().map(|&body| {
+            let KernelResult::MeshUpdate { mesh, contact, .. } = answer(body) else {
+                unreachable!("a mesh");
+            };
+            Updated {
+                body,
+                mesh: *mesh,
+                contact,
+            }
+        });
+        KernelResult::Rebuilt {
+            updated: updated.collect(),
+            removed: removed.into(),
+        }
+    }
+
+    #[test]
+    fn undoing_something_does_not_answer_a_move_made_since() {
+        let mut mover = Mover::default();
+        mover.move_by(BODY, DVec3::X);
+        mover.hear(&rebuilt(&[BODY], &[]));
+        assert_eq!(mover.offset(BODY), DVec3::X);
+        mover.hear(&answer(BODY));
+        assert_eq!(mover.offset(BODY), DVec3::ZERO);
+        mover.move_by(BODY, DVec3::X);
+        mover.hear(&rebuilt(&[], &[BODY]));
+        assert_eq!(mover.offset(BODY), DVec3::ZERO, "it is not there to move");
+    }
+
+    #[test]
+    fn a_body_that_changes_while_it_is_carried_is_let_go_of() {
+        let to = HELD + DVec3::X * 8.0;
+        let carried = || carried(Grip::Arrow(Axis::X), DVec3::ZERO, to, whole());
+        for result in [rebuilt(&[BODY], &[]), rebuilt(&[], &[BODY])] {
+            let mut mover = carried();
+            mover.hear(&result);
+            assert!(mover.carried().is_none());
+        }
+        let mut mover = carried();
+        mover.hear(&rebuilt(&[OTHER], &[]));
+        assert!(mover.carried().is_some());
+    }
+
+    #[test]
+    fn a_body_is_shown_on_the_floor_before_the_kernel_has_put_it_there() {
+        let mut mover = Mover::default();
+        mover.move_by(BODY, DVec3::X);
+        let command = mover.snap_to_floor(BODY, DVec3::Z * -7.5);
+        assert_eq!(command, KernelCommand::SnapToFloor { body: BODY });
+        mover.move_by(BODY, DVec3::Y);
+        assert_eq!(mover.offset(BODY), DVec3::new(1.0, 1.0, -7.5));
+        // Each answer is for one of them, in turn.
+        mover.hear(&answer(BODY));
+        assert_eq!(mover.offset(BODY), DVec3::new(0.0, 1.0, -7.5));
+        mover.hear(&answer(BODY));
+        assert_eq!(mover.offset(BODY), DVec3::Y);
     }
 
     #[test]

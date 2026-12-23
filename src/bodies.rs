@@ -2,7 +2,7 @@
 
 use glam::DVec3;
 
-use crate::kernel::protocol::{BodyId, KernelResult};
+use crate::kernel::protocol::{BodyId, KernelResult, Updated};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 
@@ -82,7 +82,7 @@ impl<G> Bodies<G> {
     }
 
     /// Takes in what the kernel has done.
-    pub fn apply(&mut self, result: KernelResult, upload: impl FnOnce(&Mesh) -> G) {
+    pub fn apply(&mut self, result: KernelResult, upload: impl Fn(&Mesh) -> G) {
         match result {
             KernelResult::MeshUpdate {
                 body,
@@ -94,6 +94,17 @@ impl<G> Bodies<G> {
                     self.remove(used_up);
                 }
                 self.insert(body, *mesh, contact, upload);
+            }
+            KernelResult::Rebuilt { updated, removed } => {
+                removed.into_iter().for_each(|body| self.remove(body));
+                for Updated {
+                    body,
+                    mesh,
+                    contact,
+                } in updated
+                {
+                    self.insert(body, mesh, contact, &upload);
+                }
             }
             KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
             KernelResult::BodyDeleted { body } => self.remove(body),
@@ -234,6 +245,38 @@ mod tests {
         bodies.shift(BodyId(2), DVec3::Z, |_| 31.0);
         assert_eq!(listed(&bodies), [(1, 10.0), (2, 31.0)]);
         bodies.shift(BodyId(9), DVec3::Z, |_| unreachable!("no such body"));
+    }
+
+    #[test]
+    fn a_rebuilt_model_changes_only_the_bodies_that_it_names() {
+        let mut bodies = bodies([
+            update(1, 10.0, None),
+            update(2, 20.0, None),
+            update(3, 30.0, None),
+        ]);
+        bodies.shift(BodyId(3), DVec3::Z, |_| 31.0);
+        let updated = [(3, 40.0), (4, 50.0)].map(|(body, size)| {
+            let KernelResult::MeshUpdate { mesh, contact, .. } = update(body, size, None) else {
+                unreachable!("a mesh");
+            };
+            Updated {
+                body: BodyId(body),
+                mesh: *mesh,
+                contact,
+            }
+        });
+        let rebuilt = KernelResult::Rebuilt {
+            updated: updated.into(),
+            removed: vec![BodyId(1)],
+        };
+        bodies.apply(rebuilt, |mesh| mesh.vertices[2].position.z);
+        assert_eq!(listed(&bodies), [(2, 20.0), (3, 40.0), (4, 50.0)]);
+        bodies.shift(BodyId(3), DVec3::Z, |mesh| mesh.vertices[2].position.z);
+        assert_eq!(
+            listed(&bodies)[1],
+            (3, 41.0),
+            "it moves from where it is now"
+        );
     }
 
     #[test]

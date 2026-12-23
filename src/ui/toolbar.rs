@@ -1,19 +1,22 @@
 //! Toolbar along the bottom, for the tools and switches used while working.
 
 use egui::{
-    Align2, Atom, Button, CornerRadius, Key, Popup, PopupCloseBehavior, Rect, RectAlign, Response,
-    RichText, Sense, Ui, Vec2,
+    Align2, Atom, Button, CornerRadius, Event, Key, Popup, PopupCloseBehavior, Rect, RectAlign,
+    Response, RichText, Sense, Ui, Vec2,
 };
 
+use super::history_list::describe_turn;
 use super::icons::{Accent, Icon};
 use super::tool_button::{self, Hint, Tool, icon_list, switch, text_list};
-use super::{BACKDROP, is_pressed, length_box};
+use super::{BACKDROP, is_pressed, length_box, owns_keyboard};
+use crate::kernel::protocol::{KernelCommand, Past, Turn};
 use crate::shape_maker::ShapeKind;
 use crate::snap::{STEP_LIMITS, Snap, Step};
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
 
 const SELECT_KEY: Key = Key::V;
+const HISTORY_KEY: Key = Key::H;
 const BOX_KEY: Key = Key::B;
 const CYLINDER_KEY: Key = Key::C;
 const LOCK_KEY: Key = Key::L;
@@ -33,6 +36,7 @@ pub struct Tools {
     /// Whether clicks pick whole bodies, which can then be dragged about. This waits while a shape is
     /// being added.
     pub select: bool,
+    pub show_history: bool,
     /// The shape being added, if one is.
     pub shape: Option<ShapeKind>,
     /// The plane to stay on however the view turns. Without one, the plane follows the view.
@@ -46,6 +50,7 @@ impl Default for Tools {
     fn default() -> Self {
         Self {
             select: false,
+            show_history: false,
             shape: None,
             locked_plane: None,
             snap: Snap::default(),
@@ -81,9 +86,27 @@ pub fn toolbar_id() -> egui::Id {
     egui::Id::unique("toolbar")
 }
 
-/// Draws the toolbar, applies any changes made with it, and returns the space it takes up.
-/// `followed` is the plane that suits the view, for when none is locked.
-pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: LengthUnit) -> Rect {
+/// What the toolbar takes up, and what it asks of the kernel.
+#[derive(Debug)]
+pub struct Bar {
+    pub rect: Rect,
+    /// Undo or Redo, once for each time.
+    pub asked: Vec<KernelCommand>,
+}
+
+/// Draws the toolbar and applies any changes made with it. `followed` is the plane that suits the
+/// view, for when none is locked.
+pub fn show(
+    ctx: &egui::Context,
+    tools: &mut Tools,
+    past: &Past,
+    followed: WorkPlane,
+    unit: LengthUnit,
+) -> Bar {
+    let mut asked = turn_keys(ctx);
+    if is_pressed(ctx, HISTORY_KEY) {
+        tools.show_history = !tools.show_history;
+    }
     if is_pressed(ctx, SELECT_KEY) {
         tools.toggle_select();
     }
@@ -109,7 +132,7 @@ pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: L
         ne: 8,
         ..CornerRadius::ZERO
     };
-    egui::Area::new(toolbar_id())
+    let shown = egui::Area::new(toolbar_id())
         .anchor(Align2::CENTER_BOTTOM, Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::new()
@@ -121,6 +144,8 @@ pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: L
                         ui.spacing_mut().item_spacing.x = SPACING;
                         select_tool(ui, tools);
                         divider(ui);
+                        asked.extend(history_tools(ui, tools, past, unit));
+                        divider(ui);
                         shape_tools(ui, tools);
                         divider(ui);
                         plane_tools(ui, tools, followed);
@@ -130,9 +155,75 @@ pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: L
                         view_tools(ui, tools);
                     });
                 });
-        })
-        .response
-        .rect
+        });
+    Bar {
+        rect: shown.response.rect,
+        asked,
+    }
+}
+
+fn history_tools(
+    ui: &mut Ui,
+    tools: &mut Tools,
+    past: &Past,
+    unit: LengthUnit,
+) -> Option<KernelCommand> {
+    let mut asked = None;
+    let mut turn_button = |tool, icon, hint: Hint<'_>, turn: Option<Turn>, command| {
+        let says = turn.map(|turn| describe_turn(past, turn, command == KernelCommand::Undo, unit));
+        let purpose = says.as_deref().unwrap_or(hint.purpose);
+        let hint = Hint { purpose, ..hint };
+        if tool_button::action(ui, tool, icon, turn.is_some(), &hint).clicked() {
+            asked = turn.map(|_| command);
+        }
+    };
+    let hint = Hint {
+        name: "Undo",
+        key: Some("Ctrl+Z"),
+        purpose: "There is nothing to undo.",
+    };
+    turn_button(Tool::Undo, Icon::Undo, hint, past.undo, KernelCommand::Undo);
+    let hint = Hint {
+        name: "Redo",
+        key: Some("Ctrl+Y"),
+        purpose: "There is nothing to redo.",
+    };
+    turn_button(Tool::Redo, Icon::Redo, hint, past.redo, KernelCommand::Redo);
+    let hint = Hint {
+        name: "History",
+        key: Some("H"),
+        purpose: "Lists every change, to switch any one of them off.",
+    };
+    let is_on = tools.show_history;
+    if switch(ui, Tool::History, Icon::Clock, is_on, &hint).clicked() {
+        tools.show_history = !is_on;
+    }
+    asked
+}
+
+/// The presses of the keys for Undo and Redo, which are for the text while something is typed.
+fn turn_keys(ctx: &egui::Context) -> Vec<KernelCommand> {
+    if owns_keyboard(ctx) {
+        return Vec::new();
+    }
+    let asked = |event: &Event| {
+        let Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        match key {
+            _ if !modifiers.command || modifiers.alt => None,
+            Key::Z if !modifiers.shift => Some(KernelCommand::Undo),
+            Key::Z | Key::Y => Some(KernelCommand::Redo),
+            _ => None,
+        }
+    };
+    ctx.input(|input| input.events.iter().filter_map(asked).collect())
 }
 
 fn divider(ui: &mut Ui) {
@@ -310,17 +401,20 @@ fn step_rows(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Event, Modifiers, Shape, vec2};
+    use egui::{Modifiers, Shape, vec2};
 
     use super::*;
+    use crate::kernel::protocol::{BodyId, Row, RowState, StepId};
     use crate::ui::test_support::{Screen, key_event};
-    use crate::ui::{owns_keyboard, owns_pointer, to_color};
+    use crate::ui::{owns_pointer, to_color};
 
     /// A toolbar on a screen of its own, in a view that suits the front plane.
     struct Rig {
         screen: Screen,
         tools: Tools,
         unit: LengthUnit,
+        past: Past,
+        asked: Vec<KernelCommand>,
     }
 
     impl Rig {
@@ -333,6 +427,8 @@ mod tests {
                 screen: Screen::new(vec2(1280.0, 800.0)),
                 tools: Tools::default(),
                 unit,
+                past: Past::default(),
+                asked: Vec::new(),
             };
             rig.with(|screen, ui| screen.settle(ui));
             rig
@@ -340,7 +436,8 @@ mod tests {
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
-                show(ctx, &mut self.tools, WorkPlane::XZ, self.unit);
+                let bar = show(ctx, &mut self.tools, &self.past, WorkPlane::XZ, self.unit);
+                self.asked.extend(bar.asked);
             });
         }
 
@@ -455,6 +552,108 @@ mod tests {
         rig.press(CYLINDER_KEY);
         rig.press(SELECT_KEY);
         assert!(rig.tools.is_selecting() && rig.tools.shape.is_none());
+    }
+
+    /// A box that was added, and a move of it that was undone.
+    fn past() -> Past {
+        let row = |step, command, state| Row {
+            step: StepId(step),
+            command,
+            name: "box 1".into(),
+            state,
+        };
+        let body = BodyId(6);
+        let by = glam::DVec3::X * 40.0;
+        let rows = vec![
+            row(0, KernelCommand::SnapToFloor { body }, RowState::InEffect),
+            row(1, KernelCommand::MoveBody { body, by }, RowState::Undone),
+        ];
+        Past {
+            rows,
+            undo: Some(Turn::Edit(StepId(0))),
+            redo: Some(Turn::Edit(StepId(1))),
+        }
+    }
+
+    #[test]
+    fn undo_and_redo_are_asked_for_with_a_button_while_there_is_something_to_do() {
+        let mut rig = Rig::new();
+        rig.tap(Tool::Undo);
+        rig.tap(Tool::Redo);
+        assert_eq!(rig.asked, []);
+        rig.past = past();
+        rig.tap(Tool::Undo);
+        assert_eq!(rig.asked, [KernelCommand::Undo]);
+        rig.tap(Tool::Redo);
+        assert_eq!(rig.asked, [KernelCommand::Undo, KernelCommand::Redo]);
+    }
+
+    #[test]
+    fn undo_and_redo_have_the_usual_keys_and_count_each_press() {
+        use KernelCommand::{Redo, Undo};
+        let both = Modifiers::COMMAND | Modifiers::SHIFT;
+        let ctrl = Modifiers::COMMAND;
+        for (keys, expected) in [
+            (vec![(Key::Z, ctrl)], vec![Undo]),
+            (vec![(Key::Y, ctrl)], vec![Redo]),
+            (vec![(Key::Z, both)], vec![Redo]),
+            (
+                vec![(Key::Z, ctrl), (Key::Z, ctrl), (Key::Y, ctrl)],
+                vec![Undo, Undo, Redo],
+            ),
+            (
+                vec![(Key::Z, Modifiers::NONE), (Key::Y, Modifiers::NONE)],
+                vec![],
+            ),
+            (vec![(Key::Z, ctrl | Modifiers::ALT)], vec![]),
+        ] {
+            let mut rig = Rig::new();
+            rig.past = past();
+            let events = keys.iter().map(|&(key, modifiers)| press(key, modifiers));
+            let events = events.collect();
+            rig.with(|screen, ui| screen.frame(events, ui));
+            assert_eq!(rig.asked, expected, "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_box_keeps_its_own_undo() {
+        let mut rig = Rig::new();
+        rig.past = past();
+        rig.tap(Tool::Step);
+        let own = rig.screen.find("Your own", 0) + vec2(70.0, 0.0);
+        rig.with(|screen, ui| screen.click_at(own, ui));
+        let undo = press(Key::Z, Modifiers::COMMAND);
+        rig.with(|screen, ui| screen.frame(vec![undo], ui));
+        assert_eq!(rig.asked, []);
+    }
+
+    #[test]
+    fn undo_and_redo_say_what_they_are_about_to_do() {
+        let mut rig = Rig::new();
+        assert!(
+            rig.tip(Tool::Undo)
+                .contains(&"There is nothing to undo.".to_owned())
+        );
+        assert!(
+            rig.tip(Tool::Redo)
+                .contains(&"There is nothing to redo.".to_owned())
+        );
+        rig.past = past();
+        let tip = rig.tip(Tool::Undo);
+        assert_eq!(tip, ["Undo", "Ctrl+Z", "Takes back: Snap box 1 to floor."]);
+        let tip = rig.tip(Tool::Redo);
+        assert_eq!(tip, ["Redo", "Ctrl+Y", "Does again: Move box 1, X +40 mm."]);
+    }
+
+    #[test]
+    fn the_history_is_opened_and_closed_by_its_button_or_its_key() {
+        let mut rig = Rig::new();
+        assert!(!rig.tools.show_history);
+        rig.tap(Tool::History);
+        assert!(rig.tools.show_history);
+        rig.press(HISTORY_KEY);
+        assert!(!rig.tools.show_history);
     }
 
     #[test]
@@ -656,7 +855,8 @@ mod tests {
         let (mut tools, mut text) = (Tools::default(), String::new());
         for events in [vec![], vec![], events] {
             screen.frame(events, &mut |ctx| {
-                show(ctx, &mut tools, WorkPlane::XY, LengthUnit::Millimetre);
+                let unit = LengthUnit::Millimetre;
+                show(ctx, &mut tools, &Past::default(), WorkPlane::XY, unit);
                 if while_typing {
                     egui::Window::new("Rename").show(ctx, |ui| {
                         ui.text_edit_singleline(&mut text).request_focus();
