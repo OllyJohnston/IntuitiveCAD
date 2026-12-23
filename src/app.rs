@@ -15,12 +15,15 @@ use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::ui;
 use crate::ui::compass::{self, ViewStatus};
+use crate::ui::floor_tags::Space;
 use crate::ui::painter::EguiPainter;
+use crate::ui::size_labels::SizeLabels;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{edge_numbers, floor_tags, stats_readout, toolbar};
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
 use crate::viewport::floor_contact::FloorContact;
+use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_spacing};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::Navigator;
@@ -132,7 +135,11 @@ struct Session {
     scene: SceneRenderer,
     bodies: Vec<Mesh>,
     meshes: Vec<GpuMesh>,
+    /// One for each body, in the same order.
     contacts: Vec<FloorContact>,
+    show_sizes: bool,
+    /// The body being looked at close up, whose sizes are shown.
+    focus: Option<usize>,
     workspace: Workspace,
     navigator: Navigator,
     pointer_locked: bool,
@@ -175,7 +182,11 @@ impl Session {
             window.theme(),
             Some(gpu.max_texture_dimension() as usize),
         );
-        let bodies = test_scene::bodies();
+        // An empty mesh has nothing to show, and would leave the two lists out of step.
+        let (bodies, contacts): (Vec<_>, Vec<_>) = test_scene::bodies()
+            .into_iter()
+            .filter_map(|body| FloorContact::of(&body).map(|contact| (body, contact)))
+            .unzip();
         let workspace = Workspace::default();
         let [min, max] = workspace.sheet(WorkPlane::XY);
         let mut session = Self {
@@ -185,7 +196,9 @@ impl Session {
                 .iter()
                 .map(|body| GpuMesh::upload(&gpu.device, body))
                 .collect(),
-            contacts: bodies.iter().filter_map(FloorContact::of).collect(),
+            contacts,
+            show_sizes: true,
+            focus: None,
             bodies,
             workspace,
             navigator: Navigator::new(Camera::framing(min, max), size.as_dvec2()),
@@ -269,9 +282,10 @@ impl Session {
         self.record_frame_time();
         self.navigator.set_viewport(size.as_dvec2());
         self.navigator.advance(Instant::now());
+        let ctx = self.egui.egui_ctx().clone();
+        self.update_focus(&ctx, size.as_dvec2());
 
         let input = self.egui.take_egui_input(&self.window);
-        let ctx = self.egui.egui_ctx().clone();
         let summary = self.stats.summary();
         let camera = self.navigator.camera();
         let plane = visible_plane(camera);
@@ -284,7 +298,7 @@ impl Session {
         let mut output = ctx.run_pass(input, |ctx| {
             // First, so that everything else shows the unit and size just chosen.
             self.panel.show(ctx, &mut self.workspace, &self.contacts);
-            let bar = toolbar::show(ctx, &mut lock_floor);
+            let bar = toolbar::show(ctx, &mut lock_floor, &mut self.show_sizes);
             if self.panel.show_stats {
                 stats_readout::show(ctx, summary);
             }
@@ -303,6 +317,10 @@ impl Session {
             covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
             let room = screen.with_max_y(bar.top());
             let viewport = size.as_dvec2();
+            let sized = self.focus.filter(|_| self.show_sizes);
+            let sizes = sized.map_or_else(SizeLabels::default, |body| {
+                SizeLabels::place(ctx, camera, viewport, &self.bodies, body, unit, room)
+            });
             edge_numbers::show(
                 ctx,
                 camera,
@@ -310,8 +328,21 @@ impl Session {
                 &self.workspace,
                 &self.contacts,
                 screen,
+                &sizes.taken,
             );
-            floor_tags::show(ctx, camera, viewport, &self.contacts, &self.workspace, room);
+            floor_tags::show(
+                ctx,
+                camera,
+                viewport,
+                &self.bodies,
+                &self.contacts,
+                &self.workspace,
+                Space {
+                    room,
+                    taken: sizes.taken.clone(),
+                },
+            );
+            sizes.draw(ctx);
         });
         let sheet = self.workspace.sheet(plane);
         self.navigator
@@ -370,6 +401,20 @@ impl Session {
             self.panel.show_stats || self.navigator.is_moving(),
             ui_delay,
         ))
+    }
+
+    /// Works out which body, if any, is being looked at close up.
+    fn update_focus(&mut self, ctx: &egui::Context, viewport: DVec2) {
+        let cursor = self.navigator.cursor().as_vec2() / ctx.pixels_per_point();
+        let pointed_at = if ui::owns_pointer(ctx, egui::pos2(cursor.x, cursor.y)) {
+            None
+        } else {
+            self.navigator.pointed_at(&self.bodies)
+        };
+        let bounds: Vec<_> = self.contacts.iter().map(|contact| contact.bounds).collect();
+        let camera = self.navigator.camera();
+        let ahead = self.navigator.straight_ahead(&self.bodies);
+        self.focus = body_in_focus(camera, viewport, &bounds, pointed_at, self.focus, ahead);
     }
 
     fn fit_to(&mut self, size: TargetSize) {

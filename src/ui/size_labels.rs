@@ -1,0 +1,783 @@
+//! The sizes of one body, each drawn along an edge that has it.
+
+use std::cmp::Ordering;
+use std::sync::Arc;
+
+use egui::{Color32, FontId, Galley, LayerId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use glam::{DVec2, DVec3};
+
+use super::{BACKDROP, is_under_panel, to_color};
+use crate::units::LengthUnit;
+use crate::viewport::box_edges::Edge;
+use crate::viewport::camera::Camera;
+use crate::viewport::mesh::Mesh;
+use crate::viewport::picking::is_in_sight;
+
+const TEXT_SIZE: f32 = 14.0;
+const TEXT_COLOR: Color32 = Color32::from_gray(245);
+/// For edges that run along no axis.
+const SLOPE_COLOR: Color32 = Color32::from_gray(225);
+const PADDING: Vec2 = Vec2::new(6.0, 3.0);
+/// Just enough to leave the marks of where a body meets the floor showing beside the line.
+const OFFSET: f32 = 3.0;
+const LINE_WIDTH: f32 = 2.0;
+/// How far apart, in points, two lines must be for both to give the same size.
+const REPEAT_GAP: f32 = 40.0;
+/// The cosine of the widest angle, 25 degrees, at which a face still counts as seen straight on.
+const STRAIGHT_ON: f64 = 0.906;
+/// Edges nearer in height than this many millimetres are level with each other.
+const LEVEL_TOLERANCE: f64 = 1e-5;
+/// Keeps a line apart from a surface of much the same colour.
+const OUTLINE_WIDTH: f32 = 4.0;
+const TICK_HALF_LENGTH: f32 = 5.0;
+/// The least line to leave showing on either side of a label that is on it.
+const LINE_SHOWING: f32 = 8.0;
+/// Between a line too short to hold its label and the label.
+const GAP: f32 = 5.0;
+/// Where along a line its label may go, best first.
+const PLACES: [f32; 7] = [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9];
+/// How much an edge must run across the view, rather than along it, to be worth measuring.
+const LEAST_SLANT: f64 = 0.1;
+/// How strongly edges lower in the view are preferred to ones further left.
+const LEFT_BIAS: f64 = 0.25;
+/// In how many places along an edge to check that nothing is in front of it.
+const SAMPLES: usize = 16;
+/// The least share of an edge, or of what the window shows of it, that must be in sight.
+const LEAST_IN_SIGHT: f64 = 0.25;
+/// The finest difference in distance that matters, as a share of how far away things are.
+const FINENESS: f64 = 1e-3;
+
+/// Where everything goes, worked out before other labels are placed so that they can keep clear,
+/// but drawn after them so that nothing of theirs crosses a size.
+#[derive(Default)]
+pub struct SizeLabels {
+    sizes: Vec<Size>,
+    /// The space taken up, in points.
+    pub taken: Vec<Rect>,
+}
+
+struct Size {
+    line: Line,
+    label: Rect,
+    text: Arc<Galley>,
+    color: Color32,
+}
+
+/// One edge around a face seen straight on, where every side has its own size. Elsewhere, edges
+/// that run the same way, are equally long and start at the same height, so that one size does for
+/// all of them; the top and the bottom of a body still each have their own.
+struct Measure {
+    direction: DVec3,
+    color: Color32,
+    height: f64,
+    length: f64,
+    text: String,
+    lines: Vec<Line>,
+}
+
+impl SizeLabels {
+    /// Finds room inside `room` for the sizes of the edges in sight of one body, the one at index
+    /// `measured`. `viewport` is in pixels.
+    pub fn place(
+        ctx: &egui::Context,
+        camera: &Camera,
+        viewport: DVec2,
+        bodies: &[Mesh],
+        measured: usize,
+        unit: LengthUnit,
+        room: Rect,
+    ) -> Self {
+        let painter = ctx.layer_painter(LayerId::background());
+        let mut placed = Self::default();
+        for measure in measures(camera, viewport, bodies, measured, unit) {
+            let font = FontId::proportional(TEXT_SIZE);
+            let text = painter.layout_no_wrap(measure.text, font, TEXT_COLOR);
+            let size = text.size() + 2.0 * PADDING;
+            let is_free = |label: &Rect| {
+                room.contains_rect(*label)
+                    && !placed.taken.iter().any(|other| other.intersects(*label))
+                    && !is_under_panel(ctx, *label)
+            };
+            let color = measure.color;
+            let is_repeat = |line: &Line| {
+                placed.sizes.iter().any(|size| {
+                    size.color == color
+                        && size.text.text() == text.text()
+                        && size.line.gap_to(line) < REPEAT_GAP
+                })
+            };
+            let found = measure
+                .lines
+                .into_iter()
+                .map(|line| line.scaled(1.0 / ctx.pixels_per_point()))
+                .filter(|line| !is_repeat(line))
+                .find_map(|line| line.places(size).find(is_free).map(|label| (line, label)));
+            if let Some((line, label)) = found {
+                placed.taken.push(label);
+                placed.taken.extend(line.space());
+                placed.sizes.push(Size {
+                    line,
+                    label,
+                    text,
+                    color,
+                });
+            }
+        }
+        placed
+    }
+
+    /// Draws every size over whatever has been drawn on the viewport so far.
+    pub fn draw(self, ctx: &egui::Context) {
+        // Beneath the panels, and out of the way of the pointer.
+        let painter = ctx.layer_painter(LayerId::background());
+        for size in &self.sizes {
+            size.line.draw(&painter, size.color);
+        }
+        // After every line, so that none crosses a label.
+        for size in self.sizes {
+            let border = Stroke::new(1.0, size.color);
+            painter.rect(size.label, 4, BACKDROP, border, StrokeKind::Inside);
+            painter.galley(size.label.min + PADDING, size.text, TEXT_COLOR);
+        }
+    }
+}
+
+/// Every size to show, new ones before repeats and longest first, each with the best edge to show
+/// it on first.
+fn measures(
+    camera: &Camera,
+    viewport: DVec2,
+    bodies: &[Mesh],
+    measured: usize,
+    unit: LengthUnit,
+) -> Vec<Measure> {
+    let mut measures: Vec<Measure> = Vec::new();
+    let edges = &bodies[measured].edges;
+    let sight = camera.sight_to(middle_of(edges)).normalize();
+    let is_straight_on = |edge: &&Edge| {
+        let mut faces = edge.faces.iter();
+        faces.any(|face| -sight.dot(*face) >= STRAIGHT_ON)
+    };
+    let (straight_on, others): (Vec<_>, Vec<_>) = edges.iter().partition(is_straight_on);
+    let sides = straight_on.len();
+    // The sides of a face seen straight on come first, so that no other edge stands in for them.
+    for (index, edge) in straight_on.into_iter().chain(others).enumerate() {
+        let Some(line) = line_along(camera, viewport, edge, bodies) else {
+            continue;
+        };
+        let text = unit.describe(edge.length());
+        let height = edge.ends[0].z.min(edge.ends[1].z);
+        let same = |measure: &&mut Measure| {
+            edge.is_along(measure.direction)
+                && measure.text == text
+                && (measure.height - height).abs() < LEVEL_TOLERANCE
+        };
+        match measures.iter_mut().find(same).filter(|_| index >= sides) {
+            Some(measure) => measure.lines.push(line),
+            None => measures.push(Measure {
+                direction: edge.direction(),
+                color: edge
+                    .axis()
+                    .map_or(SLOPE_COLOR, |axis| to_color(axis.color())),
+                height,
+                length: edge.length(),
+                text,
+                lines: vec![line],
+            }),
+        }
+    }
+    for measure in &mut measures {
+        measure.lines.sort_by(Line::compare);
+    }
+    measures.sort_by(|a, b| {
+        let nearest_first = || a.lines[0].compare(&b.lines[0]);
+        b.length.total_cmp(&a.length).then_with(nearest_first)
+    });
+    different_first(measures)
+}
+
+/// The middle of the box that encloses some edges.
+fn middle_of(edges: &[Edge]) -> DVec3 {
+    let ends = || edges.iter().flat_map(|edge| edge.ends);
+    let min = ends().fold(DVec3::INFINITY, DVec3::min);
+    let max = ends().fold(DVec3::NEG_INFINITY, DVec3::max);
+    (min + max) / 2.0
+}
+
+/// Moves sizes already given elsewhere to the end, so that they never crowd out new ones.
+fn different_first(measures: Vec<Measure>) -> Vec<Measure> {
+    let mut different: Vec<Measure> = Vec::new();
+    let mut repeats = Vec::new();
+    for measure in measures {
+        let is_same = |other: &Measure| other.color == measure.color && other.text == measure.text;
+        if different.iter().any(is_same) {
+            repeats.push(measure);
+        } else {
+            different.push(measure);
+        }
+    }
+    different.append(&mut repeats);
+    different
+}
+
+/// The part of an edge that is in sight, and which way to stand off from the body.
+#[derive(Clone, Copy, Debug)]
+struct Line {
+    ends: [Pos2; 2],
+    /// Whether each end is really where the edge ends, and not just where the rest is hidden.
+    is_whole: [bool; 2],
+    /// Square to the edge and of unit length, or zero for an edge with the body on both sides.
+    away: Vec2,
+    /// How far away the edge is, in steps of the finest difference that matters.
+    distance: f64,
+}
+
+/// Where an edge can be seen, if enough of it can.
+fn line_along(camera: &Camera, viewport: DVec2, edge: &Edge, bodies: &[Mesh]) -> Option<Line> {
+    let in_window = camera.visible_span(edge.ends, viewport)?;
+    let at = |share: f64| edge.ends[0].lerp(edge.ends[1], share);
+    let middle = at((in_window[0] + in_window[1]) / 2.0);
+    let sight = camera.sight_to(middle).normalize();
+    if sight.cross(edge.direction()).length() < LEAST_SLANT {
+        return None;
+    }
+    let hidden: Vec<_> = edge
+        .faces
+        .into_iter()
+        .filter(|face| sight.dot(*face) > -1e-9)
+        .collect();
+    let distance = (middle - camera.eye()).dot(sight);
+    let fineness = distance * FINENESS;
+    // Clear of the faces beside the edge, which may be seen exactly edge-on.
+    let clear = (edge.faces[0] + edge.faces[1]) * fineness;
+    let is_visible = |share: f64| {
+        let point = at(share) + clear;
+        camera.pixel_of(point, viewport).is_some_and(|pixel| {
+            let ray = camera.ray(pixel, viewport);
+            is_in_sight(ray, point, bodies, fineness)
+        })
+    };
+    let span = longest_visible(in_window, is_visible)?;
+    if span[1] - span[0] < LEAST_IN_SIGHT * (in_window[1] - in_window[0]) {
+        return None;
+    }
+    let [from, to] = [
+        camera.pixel_of(at(span[0]), viewport)?,
+        camera.pixel_of(at(span[1]), viewport)?,
+    ];
+    let away = match hidden[..] {
+        [] => DVec2::ZERO,
+        [face] => {
+            let outwards = camera.pixel_of(middle + face * fineness, viewport)?
+                - camera.pixel_of(middle, viewport)?;
+            let square = (to - from).perp().normalize_or_zero();
+            square * square.dot(outwards).signum()
+        }
+        _ => return None,
+    };
+    let to_pos = |at: DVec2| Pos2::new(at.x as f32, at.y as f32);
+    Some(Line {
+        ends: [to_pos(from), to_pos(to)],
+        is_whole: [span[0] == 0.0, span[1] == 1.0],
+        away: Vec2::new(away.x as f32, away.y as f32),
+        distance: (distance / (camera.distance() * FINENESS)).round(),
+    })
+}
+
+/// The longest unbroken stretch of a span that is visible wherever it is checked.
+fn longest_visible(span: [f64; 2], is_visible: impl Fn(f64) -> bool) -> Option<[f64; 2]> {
+    let share = |step: f64| span[0] + (span[1] - span[0]) * step / SAMPLES as f64;
+    let mut longest = 0..0;
+    let mut start = 0;
+    for step in 0..SAMPLES {
+        if !is_visible(share(step as f64 + 0.5)) {
+            start = step + 1;
+        } else if step + 1 - start > longest.len() {
+            longest = start..step + 1;
+        }
+    }
+    let ends = [longest.start, longest.end];
+    (!longest.is_empty()).then(|| {
+        ends.map(|step| match step {
+            // Exactly, so that a whole edge can be told from one that is cut short.
+            SAMPLES => span[1],
+            step => share(step as f64),
+        })
+    })
+}
+
+impl Line {
+    /// Puts edges in sight from end to end first, then the nearest, then the lowest in the view.
+    fn compare(&self, other: &Self) -> Ordering {
+        let is_cut_short = |line: &Self| line.is_whole != [true; 2];
+        let height = |line: &Self| {
+            let middle = line.ends[0].lerp(line.ends[1], 0.5);
+            f64::from(middle.y) - LEFT_BIAS * f64::from(middle.x)
+        };
+        is_cut_short(self)
+            .cmp(&is_cut_short(other))
+            .then(self.distance.total_cmp(&other.distance))
+            .then(height(other).total_cmp(&height(self)))
+    }
+
+    fn scaled(self, scale: f32) -> Self {
+        Self {
+            ends: self.ends.map(|end| end * scale),
+            ..self
+        }
+    }
+
+    /// How far the middle of another line is from the nearest point of this one.
+    fn gap_to(&self, other: &Self) -> f32 {
+        let middle = other.ends[0].lerp(other.ends[1], 0.5);
+        let [from, to] = self.ends;
+        let along = to - from;
+        let share = (middle - from).dot(along) / along.length_sq().max(f32::EPSILON);
+        middle.distance(from + along * share.clamp(0.0, 1.0))
+    }
+
+    /// The ends of the line drawn, which is only just clear of the edge.
+    fn measure(&self) -> [Pos2; 2] {
+        self.ends.map(|end| end + self.away * OFFSET)
+    }
+
+    /// Where a label of the given size could go, best first: on the line, or beside a short one.
+    fn places(&self, size: Vec2) -> impl Iterator<Item = Rect> + use<> {
+        let [from, to] = self.measure();
+        let length = from.distance(to);
+        let along = (to - from).normalized();
+        let reach = |direction: Vec2| direction.abs().dot(size) / 2.0;
+        let margin = reach(along) + LINE_SHOWING;
+        let fits = length >= 2.0 * margin;
+        let on_line = PLACES
+            .into_iter()
+            .filter(move |_| fits)
+            .map(move |place| from + along * (place * length).clamp(margin, length - margin));
+        let sides = if self.away == Vec2::ZERO {
+            [along.rot90(), -along.rot90()]
+        } else {
+            [self.away; 2]
+        };
+        let beside = sides.map(|side| from.lerp(to, 0.5) + side * (GAP + reach(side)));
+        on_line
+            .chain(beside.into_iter().filter(move |_| !fits))
+            .map(move |center| Rect::from_center_size(center, size))
+    }
+
+    fn draw(&self, painter: &Painter, color: Color32) {
+        let [from, to] = self.measure();
+        let tick = (to - from).normalized().rot90() * TICK_HALF_LENGTH;
+        let ticks = [from, to]
+            .into_iter()
+            .zip(self.is_whole)
+            .filter(|(_, is_whole)| *is_whole)
+            .map(|(end, _)| [end - tick, end + tick]);
+        let segments: Vec<_> = ticks.chain([[from, to]]).collect();
+        for (width, color) in [(OUTLINE_WIDTH, BACKDROP), (LINE_WIDTH, color)] {
+            for segment in &segments {
+                painter.line_segment(*segment, Stroke::new(width, color));
+            }
+        }
+    }
+
+    /// Small squares all along the line.
+    fn space(&self) -> impl Iterator<Item = Rect> + use<> {
+        let [from, to] = self.measure();
+        let side = 2.0 * TICK_HALF_LENGTH;
+        let count = (from.distance(to) / side).ceil().max(1.0);
+        (0..=count as usize).map(move |step| {
+            Rect::from_center_size(from.lerp(to, step as f32 / count), Vec2::splat(side))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use egui::{Pos2, RawInput, Shape, vec2};
+    use glam::{DVec3, Vec3};
+
+    use super::*;
+    use crate::ui::owns_pointer;
+    use crate::viewport::camera::StandardView;
+    use crate::viewport::test_scene;
+
+    const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
+    /// 50 × 80 × 20 mm, and well away from the origin.
+    const BLOCK: [Vec3; 2] = [Vec3::new(100.0, 40.0, 5.0), Vec3::new(150.0, 120.0, 25.0)];
+    const MIDDLE: DVec3 = DVec3::new(125.0, 80.0, 15.0);
+    /// Of the first body in the scene, which is made of two parts.
+    const JOINED_MIDDLE: DVec3 = DVec3::new(0.0, 0.0, 25.0);
+
+    #[derive(Default)]
+    struct Shown {
+        /// The words of every label and the space each takes, in points.
+        labels: Vec<(String, Rect)>,
+        /// The words of every label and the ends of the line it measures, in points.
+        lines: Vec<(String, [Pos2; 2])>,
+        taken: Vec<Rect>,
+    }
+
+    impl Shown {
+        fn words(&self) -> Vec<&str> {
+            let mut words: Vec<_> = self.labels.iter().map(|(text, _)| text.as_str()).collect();
+            words.sort_unstable();
+            words
+        }
+    }
+
+    fn room(ctx: &egui::Context) -> Rect {
+        let screen = ctx.content_rect();
+        screen.with_max_y(screen.bottom() - 40.0)
+    }
+
+    fn body([min, max]: [Vec3; 2]) -> Mesh {
+        let mut mesh = Mesh::default();
+        mesh.push_box(min, max, Vec3::ONE);
+        mesh
+    }
+
+    /// The sizes of the first of the bodies.
+    fn sizes(
+        ctx: &egui::Context,
+        camera: &Camera,
+        bodies: &[Mesh],
+        unit: LengthUnit,
+        scale: f32,
+    ) -> Shown {
+        ctx.set_pixels_per_point(scale);
+        let size = VIEWPORT.as_vec2() / scale;
+        let mut shown = Shown::default();
+        for _ in 0..2 {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(size.x, size.y))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_pass(input, |ctx| {
+                let labels = SizeLabels::place(ctx, camera, VIEWPORT, bodies, 0, unit, room(ctx));
+                shown.taken.clone_from(&labels.taken);
+                let line = |size: &Size| (size.text.text().to_owned(), size.line.measure());
+                shown.lines = labels.sizes.iter().map(line).collect();
+                labels.draw(ctx);
+            });
+            output.textures_delta.clear();
+            shown.labels = output
+                .shapes
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        shown
+    }
+
+    fn in_mm(camera: &Camera, bodies: &[Mesh]) -> Shown {
+        let ctx = egui::Context::default();
+        sizes(&ctx, camera, bodies, LengthUnit::Millimetre, 1.0)
+    }
+
+    /// Looks at a point from a compass bearing and height, both in degrees.
+    fn around(middle: DVec3, bearing: f64, height: f64, distance: f64) -> Camera {
+        let (turn, tilt) = (bearing.to_radians(), height.to_radians());
+        let towards = DVec3::new(turn.cos() * tilt.cos(), turn.sin() * tilt.cos(), tilt.sin());
+        Camera::looking_at(middle, middle + towards * distance)
+    }
+
+    fn from(bearing: f64, height: f64, distance: f64) -> Camera {
+        around(MIDDLE, bearing, height, distance)
+    }
+
+    fn flat(view: StandardView) -> Camera {
+        let mut camera = from(-60.0, 30.0, 200.0);
+        camera.show(view);
+        camera.advance(Duration::from_secs(1));
+        camera
+    }
+
+    /// Whether a measured line runs along an edge of the length its label gives, and no other.
+    fn is_true_of(camera: &Camera, body: &Mesh, text: &str, line: [Pos2; 2]) -> bool {
+        body.edges.iter().any(|edge| {
+            let Some([from, to]) = camera
+                .visible_span(edge.ends, VIEWPORT)
+                .map(|span| span.map(|share| edge.ends[0].lerp(edge.ends[1], share)))
+                .map(|ends| ends.map(|end| camera.pixel_of(end, VIEWPORT).unwrap()))
+            else {
+                return false;
+            };
+            let along = to - from;
+            let is_on_edge = |at: Pos2| {
+                let at = DVec2::new(at.x.into(), at.y.into());
+                let share = ((at - from).dot(along) / along.length_squared()).clamp(0.0, 1.0);
+                at.distance(from + along * share) < 5.0
+            };
+            LengthUnit::Millimetre.describe(edge.length()) == text
+                && line.into_iter().all(is_on_edge)
+        })
+    }
+
+    #[test]
+    fn a_body_of_two_parts_shows_the_edges_of_each_and_not_the_space_it_takes() {
+        let camera = around(JOINED_MIDDLE, -35.0, 25.0, 130.0);
+        let bodies = test_scene::bodies();
+        let shown = in_mm(&camera, &bodies);
+        let words = shown.words();
+        for length in ["20 mm", "30 mm", "40 mm", "80 mm"] {
+            assert!(words.contains(&length), "{length} is not among {words:?}");
+        }
+        // The wide part's top and both sides of its base, then the upright part's top and base.
+        assert_eq!(words.iter().filter(|text| **text == "50 mm").count(), 3);
+        assert_eq!(words.iter().filter(|text| **text == "20 mm").count(), 2);
+    }
+
+    #[test]
+    fn every_size_is_the_true_length_of_the_edge_it_lies_on() {
+        let bodies = test_scene::bodies();
+        for height in [-40, -15, 15, 30, 55] {
+            for bearing in (5..360).step_by(15) {
+                let camera = around(JOINED_MIDDLE, bearing.into(), height.into(), 130.0);
+                let shown = in_mm(&camera, &bodies);
+                assert!(shown.lines.len() >= 4, "from {bearing}°, {height}° up");
+                for (text, line) in shown.lines {
+                    assert!(
+                        is_true_of(&camera, &bodies[0], &text, line),
+                        "{text} from {bearing}°, {height}° up"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_top_and_the_bottom_each_have_their_sizes_once() {
+        for bearing in [-60.0, 40.0, 130.0, 220.0] {
+            for height in [-30.0, 30.0] {
+                let camera = from(bearing, height, 200.0);
+                let shown = in_mm(&camera, &[body(BLOCK)]);
+                let words = shown.words();
+                assert_eq!(words, ["20 mm", "50 mm", "50 mm", "80 mm", "80 mm"]);
+                for length in ["50 mm", "80 mm"] {
+                    let is_at = |level: f32| {
+                        let edges = body(BLOCK).edges.into_iter();
+                        let at_level = Mesh {
+                            edges: edges
+                                .filter(|edge| edge.ends.iter().all(|end| end.z == level.into()))
+                                .collect(),
+                            ..Mesh::default()
+                        };
+                        let mut lines = shown.lines.iter().filter(|(text, _)| text == length);
+                        lines.any(|(text, line)| is_true_of(&camera, &at_level, text, *line))
+                    };
+                    let [bottom, top] = BLOCK.map(|corner| is_at(corner.z));
+                    assert!(bottom && top, "{length} from {bearing}°, {height}° up");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn edges_behind_something_else_are_not_measured() {
+        let camera = from(-90.0, 20.0, 200.0);
+        // In front of the whole block, and then only of its left half.
+        let wall = |right: f32| body([Vec3::new(50.0, 20.0, -50.0), Vec3::new(right, 22.0, 90.0)]);
+        let hidden = in_mm(&camera, &[body(BLOCK), wall(200.0)]);
+        assert!(hidden.labels.is_empty(), "{:?}", hidden.labels);
+
+        let half = in_mm(&camera, &[body(BLOCK), wall(125.0)]);
+        for length in ["20 mm", "50 mm", "80 mm"] {
+            assert!(half.words().contains(&length), "{length}");
+        }
+        let edge_of_wall = camera
+            .pixel_of(DVec3::new(125.0, 20.0, 15.0), VIEWPORT)
+            .unwrap();
+        for (text, line) in half.lines {
+            for end in line {
+                let past = f64::from(end.x) - edge_of_wall.x;
+                assert!(past > -30.0, "{text} runs behind the wall to {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn sizes_can_be_read_from_all_round() {
+        for distance in [170.0, 230.0] {
+            for height in [-60, -35, -15, 15, 35, 60] {
+                for bearing in (10..360).step_by(20) {
+                    let camera = from(bearing.into(), height.into(), distance);
+                    for scale in [1.0, 1.5] {
+                        let ctx = egui::Context::default();
+                        let unit = LengthUnit::Millimetre;
+                        let shown = sizes(&ctx, &camera, &[body(BLOCK)], unit, scale);
+                        let place = format!("{bearing}°, {height}° up, {distance} mm, x{scale}");
+                        let mut words = shown.words();
+                        words.dedup();
+                        assert_eq!(words, ["20 mm", "50 mm", "80 mm"], "{place}");
+                        assert_labels_are_clear(&ctx, &shown, &place);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sizes_of_two_parts_never_cover_each_other() {
+        let bodies = test_scene::bodies();
+        for bearing in (0..360).step_by(10) {
+            let ctx = egui::Context::default();
+            let camera = around(JOINED_MIDDLE, bearing.into(), 30.0, 130.0);
+            let shown = sizes(&ctx, &camera, &bodies, LengthUnit::Millimetre, 1.0);
+            assert_labels_are_clear(&ctx, &shown, &format!("{bearing}°"));
+        }
+    }
+
+    #[track_caller]
+    fn assert_labels_are_clear(ctx: &egui::Context, shown: &Shown, place: &str) {
+        for (index, (text, rect)) in shown.labels.iter().enumerate() {
+            assert!(room(ctx).contains_rect(*rect), "{text} at {place}");
+            for (other, taken) in &shown.labels[..index] {
+                assert!(!rect.intersects(*taken), "{text}, {other} at {place}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_view_shows_every_side_that_faces_it() {
+        for (view, expected) in [
+            (StandardView::Top, ["50 mm", "50 mm", "80 mm", "80 mm"]),
+            (StandardView::Bottom, ["50 mm", "50 mm", "80 mm", "80 mm"]),
+            (StandardView::Front, ["20 mm", "20 mm", "50 mm", "50 mm"]),
+            (StandardView::Left, ["20 mm", "20 mm", "80 mm", "80 mm"]),
+        ] {
+            let shown = in_mm(&flat(view), &[body(BLOCK)]);
+            assert_eq!(shown.words(), expected, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn every_side_of_a_face_is_measured_when_looked_at_nearly_straight_on() {
+        for (bearing, height) in [(-90.0, 0.0), (-83.0, 6.0), (-100.0, -12.0), (-78.0, 14.0)] {
+            let camera = from(bearing, height, 200.0);
+            let shown = in_mm(&camera, &[body(BLOCK)]);
+            for x in [100.0, 150.0] {
+                let ends = [5.0, 25.0].map(|z| {
+                    let at = camera
+                        .pixel_of(DVec3::new(x, 40.0, z), VIEWPORT)
+                        .unwrap()
+                        .as_vec2();
+                    Pos2::new(at.x, at.y)
+                });
+                let is_here = |line: &[Pos2; 2]| {
+                    let near = |a: Pos2, b: Pos2| a.distance(b) < 5.0;
+                    near(line[0], ends[0]) && near(line[1], ends[1])
+                };
+                assert!(
+                    shown.lines.iter().any(|(_, line)| is_here(line)),
+                    "upright at {x} from {bearing}°, {height}° up"
+                );
+            }
+            let wide = shown
+                .words()
+                .iter()
+                .filter(|text| **text == "50 mm")
+                .count();
+            assert_eq!(wide, 2, "from {bearing}°, {height}° up");
+        }
+    }
+
+    #[test]
+    fn all_three_sides_of_a_triangle_are_measured() {
+        let ramp = &test_scene::bodies()[4..];
+        let middle = DVec3::new(-80.0, 45.0, 12.0);
+        for (bearing, height) in [(0.0, 0.0), (180.0, 0.0), (15.0, 10.0), (35.0, 30.0)] {
+            let camera = around(middle, bearing, height, 120.0);
+            let shown = in_mm(&camera, ramp);
+            for length in ["30 mm", "40 mm", "50 mm"] {
+                assert!(
+                    shown.words().contains(&length),
+                    "{length} from {bearing}°, {height}° up"
+                );
+            }
+            for (text, line) in shown.lines {
+                assert!(is_true_of(&camera, &ramp[0], &text, line), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn equal_sides_in_line_with_each_other_are_both_measured() {
+        // The wide part sticks out by the same amount on either side of the upright one.
+        let camera = around(JOINED_MIDDLE, -90.0, 0.0, 130.0);
+        let shown = in_mm(&camera, &test_scene::bodies());
+        for (length, count) in [("15 mm", 2), ("20 mm", 2), ("30 mm", 2), ("40 mm", 2)] {
+            let found = shown.words().iter().filter(|text| **text == length).count();
+            assert_eq!(found, count, "{length} among {:?}", shown.words());
+        }
+    }
+
+    #[test]
+    fn sizes_are_exact_in_every_unit() {
+        let block = [body([Vec3::ZERO, Vec3::new(25.4, 50.8, 12.345)])];
+        let middle = DVec3::new(12.7, 25.4, 6.0);
+        let camera = Camera::looking_at(middle, middle + DVec3::new(60.0, -70.0, 50.0));
+        for (unit, expected) in [
+            (LengthUnit::Millimetre, ["12.345 mm", "25.4 mm", "50.8 mm"]),
+            (LengthUnit::Centimetre, ["1.2345 cm", "2.54 cm", "5.08 cm"]),
+            (LengthUnit::Metre, ["0.012345 m", "0.0254 m", "0.0508 m"]),
+            (LengthUnit::Inch, ["0.486 in", "1 in", "2 in"]),
+        ] {
+            let ctx = egui::Context::default();
+            let shown = sizes(&ctx, &camera, &block, unit, 1.0);
+            let mut words = shown.words();
+            words.dedup();
+            assert_eq!(words, expected);
+        }
+    }
+
+    #[test]
+    fn a_thin_sheet_says_how_thick_it_is_and_never_repeats_a_size_right_beside_itself() {
+        let sheet = body([BLOCK[0], BLOCK[1].with_z(BLOCK[0].z + 0.5)]);
+        let shown = in_mm(&from(-60.0, 30.0, 200.0), &[sheet]);
+        assert_eq!(shown.words(), ["0.5 mm", "50 mm", "80 mm"]);
+    }
+
+    #[test]
+    fn sizes_stay_in_view_when_the_edges_run_off_the_window() {
+        // Close to a corner, with the far ends of the edges behind the camera or off to the side.
+        let corner = DVec3::new(150.0, 40.0, 25.0);
+        let camera = Camera::looking_at(corner, corner + DVec3::new(9.0, 14.0, 12.0));
+        let ctx = egui::Context::default();
+        let shown = sizes(&ctx, &camera, &[body(BLOCK)], LengthUnit::Millimetre, 1.0);
+        assert!(shown.labels.len() >= 2, "{:?}", shown.labels);
+        for (text, rect) in &shown.labels {
+            assert!(room(&ctx).contains_rect(*rect), "{text} at {rect}");
+        }
+        assert!(shown.taken.iter().all(|rect| rect.is_finite()));
+    }
+
+    #[test]
+    fn nothing_is_drawn_from_inside_or_facing_away() {
+        let inside = Camera::looking_at(MIDDLE, MIDDLE + DVec3::new(5.0, 5.0, 5.0));
+        let eye = MIDDLE + DVec3::new(0.0, -200.0, 0.0);
+        let away = Camera::looking_at(eye - DVec3::Y, eye);
+        for camera in [inside, away] {
+            let shown = in_mm(&camera, &[body(BLOCK)]);
+            assert!(shown.labels.is_empty() && shown.taken.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_space_taken_covers_every_label_and_lets_presses_through() {
+        let ctx = egui::Context::default();
+        let camera = from(-60.0, 30.0, 200.0);
+        let shown = sizes(&ctx, &camera, &[body(BLOCK)], LengthUnit::Millimetre, 1.0);
+        assert_eq!(shown.labels.len(), 5);
+        for (_, label) in &shown.labels {
+            assert!(shown.taken.iter().any(|rect| rect.contains_rect(*label)));
+            assert!(!owns_pointer(&ctx, label.center()));
+        }
+    }
+}

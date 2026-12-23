@@ -6,9 +6,11 @@ use glam::{DVec2, DVec3};
 
 use super::{BACKDROP, to_color};
 use crate::units::LengthUnit;
-use crate::viewport::camera::{Camera, corners_of};
+use crate::viewport::camera::{Camera, corners_of, millimetres_per_pixel_at_unit_depth};
 use crate::viewport::floor_contact::{FloorContact, Standing};
 use crate::viewport::guides::OVERHANG_COLOR;
+use crate::viewport::mesh::Mesh;
+use crate::viewport::picking::{body_under, is_in_sight};
 use crate::workspace::Workspace;
 
 const TEXT_SIZE: f32 = 13.0;
@@ -16,30 +18,54 @@ const PADDING: Vec2 = Vec2::new(6.0, 3.0);
 /// Between a body's base and its tag, and between tags that would otherwise overlap.
 const GAP: f32 = 8.0;
 const STACK_GAP: f32 = 2.0;
+/// In how many places along each edge of a base to look for the spot nearest to its tag.
+const SAMPLES: usize = 16;
+/// How far above the floor, in pixels, that spot is checked, so that a body standing in front with
+/// the slightest gap beneath it still covers what is behind.
+const LIFT: f64 = 4.0;
 
-/// Draws a tag for every body in view, inside `room`. `viewport` is in pixels.
+/// Where tags may go.
+pub struct Space {
+    pub room: Rect,
+    /// What they must keep clear of.
+    pub taken: Vec<Rect>,
+}
+
+/// Draws a tag for every body in view, except where it would seem to belong to another one.
+/// `contacts` has one for each of the `bodies`, in the same order, and `viewport` is in pixels.
 pub fn show(
     ctx: &egui::Context,
     camera: &Camera,
     viewport: DVec2,
+    bodies: &[Mesh],
     contacts: &[FloorContact],
     workspace: &Workspace,
-    room: Rect,
+    Space { room, mut taken }: Space,
 ) {
     // Beneath the panels, and out of the way of the pointer.
     let painter = ctx.layer_painter(LayerId::background());
-    let mut taken: Vec<Rect> = Vec::new();
     let joins: Vec<_> = contacts.iter().map(|_| painter.add(Shape::Noop)).collect();
-    for (contact, join) in contacts.iter().zip(joins) {
+    for (index, (contact, join)) in contacts.iter().zip(joins).enumerate() {
         let Some(base) = foot(ctx, camera, viewport, contact) else {
             continue;
         };
+        let to_pixel = |at: Pos2| {
+            let at = at * ctx.pixels_per_point();
+            DVec2::new(at.x.into(), at.y.into())
+        };
+        if is_covered(camera, viewport, bodies, index, contact, to_pixel(base)) {
+            continue;
+        }
         let color = to_color(contact.standing.color());
         let text = painter.layout_job(wording(contact, workspace, color));
         let size = text.size() + 2.0 * PADDING;
         let wanted = Align2::CENTER_TOP.anchor_size(base + Vec2::new(0.0, GAP), size);
         let nearest = wanted.translate(shift_into(room, wanted));
         let tag = clear_of(&taken, nearest, room);
+        let beneath = body_under(camera.ray(to_pixel(tag.center()), viewport), bodies);
+        if beneath.is_some_and(|body| body != index) {
+            continue;
+        }
         taken.push(tag);
         if tag != nearest {
             // Beneath every tag, whichever order they come in.
@@ -103,6 +129,44 @@ fn foot(
     Some(base.center_bottom())
 }
 
+/// Whether another body hides the part of a body's base that is nearest to `foot`, in pixels.
+fn is_covered(
+    camera: &Camera,
+    viewport: DVec2,
+    bodies: &[Mesh],
+    index: usize,
+    contact: &FloorContact,
+    foot: DVec2,
+) -> bool {
+    let along = |[from, to]: &[DVec2; 2]| {
+        let [from, to] = [*from, *to];
+        (0..=SAMPLES).map(move |step| from.lerp(to, step as f64 / SAMPLES as f64).extend(0.0))
+    };
+    let corners = contact.corners.iter().map(|corner| corner.with_z(0.0));
+    let nearest = contact
+        .outline
+        .iter()
+        .flat_map(along)
+        .chain(corners)
+        .filter_map(|point| Some((point, camera.pixel_of(point, viewport)?.distance(foot))))
+        .min_by(|(_, a), (_, b)| a.total_cmp(b));
+    let Some((spot, _)) = nearest else {
+        return false;
+    };
+    let distance = camera.sight_to(spot).length();
+    let pixel = distance * millimetres_per_pixel_at_unit_depth(viewport);
+    let spot = spot + DVec3::Z * LIFT * pixel;
+    let Some(at) = camera.pixel_of(spot, viewport) else {
+        return false;
+    };
+    let ray = camera.ray(at, viewport);
+    // The body itself does not count: from above, it always hides its own base.
+    let (before, after) = (&bodies[..index], &bodies[index + 1..]);
+    ![before, after]
+        .into_iter()
+        .all(|others| is_in_sight(ray, spot, others, pixel))
+}
+
 /// The move that brings a tag just inside the screen.
 fn shift_into(screen: Rect, tag: Rect) -> Vec2 {
     let room = Rect::from_min_max(screen.min, screen.max - tag.size());
@@ -142,22 +206,29 @@ mod tests {
 
     use super::*;
     use crate::ui::owns_pointer;
-    use crate::viewport::mesh::Mesh;
+    use crate::ui::size_labels::SizeLabels;
+    use crate::viewport::camera::StandardView;
+    use crate::viewport::test_scene;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
 
-    fn block(x: f32, y: f32, bottom: f32) -> FloorContact {
+    fn block(x: f32, y: f32, bottom: f32) -> Mesh {
         let mut mesh = Mesh::default();
         let corner = Vec3::new(x, y, bottom);
         mesh.push_box(corner, corner + Vec3::splat(20.0), Vec3::ONE);
-        FloorContact::of(&mesh).unwrap()
+        mesh
+    }
+
+    fn contacts_of(bodies: &[Mesh]) -> Vec<FloorContact> {
+        let contacts = bodies.iter().map(FloorContact::of);
+        contacts.collect::<Option<_>>().unwrap()
     }
 
     /// The words of every tag shown and the space they take, in points.
     fn tags(
         ctx: &egui::Context,
         camera: &Camera,
-        contacts: &[FloorContact],
+        bodies: &[Mesh],
         pixels_per_point: f32,
     ) -> Vec<(String, Rect)> {
         ctx.set_pixels_per_point(pixels_per_point);
@@ -173,9 +244,10 @@ mod tests {
                     ctx,
                     camera,
                     VIEWPORT,
-                    contacts,
+                    bodies,
+                    &contacts_of(bodies),
                     &Workspace::default(),
-                    room(ctx),
+                    space(ctx),
                 );
             });
             output.textures_delta.clear();
@@ -197,6 +269,13 @@ mod tests {
     fn room(ctx: &egui::Context) -> Rect {
         let screen = ctx.content_rect();
         screen.with_max_y(screen.bottom() - 40.0)
+    }
+
+    fn space(ctx: &egui::Context) -> Space {
+        Space {
+            room: room(ctx),
+            taken: Vec::new(),
+        }
     }
 
     fn above() -> Camera {
@@ -225,10 +304,10 @@ mod tests {
             Camera::looking_at(DVec3::ZERO, DVec3::new(100.0, -160.0, -120.0)),
         ] {
             for scale in [1.0, 1.5] {
-                let contacts = [block(-60.0, 0.0, 0.0), block(40.0, 0.0, 6.0)];
-                let shown = tags(&egui::Context::default(), &camera, &contacts, scale);
+                let bodies = [block(-60.0, 0.0, 0.0), block(40.0, 0.0, 6.0)];
+                let shown = tags(&egui::Context::default(), &camera, &bodies, scale);
                 assert_eq!(shown.len(), 2);
-                for ((_, rect), contact) in shown.iter().zip(&contacts) {
+                for ((_, rect), contact) in shown.iter().zip(contacts_of(&bodies)) {
                     let middle = (contact.bounds[0] + contact.bounds[1]) / 2.0;
                     let at = camera.pixel_of(middle.with_z(0.0), VIEWPORT).unwrap();
                     let offset = rect.center().to_vec2() * scale - vec2(at.x as f32, at.y as f32);
@@ -241,8 +320,8 @@ mod tests {
 
     #[test]
     fn tags_never_cover_each_other() {
-        let contacts = [0.0, 0.02, 1.0, -1.0].map(|bottom| block(0.0, 0.0, bottom));
-        let shown = tags(&egui::Context::default(), &above(), &contacts, 1.0);
+        let bodies = [0.0, 0.02, 1.0, -1.0].map(|bottom| block(0.0, 0.0, bottom));
+        let shown = tags(&egui::Context::default(), &above(), &bodies, 1.0);
         assert_eq!(shown.len(), 4);
         for (index, (_, rect)) in shown.iter().enumerate() {
             assert!(
@@ -254,24 +333,68 @@ mod tests {
     }
 
     #[test]
+    fn tags_keep_clear_of_sizes() {
+        for (x, y) in [(1.0, -1.6), (-1.0, -1.2), (1.4, 0.3), (0.0, 1.5)] {
+            let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(x, y, 0.8) * 60.0);
+            let bodies = [block(-10.0, -10.0, 0.0), block(-10.0, -10.0, 1.0)];
+            let contacts = contacts_of(&bodies);
+            let ctx = egui::Context::default();
+            let mut taken = Vec::new();
+            let mut tags = Vec::new();
+            for _ in 0..2 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_pass(input, |ctx| {
+                    let (unit, room) = (LengthUnit::Millimetre, room(ctx));
+                    taken = SizeLabels::place(ctx, &camera, VIEWPORT, &bodies, 0, unit, room).taken;
+                    let sheet = Workspace::default();
+                    let taken = taken.clone();
+                    let space = Space { room, taken };
+                    show(ctx, &camera, VIEWPORT, &bodies, &contacts, &sheet, space);
+                });
+                output.textures_delta.clear();
+                tags = output
+                    .shapes
+                    .into_iter()
+                    .filter_map(|clipped| match clipped.shape {
+                        Shape::Text(text) if text.galley.text().contains("floor") => {
+                            Some(text.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+            assert!(tags.len() == 2 && taken.len() > 3);
+            for tag in tags {
+                assert!(
+                    !taken.iter().any(|size| size.intersects(tag)),
+                    "from {x}, {y}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_body_whose_base_is_out_of_view_keeps_its_tag_on_screen() {
         // Looking closely at the top of the block, with its base far below the window.
         let camera = Camera::looking_at(DVec3::new(10.0, 10.0, 20.0), DVec3::new(10.0, -2.0, 21.0));
-        let contacts = [block(0.0, 0.0, 0.0)];
+        let bodies = [block(0.0, 0.0, 0.0)];
         let base = camera
             .pixel_of(DVec3::new(10.0, 0.0, 0.0), VIEWPORT)
             .unwrap();
         assert!(base.y > VIEWPORT.y);
-        let shown = tags(&egui::Context::default(), &camera, &contacts, 1.0);
+        let shown = tags(&egui::Context::default(), &camera, &bodies, 1.0);
         let clear_of_the_bar = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0));
         assert!(clear_of_the_bar.contains_rect(shown[0].1), "{shown:?}");
     }
 
     #[test]
     fn a_tag_moved_away_is_joined_to_its_body() {
-        let joined = |contacts: &[FloorContact]| {
+        let joined = |bodies: &[Mesh]| {
             let ctx = egui::Context::default();
-            tags(&ctx, &above(), contacts, 1.0);
+            tags(&ctx, &above(), bodies, 1.0);
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
                 ..Default::default()
@@ -281,9 +404,10 @@ mod tests {
                     ctx,
                     &above(),
                     VIEWPORT,
-                    contacts,
+                    bodies,
+                    &contacts_of(bodies),
                     &Workspace::default(),
-                    room(ctx),
+                    space(ctx),
                 );
             });
             output.textures_delta.clear();
@@ -302,8 +426,8 @@ mod tests {
     fn tags_pile_upwards_where_there_is_no_room_below() {
         let camera =
             Camera::looking_at(DVec3::new(10.0, 10.0, 30.0), DVec3::new(10.0, -20.0, 31.0));
-        let contacts = [0.0, 0.02, 1.0].map(|bottom| block(0.0, 0.0, bottom));
-        let shown = tags(&egui::Context::default(), &camera, &contacts, 1.0);
+        let bodies = [0.0, 0.02, 1.0].map(|bottom| block(0.0, 0.0, bottom));
+        let shown = tags(&egui::Context::default(), &camera, &bodies, 1.0);
         for (index, (_, rect)) in shown.iter().enumerate() {
             assert!(rect.bottom() <= 760.0, "{shown:?}");
             assert!(
@@ -318,21 +442,78 @@ mod tests {
     fn a_body_over_the_edge_says_by_how_much() {
         let far = Camera::looking_at(DVec3::ZERO, DVec3::new(300.0, -500.0, 300.0));
         // The sheet reaches 125 mm from the middle.
-        let contacts = [block(105.0, 0.0, 0.0), block(117.5, 60.0, 0.0)];
-        let shown = tags(&egui::Context::default(), &far, &contacts, 1.0);
+        let bodies = [block(105.0, 0.0, 0.0), block(117.5, 60.0, 0.0)];
+        let shown = tags(&egui::Context::default(), &far, &bodies, 1.0);
         assert_eq!(shown[0].0, "On floor");
         assert_eq!(shown[1].0, "On floor\n12.5 mm over the edge");
     }
 
     #[test]
     fn a_body_out_of_view_has_no_tag() {
-        let contacts = [block(0.0, 0.0, 0.0)];
+        let bodies = [block(0.0, 0.0, 0.0)];
         for target in [
             DVec3::new(100.0, -400.0, 120.0), // it is behind
             DVec3::new(900.0, -160.0, 120.0), // it is off to one side
         ] {
             let camera = Camera::looking_at(target, DVec3::new(100.0, -160.0, 120.0));
-            assert!(tags(&egui::Context::default(), &camera, &contacts, 1.0).is_empty());
+            assert!(tags(&egui::Context::default(), &camera, &bodies, 1.0).is_empty());
+        }
+    }
+
+    fn words(camera: &Camera, bodies: &[Mesh]) -> Vec<String> {
+        let shown = tags(&egui::Context::default(), camera, bodies, 1.0);
+        shown.into_iter().map(|(text, _)| text).collect()
+    }
+
+    #[test]
+    fn a_body_covered_by_another_has_no_tag() {
+        let bodies = [block(0.0, -30.0, 0.02), block(0.0, 30.0, 0.0)];
+        let level = Camera::looking_at(DVec3::ZERO, DVec3::new(10.0, -160.0, 20.0));
+        assert_eq!(words(&level, &bodies), ["0.02 mm above floor"]);
+        let other_side = Camera::looking_at(DVec3::ZERO, DVec3::new(10.0, 160.0, 20.0));
+        assert_eq!(words(&other_side, &bodies), ["On floor"]);
+        // High enough to see both bases.
+        let high = Camera::looking_at(DVec3::ZERO, DVec3::new(10.0, -60.0, 160.0));
+        assert_eq!(words(&high, &bodies).len(), 2);
+    }
+
+    #[test]
+    fn a_flat_view_tags_only_the_nearest_of_bodies_in_line() {
+        let bodies = test_scene::bodies();
+        let flat = |view| {
+            let mut camera = Camera::looking_at(DVec3::ZERO, DVec3::new(100.0, -160.0, 120.0));
+            camera.show(view);
+            camera.advance(std::time::Duration::from_secs(1));
+            words(&camera, &bodies)
+        };
+        let front = ["On floor", "0.02 mm above floor", "0.5 mm below floor"];
+        assert_eq!(flat(StandardView::Front), front);
+        assert_eq!(flat(StandardView::Top).len(), bodies.len());
+    }
+
+    #[test]
+    fn a_tag_never_lies_on_another_body() {
+        let bodies = test_scene::bodies();
+        let contacts = contacts_of(&bodies);
+        for height in [8, 20, 35, 60] {
+            for bearing in (0..360).step_by(10) {
+                let (turn, tilt) = (
+                    f64::from(bearing).to_radians(),
+                    f64::from(height).to_radians(),
+                );
+                let eye = DVec3::new(turn.cos() * tilt.cos(), turn.sin() * tilt.cos(), tilt.sin());
+                let camera = Camera::looking_at(DVec3::ZERO, eye * 250.0);
+                let shown = tags(&egui::Context::default(), &camera, &bodies, 1.0);
+                assert!(!shown.is_empty(), "from {bearing}°, {height}° up");
+                for (text, rect) in shown {
+                    let at = rect.center();
+                    let ray = camera.ray(DVec2::new(at.x.into(), at.y.into()), VIEWPORT);
+                    if let Some(body) = body_under(ray, &bodies) {
+                        let own = description(contacts[body].standing, LengthUnit::Millimetre);
+                        assert_eq!(text, own, "from {bearing}°, {height}° up");
+                    }
+                }
+            }
         }
     }
 

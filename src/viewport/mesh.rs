@@ -3,6 +3,8 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Vec3};
 
+use super::box_edges::{Edge, edges_of};
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct Vertex {
@@ -23,11 +25,12 @@ impl Vertex {
     };
 }
 
-/// An indexed triangle list with counter-clockwise front faces.
+/// An indexed triangle list with counter-clockwise front faces, and the edges between its faces.
 #[derive(Clone, Debug, Default)]
 pub struct Mesh {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    pub edges: Vec<Edge>,
 }
 
 impl Mesh {
@@ -40,19 +43,21 @@ impl Mesh {
             .map(move |triangle| triangle.each_ref().map(corner))
     }
 
-    /// Adds a flat rectangle given its corners in counter-clockwise order seen from the front.
-    pub fn push_quad(&mut self, corners: [Vec3; 4], color: Vec3) {
+    /// Adds a flat face with no dents, given its corners in counter-clockwise order seen from the
+    /// front.
+    pub fn push_face(&mut self, corners: &[Vec3], color: Vec3) {
         let first = self.vertices.len() as u32;
         let normal = (corners[1] - corners[0])
             .cross(corners[2] - corners[0])
             .normalize();
-        self.vertices.extend(corners.map(|position| Vertex {
+        self.vertices.extend(corners.iter().map(|&position| Vertex {
             position,
             normal,
             color,
         }));
+        let last = first + corners.len() as u32 - 1;
         self.indices
-            .extend([0, 1, 2, 0, 2, 3].map(|offset| first + offset));
+            .extend((first + 1..last).flat_map(|corner| [first, corner, corner + 1]));
     }
 
     /// Adds an axis-aligned box spanning `min` to `max`.
@@ -104,8 +109,10 @@ impl Mesh {
             ],
         ];
         for face in faces {
-            self.push_quad(face, color);
+            self.push_face(&face, color);
         }
+        self.edges
+            .extend(edges_of([min.as_dvec3(), max.as_dvec3()]));
     }
 }
 

@@ -276,8 +276,8 @@ mod tests {
     /// A screen-facing diamond in clip space; its slanted edges exercise anti-aliasing.
     fn diamond(depth: f32, radius: f32, color: Vec3) -> Mesh {
         let mut mesh = Mesh::default();
-        mesh.push_quad(
-            [
+        mesh.push_face(
+            &[
                 Vec3::new(0.0, -radius, depth),
                 Vec3::new(radius, 0.0, depth),
                 Vec3::new(0.0, radius, depth),

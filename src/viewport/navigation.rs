@@ -75,6 +75,21 @@ impl Navigator {
         self.cursor
     }
 
+    /// The body being pointed at, or straight ahead while looking around. While the view is being
+    /// dragged the pointer passes over bodies without pointing at them.
+    pub fn pointed_at(&self, bodies: &[Mesh]) -> Option<usize> {
+        if self.is_dragging() && !self.is_looking() {
+            return None;
+        }
+        let aim = self.aim(self.is_looking());
+        body_under(self.camera.ray(aim, self.viewport), bodies)
+    }
+
+    /// The body in the middle of the view.
+    pub fn straight_ahead(&self, bodies: &[Mesh]) -> Option<usize> {
+        body_under(self.camera.ray(self.viewport / 2.0, self.viewport), bodies)
+    }
+
     /// Turns to a standard view of the model, or toggles its projection if already there.
     pub fn show(&mut self, view: StandardView, bodies: &[Mesh]) {
         self.camera.center_on(self.view_center(bodies));
@@ -346,8 +361,8 @@ impl Navigator {
     /// the detail being looked at, or else the whole model.
     fn view_center(&self, bodies: &[Mesh]) -> DVec3 {
         let ahead = self.camera.ray(self.viewport / 2.0, self.viewport);
-        body_under(ahead, bodies)
-            .and_then(|body| center_of([body]))
+        self.straight_ahead(bodies)
+            .and_then(|body| center_of([&bodies[body]]))
             .map(|center| ahead.closest_to(center))
             .or_else(|| center_of(bodies))
             .unwrap_or_else(|| self.anchor(self.viewport / 2.0, bodies))
@@ -782,6 +797,22 @@ mod tests {
         }
         assert!(rig.eye().z < 1.01, "{}", rig.eye());
         assert!(!rig.navigator.is_moving());
+    }
+
+    #[test]
+    fn the_body_pointed_at_is_under_the_pointer_or_straight_ahead() {
+        let mut rig = Rig::new();
+        let pointed_at = |rig: &Rig| rig.navigator.pointed_at(&rig.bodies);
+        rig.move_to(5.0, 5.0);
+        assert_eq!(pointed_at(&rig), None);
+        assert_eq!(rig.navigator.straight_ahead(&rig.bodies), Some(0));
+        rig.press(MouseButton::Right);
+        assert_eq!(pointed_at(&rig), Some(0), "it is straight ahead");
+        rig.release(MouseButton::Right);
+        rig.move_to(OFF_CENTER.x, OFF_CENTER.y);
+        assert_eq!(pointed_at(&rig), Some(0));
+        rig.press(MouseButton::Left);
+        assert_eq!(pointed_at(&rig), None, "the view is being dragged");
     }
 
     #[test]

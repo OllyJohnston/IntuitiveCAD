@@ -4,6 +4,7 @@ pub mod compass;
 pub mod edge_numbers;
 pub mod floor_tags;
 pub mod painter;
+pub mod size_labels;
 pub mod stats_readout;
 pub mod toolbar;
 pub mod workspace_panel;
@@ -24,10 +25,25 @@ fn to_color([r, g, b]: [u8; 3]) -> egui::Color32 {
 ///
 /// egui's own answer describes the last frame it drew, which a quick flick and click can outrun.
 pub fn owns_pointer(ctx: &egui::Context, position: egui::Pos2) -> bool {
-    let over_panel = ctx
-        .layer_id_at(position)
-        .is_some_and(|layer| layer.order != egui::Order::Background);
-    over_panel || ctx.egui_is_using_pointer()
+    is_over_panel(ctx, position) || ctx.egui_is_using_pointer()
+}
+
+fn is_over_panel(ctx: &egui::Context, position: egui::Pos2) -> bool {
+    ctx.layer_id_at(position)
+        .is_some_and(|layer| layer.order != egui::Order::Background)
+}
+
+/// Whether a panel covers the middle or any corner of something drawn over the viewport.
+fn is_under_panel(ctx: &egui::Context, rect: egui::Rect) -> bool {
+    [
+        rect.center(),
+        rect.left_top(),
+        rect.right_top(),
+        rect.left_bottom(),
+        rect.right_bottom(),
+    ]
+    .into_iter()
+    .any(|position| is_over_panel(ctx, position))
 }
 
 /// Whether key presses belong to a panel rather than the viewport.
@@ -44,8 +60,8 @@ mod tests {
     use super::*;
 
     const SCREEN: Vec2 = Vec2::new(800.0, 600.0);
-    /// Within the toolbar, on its checkbox.
-    const ON_PANEL: Pos2 = Pos2::new(400.0, 570.0);
+    /// Within the toolbar, on its first checkbox.
+    const ON_PANEL: Pos2 = Pos2::new(340.0, 570.0);
     const ON_VIEWPORT: Pos2 = Pos2::new(600.0, 400.0);
 
     fn input(events: Vec<Event>) -> RawInput {
@@ -57,7 +73,7 @@ mod tests {
     }
 
     fn show_panel(ctx: &egui::Context) {
-        toolbar::show(ctx, &mut false);
+        toolbar::show(ctx, &mut false, &mut false);
     }
 
     /// A context whose last drawn frame saw the pointer at `seen`, perhaps with a button down.
@@ -126,7 +142,7 @@ mod tests {
             vec![],
         ] {
             run(&ctx, events, |ctx| {
-                toolbar::show(ctx, &mut locked);
+                toolbar::show(ctx, &mut locked, &mut false);
             });
         }
         assert!(locked, "the click missed the checkbox");

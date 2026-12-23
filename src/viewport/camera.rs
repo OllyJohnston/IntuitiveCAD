@@ -331,6 +331,12 @@ impl Camera {
         }
     }
 
+    /// Which way `point` is seen from, however far away the viewpoint is. Not of unit length.
+    pub fn sight_to(&self, point: DVec3) -> DVec3 {
+        let parallel = self.forward() * self.distance;
+        parallel.lerp(point - self.eye(), self.perspectivity())
+    }
+
     /// The point under the cursor that is level with the pivot.
     pub fn pivot_plane_point(&self, cursor: DVec2, viewport: DVec2) -> DVec3 {
         self.pivot + self.heading.basis() * self.pivot_plane_offset(cursor, viewport).extend(0.0)

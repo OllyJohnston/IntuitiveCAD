@@ -27,8 +27,8 @@ struct Number {
     rect: Rect,
 }
 
-/// Draws the numbers in view inside `room`, but for those that bodies cover. `viewport` is in
-/// pixels.
+/// Draws the numbers in view inside `room`, but for those that bodies cover or that would be over
+/// something `taken`. `viewport` is in pixels.
 pub fn show(
     ctx: &egui::Context,
     camera: &Camera,
@@ -36,12 +36,13 @@ pub fn show(
     workspace: &Workspace,
     bodies: &[FloorContact],
     room: Rect,
+    taken: &[Rect],
 ) {
     // Beneath the panels, and out of the way of the pointer.
     let painter = ctx.layer_painter(LayerId::background());
     let plane = visible_plane(camera);
     let [u, v] = plane.axes();
-    let mut taken: Vec<Rect> = Vec::new();
+    let mut taken = taken.to_vec();
     for (along, across) in [(u, v), (v, u)] {
         let edge = Edge::nearest(camera, viewport, workspace, plane, along, across);
         for number in edge.numbers(&painter, workspace.unit) {
@@ -184,13 +185,14 @@ mod tests {
 
     /// Every number shown and the space it takes, in pixels.
     fn numbers(camera: &Camera, workspace: &Workspace, scale: f32) -> Vec<(String, Rect)> {
-        numbers_around(camera, workspace, &[], scale)
+        numbers_around(camera, workspace, &[], &[], scale)
     }
 
     fn numbers_around(
         camera: &Camera,
         workspace: &Workspace,
         bodies: &[FloorContact],
+        taken: &[Rect],
         scale: f32,
     ) -> Vec<(String, Rect)> {
         let ctx = egui::Context::default();
@@ -203,7 +205,8 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_pass(input, |ctx| {
-                show(ctx, camera, VIEWPORT, workspace, bodies, ctx.content_rect());
+                let room = ctx.content_rect();
+                show(ctx, camera, VIEWPORT, workspace, bodies, room, taken);
             });
             output.textures_delta.clear();
             found = output
@@ -332,7 +335,7 @@ mod tests {
         for scale in [1.0, 1.5] {
             let camera = view(StandardView::Top, 400.0);
             let bare = numbers(&camera, &workspace, scale);
-            let shown = numbers_around(&camera, &workspace, &bodies, scale);
+            let shown = numbers_around(&camera, &workspace, &bodies, &[], scale);
             let hidden: Vec<_> = bare
                 .iter()
                 .filter(|number| !shown.contains(number))
@@ -340,6 +343,17 @@ mod tests {
                 .collect();
             assert_eq!(hidden, ["40"]);
         }
+    }
+
+    #[test]
+    fn a_number_makes_way_for_whatever_has_its_place() {
+        let workspace = sheet(200.0, 200.0, LengthUnit::Millimetre);
+        let camera = view(StandardView::Top, 400.0);
+        let bare = numbers(&camera, &workspace, 1.0);
+        let (gone, place) = &bare[2];
+        let left = numbers_around(&camera, &workspace, &[], &[*place], 1.0);
+        assert_eq!(left.len(), bare.len() - 1);
+        assert!(left.iter().all(|(_, rect)| rect != place), "{gone}");
     }
 
     #[test]

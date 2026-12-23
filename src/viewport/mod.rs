@@ -1,8 +1,10 @@
 //! 3D viewport: scene rendering beneath the egui overlay.
 
 pub mod axes;
+pub mod box_edges;
 pub mod camera;
 pub mod floor_contact;
+pub mod focus;
 pub mod guide_renderer;
 pub mod guides;
 pub mod mesh;

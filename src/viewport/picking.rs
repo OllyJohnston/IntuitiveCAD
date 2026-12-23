@@ -42,15 +42,22 @@ pub fn surface_under(ray: Ray, bodies: &[Mesh]) -> Option<DVec3> {
         .map(|distance| ray.at(distance))
 }
 
-/// The nearest body under the ray.
-pub fn body_under(ray: Ray, bodies: &[Mesh]) -> Option<&Mesh> {
+/// Which of the bodies is the nearest under the ray.
+pub fn body_under(ray: Ray, bodies: &[Mesh]) -> Option<usize> {
     nearest_body(ray, bodies).map(|(body, _)| body)
 }
 
-fn nearest_body(ray: Ray, bodies: &[Mesh]) -> Option<(&Mesh, f64)> {
+/// Whether nothing comes between the start of the ray and a point on it, give or take `tolerance`.
+pub fn is_in_sight(ray: Ray, point: DVec3, bodies: &[Mesh], tolerance: f64) -> bool {
+    let reach = (point - ray.origin).dot(ray.direction) - tolerance;
+    nearest_body(ray, bodies).is_none_or(|(_, distance)| distance >= reach)
+}
+
+fn nearest_body(ray: Ray, bodies: &[Mesh]) -> Option<(usize, f64)> {
     bodies
         .iter()
-        .flat_map(|body| body.triangles().map(move |triangle| (body, triangle)))
+        .enumerate()
+        .flat_map(|(index, body)| body.triangles().map(move |triangle| (index, triangle)))
         .filter_map(|(body, triangle)| Some((body, distance_to_triangle(ray, triangle)?)))
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
 }
@@ -128,6 +135,17 @@ mod tests {
         let down = ray([5.0, 5.0, 100.0], [0.0, 0.0, -1.0]);
         assert_hits(down, &[cube(0.0, 10.0), cube(0.0, 30.0)], [5.0, 5.0, 30.0]);
         assert_hits(down, &[cube(0.0, 30.0), cube(0.0, 10.0)], [5.0, 5.0, 30.0]);
+    }
+
+    #[test]
+    fn a_point_is_in_sight_unless_a_body_is_nearer() {
+        let down = ray([5.0, 5.0, 100.0], [0.0, 0.0, -1.0]);
+        let bodies = [cube(0.0, 10.0)];
+        for (height, expected) in [(50.0, true), (10.0, true), (9.0, false), (-5.0, false)] {
+            let point = DVec3::new(5.0, 5.0, height);
+            assert_eq!(is_in_sight(down, point, &bodies, 0.01), expected);
+        }
+        assert!(is_in_sight(down, DVec3::ZERO, &[], 0.01));
     }
 
     #[test]

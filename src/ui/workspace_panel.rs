@@ -567,7 +567,7 @@ mod tests {
                 };
                 let show = |ctx: &egui::Context| {
                     rig.panel.show(ctx, &mut rig.workspace, &rig.bodies);
-                    toolbar::show(ctx, &mut false);
+                    toolbar::show(ctx, &mut false, &mut false);
                     let status = compass::ViewStatus {
                         orientation: camera.orientation(),
                         plane: WorkPlane::XY,
