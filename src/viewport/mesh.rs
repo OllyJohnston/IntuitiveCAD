@@ -1,7 +1,7 @@
 //! Triangle meshes in the layout the GPU consumes.
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{DVec3, Vec3};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
@@ -31,6 +31,15 @@ pub struct Mesh {
 }
 
 impl Mesh {
+    /// The corners of every triangle, in double precision for picking.
+    pub fn triangles(&self) -> impl Iterator<Item = [DVec3; 3]> {
+        let corner = |&index: &u32| self.vertices[index as usize].position.as_dvec3();
+        let triangles = self.indices.as_chunks::<3>().0;
+        triangles
+            .iter()
+            .map(move |triangle| triangle.each_ref().map(corner))
+    }
+
     /// Adds a flat rectangle given its corners in counter-clockwise order seen from the front.
     pub fn push_quad(&mut self, corners: [Vec3; 4], color: Vec3) {
         let first = self.vertices.len() as u32;
@@ -100,6 +109,16 @@ impl Mesh {
     }
 }
 
+/// The middle of the box that encloses every mesh given.
+pub fn center_of<'a>(meshes: impl IntoIterator<Item = &'a Mesh>) -> Option<DVec3> {
+    let (min, max) = meshes
+        .into_iter()
+        .flat_map(|mesh| &mesh.vertices)
+        .map(|vertex| (vertex.position, vertex.position))
+        .reduce(|(min, max), (position, _)| (min.min(position), max.max(position)))?;
+    Some((min.as_dvec3() + max.as_dvec3()) / 2.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,5 +147,14 @@ mod tests {
         let positions = || mesh.vertices.iter().map(|v| v.position);
         assert_eq!(positions().reduce(Vec3::min), Some(min));
         assert_eq!(positions().reduce(Vec3::max), Some(max));
+    }
+
+    #[test]
+    fn center_encloses_every_mesh_and_needs_at_least_one() {
+        let mut meshes = [Mesh::default(), Mesh::default()];
+        meshes[0].push_box(Vec3::ZERO, Vec3::splat(10.0), Vec3::ONE);
+        meshes[1].push_box(Vec3::splat(-30.0), Vec3::splat(-20.0), Vec3::ONE);
+        assert_eq!(center_of(&meshes), Some(DVec3::splat(-10.0)));
+        assert_eq!(center_of(&[]), None);
     }
 }

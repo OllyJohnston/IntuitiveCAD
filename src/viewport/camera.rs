@@ -1,0 +1,853 @@
+//! Viewport camera in double-precision millimetres: orbit, pan, zoom, fly and standard views.
+//!
+//! The world is Z-up. At zero yaw and pitch the camera looks along +Y with +X to its right.
+
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::time::Duration;
+
+use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, FloatExt, Mat4};
+
+use super::picking::Ray;
+
+const VERTICAL_FOV: f64 = 45.0_f64.to_radians();
+const NEAR_PLANE: f64 = 0.1;
+/// How far an orthographic view reaches in front of and behind its pivot, beyond `distance`.
+const ORTHOGRAPHIC_REACH: f64 = 100_000.0;
+const DISTANCE_LIMITS: (f64, f64) = (1.0, 100_000.0);
+/// How close to the floor the camera may come while it is above it.
+const FLOOR_CLEARANCE: f64 = 1.0;
+/// How quickly the camera rises back above the floor, as a rate per second.
+const RISE_RATE: f64 = 12.0;
+/// Within this of the clearance the last of a rise is taken in one step.
+const RISE_SNAP: f64 = 0.01;
+/// Less than this is rounding error, not a camera that still has to move.
+const HEIGHT_TOLERANCE: f64 = 1e-6;
+const TRANSITION: Duration = Duration::from_millis(350);
+/// Fly speed, in pivot distances per second.
+const FLY_RATE: f64 = 0.6;
+/// The slowest fly speed, in mm/s.
+const MIN_FLY_SPEED: f64 = 20.0;
+const SPRINT_FACTOR: f64 = 3.0;
+
+/// A direction to look at the model from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StandardView {
+    Top,
+    Bottom,
+    Front,
+    Back,
+    Left,
+    Right,
+}
+
+impl StandardView {
+    fn heading(self) -> Heading {
+        let (yaw, pitch) = match self {
+            Self::Top => (0.0, -FRAC_PI_2),
+            Self::Bottom => (0.0, FRAC_PI_2),
+            Self::Front => (0.0, 0.0),
+            Self::Back => (PI, 0.0),
+            Self::Left => (-FRAC_PI_2, 0.0),
+            Self::Right => (FRAC_PI_2, 0.0),
+        };
+        Heading { yaw, pitch }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    Perspective,
+    Orthographic,
+}
+
+/// Where the camera points. Yaw turns left about +Z; pitch looks up, to ±90° inclusive.
+#[derive(Clone, Copy, Debug)]
+struct Heading {
+    yaw: f64,
+    pitch: f64,
+}
+
+impl Heading {
+    /// Right, up and forward. Right depends on yaw alone, so looking straight down is well defined.
+    fn basis(self) -> DMat3 {
+        let (yaw_sin, yaw_cos) = self.yaw.sin_cos();
+        let (pitch_sin, pitch_cos) = self.pitch.sin_cos();
+        let right = DVec3::new(yaw_cos, yaw_sin, 0.0);
+        let forward = DVec3::new(-yaw_sin * pitch_cos, yaw_cos * pitch_cos, pitch_sin);
+        DMat3::from_cols(right, right.cross(forward), forward)
+    }
+
+    /// Turns by radians to the right and up, stopping at straight up and straight down.
+    fn turned(self, turn: DVec2) -> Self {
+        Self {
+            yaw: self.yaw - turn.x,
+            pitch: (self.pitch + turn.y).clamp(-FRAC_PI_2, FRAC_PI_2),
+        }
+    }
+
+    /// The same direction as `self`, expressed within half a turn of `reference`.
+    fn nearest_to(self, reference: Self) -> Self {
+        let turn = (self.yaw - reference.yaw + PI).rem_euclid(TAU) - PI;
+        Self {
+            yaw: reference.yaw + turn,
+            pitch: self.pitch,
+        }
+    }
+
+    fn lerp(self, end: Self, t: f64) -> Self {
+        Self {
+            yaw: self.yaw.lerp(end.yaw, t),
+            pitch: self.pitch.lerp(end.pitch, t),
+        }
+    }
+
+    fn matches(self, other: Self) -> bool {
+        let other = other.nearest_to(self);
+        (self.yaw - other.yaw).abs() < 1e-9 && (self.pitch - other.pitch).abs() < 1e-9
+    }
+}
+
+/// An animated change of heading.
+#[derive(Clone, Copy, Debug)]
+struct Turn {
+    from: Heading,
+    to: Heading,
+    /// 0 at `from`, 1 at `to`.
+    progress: f64,
+}
+
+/// An animated sideways move, applied bit by bit so that panning meanwhile still works.
+#[derive(Clone, Copy, Debug)]
+struct Glide {
+    shift: DVec3,
+    progress: f64,
+}
+
+/// Looks at `pivot` from `distance` away. Orthographic scale also follows `distance`, so
+/// changing projection keeps whatever is level with the pivot the same size.
+pub struct Camera {
+    pivot: DVec3,
+    distance: f64,
+    heading: Heading,
+    turn: Option<Turn>,
+    glide: Option<Glide>,
+    projection: Projection,
+    /// 0 when fully orthographic, 1 when fully perspective, between while changing.
+    projection_progress: f64,
+    /// Set by the Bottom view, the one way to pass beneath the floor.
+    beneath_floor: bool,
+}
+
+impl Default for Camera {
+    /// The opening view: down onto the origin from the front right.
+    fn default() -> Self {
+        Self::looking_at(DVec3::new(0.0, 0.0, 20.0), DVec3::new(95.0, -125.0, 95.0))
+    }
+}
+
+impl Camera {
+    pub fn looking_at(target: DVec3, eye: DVec3) -> Self {
+        let offset = target - eye;
+        Self {
+            pivot: target,
+            distance: offset.length(),
+            heading: Heading {
+                yaw: (-offset.x).atan2(offset.y),
+                pitch: (offset.z / offset.length()).asin(),
+            },
+            turn: None,
+            glide: None,
+            projection: Projection::Perspective,
+            projection_progress: 1.0,
+            beneath_floor: false,
+        }
+    }
+
+    pub fn eye(&self) -> DVec3 {
+        self.pivot - self.forward() * self.distance
+    }
+
+    #[cfg(test)]
+    pub fn projection(&self) -> Projection {
+        self.projection
+    }
+
+    /// World to clip space, with reversed-Z depth.
+    ///
+    /// Both projections agree at the pivot, so blending their depth rows gives a true
+    /// perspective whose viewpoint recedes to infinity as it becomes orthographic.
+    pub fn view_projection(&self, viewport: DVec2) -> Mat4 {
+        let perspective = self.perspectivity();
+        let orthographic = (1.0 - perspective) * self.distance;
+        let depth_range = 2.0 * self.orthographic_reach();
+        let half_extent = half_extent_at_unit_depth(viewport);
+        let projection = DMat4::from_cols(
+            DVec4::X / half_extent.x,
+            DVec4::Y / half_extent.y,
+            DVec4::new(0.0, 0.0, orthographic / depth_range, -perspective),
+            DVec4::new(
+                0.0,
+                0.0,
+                perspective * NEAR_PLANE + orthographic / 2.0,
+                orthographic,
+            ),
+        );
+        let basis = self.heading.basis();
+        let to_view = DMat3::from_cols(basis.x_axis, basis.y_axis, -basis.z_axis).transpose();
+        let view = DMat4::from_mat3(to_view) * DMat4::from_translation(-self.eye());
+        (projection * view).as_mat4()
+    }
+
+    /// The line of sight through a cursor position in pixels from the top left.
+    pub fn ray(&self, cursor: DVec2, viewport: DVec2) -> Ray {
+        let perspective = self.perspectivity();
+        let offset = self.pivot_plane_offset(cursor, viewport);
+        let slope = offset * perspective / self.distance;
+        let viewpoint_depth =
+            (self.distance * (1.0 - 1.0 / perspective)).max(-self.orthographic_reach());
+        let start = offset + slope * (viewpoint_depth - self.distance);
+        let basis = self.heading.basis();
+        Ray {
+            origin: self.eye() + basis * start.extend(viewpoint_depth),
+            direction: (basis * slope.extend(1.0)).normalize(),
+        }
+    }
+
+    /// The point under the cursor that is level with the pivot.
+    pub fn pivot_plane_point(&self, cursor: DVec2, viewport: DVec2) -> DVec3 {
+        self.pivot + self.heading.basis() * self.pivot_plane_offset(cursor, viewport).extend(0.0)
+    }
+
+    /// Brings the pivot level with `point` without changing the picture.
+    pub fn focus_on(&mut self, point: DVec3) {
+        let depth = (point - self.eye()).dot(self.forward());
+        if self.perspectivity() == 1.0 {
+            self.set_distance_from_eye(depth.clamp(DISTANCE_LIMITS.0, DISTANCE_LIMITS.1));
+        } else if self.perspectivity() == 0.0 {
+            self.pivot += self.forward() * (depth - self.distance);
+        }
+    }
+
+    /// Glides until `point` is the pivot, in the middle of the view.
+    pub fn center_on(&mut self, point: DVec3) {
+        self.focus_on(point);
+        self.glide = Some(Glide {
+            shift: point - self.pivot,
+            progress: 0.0,
+        });
+    }
+
+    /// Turns around `anchor` for a drag in pixels; a drag of the full height is half a turn.
+    pub fn orbit(&mut self, anchor: DVec3, drag: DVec2, viewport: DVec2) {
+        self.navigate_freely();
+        let lowest = self.lowest_eye_height();
+        let turn = DVec2::new(drag.x, -drag.y) * PI / viewport.y;
+        // Yaw never changes the eye's height, so only pitch can meet the floor.
+        self.rotate_about(anchor, DVec2::new(turn.x, 0.0));
+        let start = (self.pivot, self.heading);
+        self.rotate_about(anchor, DVec2::new(0.0, turn.y));
+        if self.eye().z < lowest {
+            let (mut allowed, mut blocked) = (0.0, turn.y);
+            for _ in 0..32 {
+                let middle = (allowed + blocked) / 2.0;
+                (self.pivot, self.heading) = start;
+                self.rotate_about(anchor, DVec2::new(0.0, middle));
+                if self.eye().z < lowest {
+                    blocked = middle;
+                } else {
+                    allowed = middle;
+                }
+            }
+            (self.pivot, self.heading) = start;
+            self.rotate_about(anchor, DVec2::new(0.0, allowed));
+        }
+        self.finish_move(lowest);
+    }
+
+    /// Slides sideways so that `anchor` follows a drag in pixels.
+    pub fn pan(&mut self, anchor: DVec3, drag: DVec2, viewport: DVec2) {
+        let lowest = self.lowest_eye_height();
+        let depth = (anchor - self.eye()).dot(self.forward());
+        let effective_depth = self.distance.lerp(depth, self.perspectivity());
+        let millimetres = drag * 2.0 * half_extent_at_unit_depth(viewport) / viewport;
+        let basis = self.heading.basis();
+        self.pivot +=
+            (basis.y_axis * millimetres.y - basis.x_axis * millimetres.x) * effective_depth;
+        self.finish_move(lowest);
+    }
+
+    /// Scales the view about `anchor`, which stays put on screen. Below 1 moves closer.
+    pub fn zoom(&mut self, anchor: DVec3, scale: f64) {
+        let lowest = self.lowest_eye_height();
+        let distance = (self.distance * scale).clamp(DISTANCE_LIMITS.0, DISTANCE_LIMITS.1);
+        self.pivot = anchor + (self.pivot - anchor) * (distance / self.distance);
+        self.distance = distance;
+        self.finish_move(lowest);
+    }
+
+    /// Zooms where there is no surface to approach, so moving closer must never slow to a halt.
+    pub fn dolly(&mut self, towards: DVec3, scale: f64) {
+        let distance = self.distance;
+        self.zoom(towards, scale);
+        if scale < 1.0 && self.perspectivity() == 1.0 {
+            self.set_distance_from_eye(distance);
+        }
+    }
+
+    /// Turns the head by radians to the right and up, without moving the eye.
+    pub fn look(&mut self, turn: DVec2) {
+        self.navigate_freely();
+        let eye = self.eye();
+        self.heading = self.heading.turned(turn);
+        self.pivot = eye + self.forward() * self.distance;
+    }
+
+    /// Moves the eye right (x), horizontally ahead (y) and vertically up (z).
+    pub fn fly(&mut self, direction: DVec3, sprint: bool, elapsed: Duration) {
+        self.navigate_freely();
+        let lowest = self.lowest_eye_height();
+        let speed = (self.distance * FLY_RATE).max(MIN_FLY_SPEED)
+            * if sprint { SPRINT_FACTOR } else { 1.0 };
+        let to_world = DMat3::from_rotation_z(self.heading.yaw);
+        self.pivot += to_world * direction.normalize_or_zero() * speed * elapsed.as_secs_f64();
+        self.finish_move(lowest);
+    }
+
+    /// Turns to a standard orthographic view, or toggles projection if already there.
+    pub fn show(&mut self, view: StandardView) {
+        let current = self.turn.map_or(self.heading, |turn| turn.to);
+        self.projection = match self.projection {
+            Projection::Orthographic if current.matches(view.heading()) => Projection::Perspective,
+            _ => Projection::Orthographic,
+        };
+        if !current.matches(view.heading()) {
+            self.turn = Some(Turn {
+                from: self.heading,
+                to: view.heading().nearest_to(self.heading),
+                progress: 0.0,
+            });
+        }
+        self.beneath_floor = view == StandardView::Bottom;
+    }
+
+    /// Whether the camera is animating and needs [`Self::advance`] each frame.
+    pub fn is_moving(&self) -> bool {
+        self.turn.is_some()
+            || self.glide.is_some()
+            || self.projection_progress != self.target_progress()
+            || self.rise_needed() > 0.0
+    }
+
+    /// Moves any animation on by `elapsed`.
+    pub fn advance(&mut self, elapsed: Duration) {
+        let step = elapsed.div_duration_f64(TRANSITION);
+        let change = self.target_progress() - self.projection_progress;
+        self.projection_progress += change.clamp(-step, step);
+
+        if let Some(turn) = &mut self.turn {
+            turn.progress = (turn.progress + step).min(1.0);
+            self.heading = turn.from.lerp(turn.to, smoothstep(turn.progress));
+            if turn.progress == 1.0 {
+                self.heading = turn.to;
+                self.turn = None;
+            }
+        }
+
+        if let Some(glide) = &mut self.glide {
+            let before = smoothstep(glide.progress);
+            glide.progress = (glide.progress + step).min(1.0);
+            self.pivot += glide.shift * (smoothstep(glide.progress) - before);
+            self.glide.take_if(|glide| glide.progress == 1.0);
+        }
+
+        let rise = self.rise_needed();
+        self.pivot.z += if rise < RISE_SNAP {
+            rise
+        } else {
+            rise * (1.0 - (-RISE_RATE * elapsed.as_secs_f64()).exp())
+        };
+    }
+
+    fn forward(&self) -> DVec3 {
+        self.heading.basis().z_axis
+    }
+
+    fn perspectivity(&self) -> f64 {
+        smoothstep(self.projection_progress)
+    }
+
+    fn target_progress(&self) -> f64 {
+        match self.projection {
+            Projection::Perspective => 1.0,
+            Projection::Orthographic => 0.0,
+        }
+    }
+
+    fn orthographic_reach(&self) -> f64 {
+        self.distance + ORTHOGRAPHIC_REACH
+    }
+
+    /// The cursor's offset right and up from the pivot, on the plane facing the camera.
+    fn pivot_plane_offset(&self, cursor: DVec2, viewport: DVec2) -> DVec2 {
+        let ndc = (cursor / viewport * 2.0 - 1.0) * DVec2::new(1.0, -1.0);
+        ndc * half_extent_at_unit_depth(viewport) * self.distance
+    }
+
+    fn set_distance_from_eye(&mut self, distance: f64) {
+        self.pivot = self.eye() + self.forward() * distance;
+        self.distance = distance;
+    }
+
+    /// Turns the whole camera rigidly, so `anchor` keeps its place on screen.
+    fn rotate_about(&mut self, anchor: DVec3, turn: DVec2) {
+        let seen_from_camera = self.heading.basis().transpose() * (self.pivot - anchor);
+        self.heading = self.heading.turned(turn);
+        self.pivot = anchor + self.heading.basis() * seen_from_camera;
+    }
+
+    fn navigate_freely(&mut self) {
+        self.turn = None;
+        self.glide = None;
+        self.projection = Projection::Perspective;
+    }
+
+    /// An orthographic view has no viewpoint that could pass through the floor.
+    fn respects_floor(&self) -> bool {
+        self.projection == Projection::Perspective && !self.beneath_floor
+    }
+
+    /// How low the next move may take the eye. A camera already lower is not forced up at once.
+    fn lowest_eye_height(&self) -> f64 {
+        if self.respects_floor() {
+            self.eye().z.min(FLOOR_CLEARANCE)
+        } else {
+            f64::NEG_INFINITY
+        }
+    }
+
+    fn finish_move(&mut self, lowest_eye_height: f64) {
+        self.pivot.z += (lowest_eye_height - self.eye().z).max(0.0);
+        if self.projection == Projection::Perspective && self.eye().z >= FLOOR_CLEARANCE {
+            self.beneath_floor = false;
+        }
+    }
+
+    fn rise_needed(&self) -> f64 {
+        let missing = FLOOR_CLEARANCE - self.eye().z;
+        let rising = self.respects_floor() && self.turn.is_none() && missing > HEIGHT_TOLERANCE;
+        if rising { missing } else { 0.0 }
+    }
+}
+
+/// Half the visible width and height at one millimetre from a perspective viewpoint.
+fn half_extent_at_unit_depth(viewport: DVec2) -> DVec2 {
+    let half_height = (VERTICAL_FOV / 2.0).tan();
+    DVec2::new(half_height * viewport.x / viewport.y, half_height)
+}
+
+fn smoothstep(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StandardView::*;
+    use super::*;
+
+    const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
+    const CENTER: DVec2 = DVec2::new(640.0, 400.0);
+    const FRAME: Duration = Duration::from_millis(16);
+    const ALL_VIEWS: [StandardView; 6] = [Top, Bottom, Front, Back, Left, Right];
+
+    /// Runs any transition to its end, checking `each_frame` along the way.
+    fn settle(camera: &mut Camera, mut each_frame: impl FnMut(&Camera)) {
+        for _ in 0..200 {
+            if !camera.is_moving() {
+                return;
+            }
+            camera.advance(FRAME);
+            each_frame(camera);
+        }
+        panic!("the camera never settled");
+    }
+
+    fn showing(view: StandardView) -> Camera {
+        let mut camera = Camera::default();
+        camera.show(view);
+        settle(&mut camera, |_| {});
+        camera
+    }
+
+    fn ndc(camera: &Camera, point: DVec3) -> DVec3 {
+        camera
+            .view_projection(VIEWPORT)
+            .project_point3(point.as_vec3())
+            .as_dvec3()
+    }
+
+    fn pixel(camera: &Camera, point: DVec3) -> DVec2 {
+        let ndc = ndc(camera, point);
+        DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * VIEWPORT
+    }
+
+    #[track_caller]
+    fn assert_same_pixel(actual: DVec2, expected: DVec2) {
+        assert!(
+            actual.abs_diff_eq(expected, 0.1),
+            "{actual} is not {expected}"
+        );
+    }
+
+    #[test]
+    fn starts_where_it_is_told_looking_at_its_target() {
+        let camera = Camera::default();
+        assert!(
+            camera
+                .eye()
+                .abs_diff_eq(DVec3::new(95.0, -125.0, 95.0), 1e-9)
+        );
+        assert_same_pixel(pixel(&camera, DVec3::new(0.0, 0.0, 20.0)), CENTER);
+        assert_eq!(camera.projection(), Projection::Perspective);
+        assert!(!camera.is_moving());
+    }
+
+    #[test]
+    fn standard_views_have_the_conventional_axes_on_screen() {
+        let axes = [
+            (Top, DVec3::X, DVec3::Y),
+            (Bottom, DVec3::X, DVec3::NEG_Y),
+            (Front, DVec3::X, DVec3::Z),
+            (Back, DVec3::NEG_X, DVec3::Z),
+            (Left, DVec3::NEG_Y, DVec3::Z),
+            (Right, DVec3::Y, DVec3::Z),
+        ];
+        for (view, right, up) in axes {
+            let camera = showing(view);
+            let origin = ndc(&camera, camera.pivot);
+            let along = |axis: DVec3| {
+                let offset = ndc(&camera, camera.pivot + axis * 10.0) - origin;
+                assert!(offset.is_finite(), "{view:?}: {offset}");
+                offset.truncate()
+            };
+            let (x, y) = (along(right), along(up));
+            assert!(x.x > 0.01 && x.y.abs() < 1e-5, "{view:?} right: {x}");
+            assert!(y.y > 0.01 && y.x.abs() < 1e-5, "{view:?} up: {y}");
+        }
+    }
+
+    #[test]
+    fn nearer_points_have_greater_depth_in_every_view_and_projection() {
+        for view in ALL_VIEWS {
+            let mut camera = showing(view);
+            for projection in [Projection::Orthographic, Projection::Perspective] {
+                assert_eq!(camera.projection(), projection);
+                let towards_eye = (camera.eye() - camera.pivot).normalize();
+                let near = ndc(&camera, camera.pivot + towards_eye * 20.0).z;
+                let far = ndc(&camera, camera.pivot - towards_eye * 500.0).z;
+                assert!(1.0 > near && near > far && far > 0.0, "{near} > {far}");
+                camera.show(view);
+                settle(&mut camera, |_| {});
+            }
+        }
+    }
+
+    #[test]
+    fn orthographic_view_ignores_distance_and_perspective_does_not() {
+        let mut camera = showing(Front);
+        let width = |camera: &Camera, depth: f64| {
+            let near = camera.pivot + DVec3::Y * depth;
+            pixel(camera, near + DVec3::X * 10.0).x - pixel(camera, near).x
+        };
+        assert!((width(&camera, 0.0) - width(&camera, 100.0)).abs() < 0.1);
+        let scale_at_pivot = width(&camera, 0.0);
+
+        camera.show(Front);
+        settle(&mut camera, |_| {});
+        assert!(width(&camera, 0.0) > width(&camera, 100.0) + 5.0);
+        assert!((width(&camera, 0.0) - scale_at_pivot).abs() < 0.1);
+    }
+
+    #[test]
+    fn repeating_a_view_toggles_its_projection() {
+        let mut camera = showing(Right);
+        assert_eq!(camera.projection(), Projection::Orthographic);
+        camera.show(Right);
+        assert_eq!(camera.projection(), Projection::Perspective);
+        camera.show(Right);
+        assert_eq!(camera.projection(), Projection::Orthographic);
+        camera.show(Left);
+        assert_eq!(camera.projection(), Projection::Orthographic);
+    }
+
+    #[test]
+    fn transition_moves_gradually_the_short_way_and_ends_exactly() {
+        let mut camera = showing(Back);
+        camera.show(Right); // 180° to 90°
+        let mut yaws = vec![camera.heading.yaw];
+        settle(&mut camera, |camera| yaws.push(camera.heading.yaw));
+        assert!(yaws.len() > 10, "only {} frames", yaws.len());
+        let largest_step = yaws
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0, f64::max);
+        assert!(largest_step < 0.2, "jumped by {largest_step}");
+        assert!(((yaws[0] - yaws[yaws.len() - 1]).abs() - FRAC_PI_2).abs() < 1e-12);
+
+        camera.show(Back);
+        settle(&mut camera, |_| {});
+        camera.show(Left); // 180° to -90° is a quarter turn, not three
+        let start = camera.heading.yaw;
+        settle(&mut camera, |_| {});
+        assert!((camera.heading.yaw - start).abs() < FRAC_PI_2 + 1e-9);
+    }
+
+    #[test]
+    fn cursor_ray_passes_through_what_is_drawn_there() {
+        let cursor = DVec2::new(900.0, 150.0);
+        let mut camera = showing(Top);
+        camera.show(Top);
+        // Orthographic, part-way through the change, and perspective.
+        for _ in 0..3 {
+            let ray = camera.ray(cursor, VIEWPORT);
+            assert!((ray.direction.length() - 1.0).abs() < 1e-12);
+            let on_pivot_plane = camera.pivot_plane_point(cursor, VIEWPORT);
+            assert_same_pixel(pixel(&camera, on_pivot_plane), cursor);
+            assert_same_pixel(
+                pixel(&camera, on_pivot_plane + ray.direction * 80.0),
+                cursor,
+            );
+            let to_point = on_pivot_plane - ray.origin;
+            assert!(to_point.dot(ray.direction) > 0.0);
+            assert!(to_point.cross(ray.direction).length() < 1e-6);
+            camera.advance(TRANSITION / 2);
+        }
+        assert!(!camera.is_moving());
+    }
+
+    #[test]
+    fn focusing_does_not_change_the_picture() {
+        let point = DVec3::new(10.0, -25.0, 30.0);
+        for mut camera in [Camera::default(), showing(Top), showing(Left)] {
+            let before = [DVec3::ZERO, point, DVec3::splat(40.0)].map(|p| pixel(&camera, p));
+            camera.focus_on(point);
+            let after = [DVec3::ZERO, point, DVec3::splat(40.0)].map(|p| pixel(&camera, p));
+            for (after, before) in after.into_iter().zip(before) {
+                assert_same_pixel(after, before);
+            }
+            let forward = (camera.pivot - camera.eye()).normalize();
+            assert!((point - camera.pivot).dot(forward).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn zoom_and_orbit_keep_the_anchor_under_the_cursor() {
+        let anchor = DVec3::new(10.0, -40.0, 50.0);
+        for mut camera in [Camera::default(), showing(Top), showing(Front)] {
+            camera.focus_on(anchor);
+            let start = pixel(&camera, anchor);
+            let distance = camera.distance;
+            camera.zoom(anchor, 0.5);
+            assert_same_pixel(pixel(&camera, anchor), start);
+            assert!((camera.distance - distance * 0.5).abs() < 1e-9);
+            camera.orbit(anchor, DVec2::new(70.0, 25.0), VIEWPORT);
+            settle(&mut camera, |_| {});
+            assert_same_pixel(pixel(&camera, anchor), start);
+        }
+    }
+
+    #[test]
+    fn panning_moves_the_anchor_with_the_cursor() {
+        let anchor = DVec3::new(10.0, -40.0, 50.0);
+        let drag = DVec2::new(60.0, -35.0);
+        for mut camera in [Camera::default(), showing(Top), showing(Right)] {
+            let start = pixel(&camera, anchor);
+            camera.pan(anchor, drag, VIEWPORT);
+            assert_same_pixel(pixel(&camera, anchor), start + drag);
+        }
+    }
+
+    #[test]
+    fn zoom_stops_at_its_limits_without_drifting() {
+        let anchor = DVec3::new(0.0, 0.0, 50.0);
+        let mut camera = Camera::default();
+        camera.focus_on(anchor);
+        let start = pixel(&camera, anchor);
+        for (scale, limit) in [(0.5, DISTANCE_LIMITS.0), (2.0, DISTANCE_LIMITS.1)] {
+            for _ in 0..40 {
+                camera.zoom(anchor, scale);
+            }
+            assert!((camera.distance - limit).abs() < 1e-6);
+            assert_same_pixel(pixel(&camera, anchor), start);
+        }
+    }
+
+    #[test]
+    fn dollying_through_empty_space_never_stalls() {
+        let mut camera = Camera::default();
+        camera.look(DVec2::new(0.0, 1.5)); // up at the sky
+        let start = camera.eye();
+        let mut last_step = f64::MAX;
+        for _ in 0..30 {
+            let before = camera.eye();
+            let ahead = camera.pivot_plane_point(CENTER, VIEWPORT);
+            camera.dolly(ahead, 0.8);
+            last_step = camera.eye().distance(before);
+        }
+        assert!(last_step > 10.0, "slowed to {last_step} mm");
+        assert!(camera.eye().distance(start) > 300.0);
+    }
+
+    #[test]
+    fn dragging_right_and_down_turns_the_view_right_and_down() {
+        let mut camera = showing(Front);
+        camera.look(DVec2::new(0.1, -0.2));
+        let forward = (camera.pivot - camera.eye()).normalize();
+        assert!(forward.x > 0.05 && forward.z < -0.1, "{forward}");
+    }
+
+    #[test]
+    fn looking_around_does_not_move_the_eye_and_stops_at_vertical() {
+        let mut camera = Camera::default();
+        let eye = camera.eye();
+        for turn in [DVec2::new(3.0, 9.0), DVec2::new(-1.0, -20.0)] {
+            camera.look(turn);
+            assert!(camera.eye().abs_diff_eq(eye, 1e-9));
+            assert!(camera.heading.pitch.abs() <= FRAC_PI_2);
+        }
+    }
+
+    #[test]
+    fn flying_forward_stays_level_even_when_looking_down() {
+        let mut camera = Camera::default();
+        camera.look(DVec2::new(0.0, -9.0));
+        let before = camera.eye();
+        camera.fly(DVec3::Y, false, FRAME);
+        let step = camera.eye() - before;
+        assert!(step.z.abs() < 1e-9 && step.length() > 0.1, "{step}");
+    }
+
+    #[test]
+    fn fly_speed_is_independent_of_frame_rate_and_direction() {
+        let travelled = |direction: DVec3, sprint, frames: u32| {
+            let mut camera = Camera::default();
+            let before = camera.eye();
+            for _ in 0..frames {
+                camera.fly(direction, sprint, Duration::from_secs(1) / frames);
+            }
+            camera.eye().distance(before)
+        };
+        let normal = travelled(DVec3::Y, false, 60);
+        assert!((normal - travelled(DVec3::Y, false, 240)).abs() < 1e-3);
+        assert!((normal - travelled(DVec3::new(1.0, 1.0, 0.0), false, 60)).abs() < 1e-3);
+        assert!((normal * SPRINT_FACTOR - travelled(DVec3::Y, true, 60)).abs() < 1e-3);
+        assert_eq!(travelled(DVec3::ZERO, false, 60), 0.0);
+    }
+
+    #[test]
+    fn free_navigation_returns_to_perspective() {
+        let moves: [fn(&mut Camera); 3] = [
+            |camera| camera.orbit(DVec3::ZERO, DVec2::ONE, VIEWPORT),
+            |camera| camera.look(DVec2::splat(0.1)),
+            |camera| camera.fly(DVec3::X, false, FRAME),
+        ];
+        for free_move in moves {
+            let mut camera = showing(Front);
+            camera.pan(DVec3::ZERO, DVec2::ONE, VIEWPORT);
+            camera.zoom(DVec3::ZERO, 0.9);
+            assert_eq!(camera.projection(), Projection::Orthographic);
+            free_move(&mut camera);
+            assert_eq!(camera.projection(), Projection::Perspective);
+        }
+    }
+
+    #[test]
+    fn navigating_cancels_a_turn_in_progress() {
+        let mut camera = Camera::default();
+        camera.show(Top);
+        camera.advance(FRAME * 5);
+        camera.look(DVec2::new(0.0, 0.1));
+        let heading = camera.heading;
+        settle(&mut camera, |_| {});
+        assert_eq!(camera.heading.pitch, heading.pitch);
+    }
+
+    #[test]
+    fn camera_above_the_floor_never_passes_through_it() {
+        let floor_point = DVec3::new(0.0, -30.0, 0.0);
+        let moves: [fn(&mut Camera, DVec3); 5] = [
+            |camera, _| camera.fly(DVec3::NEG_Z, true, Duration::from_millis(100)),
+            |camera, floor| camera.orbit(floor, DVec2::new(3.0, -60.0), VIEWPORT),
+            |camera, floor| camera.pan(floor, DVec2::new(0.0, -90.0), VIEWPORT),
+            |camera, floor| camera.zoom(floor, 0.7),
+            |camera, _| {
+                let ahead = camera.pivot_plane_point(CENTER, VIEWPORT);
+                camera.dolly(ahead, 0.5);
+            },
+        ];
+        for (index, descend) in moves.into_iter().enumerate() {
+            let mut camera = Camera::default();
+            for _ in 0..80 {
+                descend(&mut camera, floor_point);
+                let height = camera.eye().z;
+                assert!(height >= FLOOR_CLEARANCE - 1e-9, "move {index}: {height}");
+                assert!(!camera.is_moving(), "move {index} never settles");
+            }
+        }
+    }
+
+    #[test]
+    fn resting_on_the_floor_is_not_mistaken_for_movement() {
+        for step in 0..500 {
+            let mut camera = Camera::default();
+            camera.look(DVec2::new(f64::from(step) * 0.01, f64::from(step) * -0.001));
+            camera.fly(DVec3::NEG_Z, true, Duration::from_secs(1));
+            assert!(!camera.is_moving(), "still moving at step {step}");
+        }
+    }
+
+    #[test]
+    fn only_the_bottom_view_goes_beneath_the_floor() {
+        for view in [Top, Front, Back, Left, Right] {
+            let mut camera = Camera::default();
+            camera.focus_on(DVec3::ZERO);
+            camera.show(view);
+            settle(&mut camera, |camera| {
+                assert!(camera.eye().z >= -1e-9, "{view:?}: {}", camera.eye().z);
+            });
+        }
+        assert!(showing(Bottom).eye().z < 0.0);
+    }
+
+    #[test]
+    fn beneath_the_floor_you_can_look_around_and_come_back_up_once() {
+        let mut camera = showing(Bottom);
+        camera.orbit(DVec3::ZERO, DVec2::new(30.0, -40.0), VIEWPORT);
+        settle(&mut camera, |_| {});
+        assert!(camera.eye().z < 0.0, "pushed up to {}", camera.eye().z);
+
+        for _ in 0..200 {
+            camera.fly(DVec3::Z, true, Duration::from_millis(100));
+        }
+        assert!(camera.eye().z > 0.0);
+        for _ in 0..400 {
+            camera.fly(DVec3::NEG_Z, true, Duration::from_millis(100));
+        }
+        assert!(camera.eye().z >= FLOOR_CLEARANCE - 1e-9);
+    }
+
+    #[test]
+    fn leaving_a_side_view_panned_below_the_floor_rises_smoothly_above_it() {
+        let mut camera = showing(Front);
+        camera.pan(DVec3::ZERO, DVec2::new(0.0, -600.0), VIEWPORT);
+        assert!(camera.eye().z < -10.0, "{}", camera.eye().z);
+        camera.show(Front);
+        let mut previous = camera.eye().z;
+        let start = previous;
+        settle(&mut camera, |camera| {
+            let height = camera.eye().z;
+            assert!(height - previous < 0.4 * -start, "jumped to {height}");
+            previous = height;
+        });
+        assert!(camera.eye().z >= FLOOR_CLEARANCE - 1e-9);
+    }
+}

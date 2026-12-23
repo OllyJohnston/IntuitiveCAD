@@ -3,17 +3,22 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use glam::DVec2;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::redraw::{NextRedraw, event_needs_redraw};
+use crate::ui;
 use crate::ui::painter::EguiPainter;
 use crate::ui::stats_panel::StatsPanel;
+use crate::viewport::camera::Camera;
+use crate::viewport::mesh::Mesh;
+use crate::viewport::navigation::Navigator;
 use crate::viewport::renderer::{GpuMesh, SceneRenderer};
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::viewport::test_scene;
@@ -94,15 +99,20 @@ impl ApplicationHandler for App {
         let Some(session) = &mut self.session else {
             return;
         };
-        let response = session.egui.on_window_event(&session.window, &event);
-        if event_needs_redraw(&event, response.repaint) {
-            session.window.request_redraw();
-        }
+        session.handle_input(&event);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(_) => session.window.request_redraw(),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let (DeviceEvent::MouseMotion { delta }, Some(session)) = (event, &mut self.session)
+            && session.navigator.mouse_motion(DVec2::from(delta))
+        {
+            session.window.request_redraw();
         }
     }
 }
@@ -114,7 +124,10 @@ struct Session {
     surface: WindowSurface,
     targets: RenderTargets,
     scene: SceneRenderer,
+    bodies: Vec<Mesh>,
     meshes: Vec<GpuMesh>,
+    navigator: Navigator,
+    pointer_locked: bool,
     egui: egui_winit::State,
     painter: EguiPainter,
     panel: StatsPanel,
@@ -154,10 +167,17 @@ impl Session {
             window.theme(),
             Some(gpu.max_texture_dimension() as usize),
         );
+        let bodies = vec![test_scene::mesh()];
         let mut session = Self {
             targets: RenderTargets::new(&gpu.device, size, surface.scene_format()),
             scene: SceneRenderer::new(&gpu.device, surface.scene_format()),
-            meshes: vec![GpuMesh::upload(&gpu.device, &test_scene::mesh())],
+            meshes: bodies
+                .iter()
+                .map(|body| GpuMesh::upload(&gpu.device, body))
+                .collect(),
+            bodies,
+            navigator: Navigator::new(Camera::default(), size.as_dvec2()),
+            pointer_locked: false,
             painter: EguiPainter::new(&gpu.device, surface.overlay_format()),
             panel: StatsPanel { show_stats },
             stats: FrameStats::new(STATS_WINDOW_FRAMES),
@@ -172,6 +192,48 @@ impl Session {
         session.redraw()?;
         session.window.set_visible(true);
         Ok(session)
+    }
+
+    /// Offers an event to the panels first, then to the camera.
+    fn handle_input(&mut self, event: &WindowEvent) {
+        let response = self.egui.on_window_event(&self.window, event);
+        let ctx = self.egui.egui_ctx();
+        let ui_has_it = match event {
+            WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => {
+                let cursor = self.navigator.cursor().as_vec2() / ctx.pixels_per_point();
+                ui::owns_pointer(ctx, egui::pos2(cursor.x, cursor.y))
+            }
+            WindowEvent::KeyboardInput { .. } => ui::owns_keyboard(ctx),
+            _ => response.consumed,
+        };
+        let was_dragging = self.navigator.is_dragging();
+        let view_changed = self.navigator.window_event(event, ui_has_it, &self.bodies);
+        if self.navigator.is_dragging() && !was_dragging {
+            // Movement keys must not type into a text field that was being edited.
+            self.egui
+                .egui_ctx()
+                .memory_mut(|memory| memory.stop_text_input());
+        }
+        self.lock_pointer(self.navigator.is_looking());
+        if view_changed || event_needs_redraw(event, response.repaint) {
+            self.window.request_redraw();
+        }
+    }
+
+    /// Holds the pointer still while looking around, so it cannot run out of screen.
+    fn lock_pointer(&mut self, locked: bool) {
+        if self.pointer_locked == locked {
+            return;
+        }
+        self.pointer_locked = locked;
+        let mode = if locked {
+            CursorGrabMode::Locked
+        } else {
+            CursorGrabMode::None
+        };
+        if let Err(error) = self.window.set_cursor_grab(mode) {
+            log::warn!(error:%; "Pointer lock failed");
+        }
     }
 
     fn redraw(&mut self) -> Result<NextRedraw, InitError> {
@@ -193,11 +255,16 @@ impl Session {
             }
         };
         self.record_frame_time();
+        self.navigator.set_viewport(size.as_dvec2());
+        self.navigator.advance(Instant::now());
 
         let input = self.egui.take_egui_input(&self.window);
         let ctx = self.egui.egui_ctx().clone();
         let summary = self.stats.summary();
         let mut output = ctx.run_pass(input, |ctx| self.panel.show(ctx, summary));
+        if self.navigator.is_looking() {
+            output.platform_output.cursor_icon = egui::CursorIcon::None;
+        }
         self.egui
             .handle_platform_output(&self.window, std::mem::take(&mut output.platform_output));
         let ui_delay = output
@@ -212,7 +279,7 @@ impl Session {
         });
         self.scene.set_view_projection(
             &self.gpu.queue,
-            test_scene::view_projection(size.aspect_ratio()),
+            self.navigator.camera().view_projection(size.as_dvec2()),
         );
         self.scene
             .draw(&mut encoder, &self.targets, &scene_view, &self.meshes);
@@ -227,7 +294,10 @@ impl Session {
             log::info!(startup_ms; "First frame presented");
         }
 
-        Ok(NextRedraw::plan(self.panel.show_stats, ui_delay))
+        Ok(NextRedraw::plan(
+            self.panel.show_stats || self.navigator.is_moving(),
+            ui_delay,
+        ))
     }
 
     fn fit_to(&mut self, size: TargetSize) {

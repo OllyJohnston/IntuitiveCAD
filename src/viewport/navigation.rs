@@ -1,0 +1,817 @@
+//! Turns mouse and keyboard input into camera movement.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use glam::{DVec2, DVec3};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+
+use super::camera::{Camera, StandardView};
+use super::mesh::{Mesh, center_of};
+use super::picking::{body_under, surface_under};
+
+const ZOOM_PER_LINE: f64 = 0.85;
+const PIXELS_PER_LINE: f64 = 40.0;
+const LOOK_RADIANS_PER_COUNT: f64 = 0.0015;
+/// How far the pointer must travel, in pixels, before a press counts as a drag and not a click.
+const DRAG_THRESHOLD: f64 = 4.0;
+/// A stalled frame must not become a leap across the scene.
+const LONGEST_STEP: Duration = Duration::from_millis(100);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragKind {
+    Look,
+    Orbit,
+    Pan,
+}
+
+/// What a held mouse button is doing, until that same button is released.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    button: MouseButton,
+    kind: DragKind,
+    /// The point to orbit around or pull along.
+    anchor: DVec3,
+    /// The pointer position the view has caught up with.
+    applied_to: DVec2,
+    /// Whether the pointer has moved far enough to be dragging.
+    started: bool,
+}
+
+pub struct Navigator {
+    camera: Camera,
+    viewport: DVec2,
+    cursor: DVec2,
+    drag: Option<Drag>,
+    held_keys: HashSet<KeyCode>,
+    modifiers: ModifiersState,
+    last_advance: Option<Instant>,
+}
+
+impl Navigator {
+    pub fn new(camera: Camera, viewport: DVec2) -> Self {
+        Self {
+            camera,
+            viewport,
+            cursor: viewport / 2.0,
+            drag: None,
+            held_keys: HashSet::new(),
+            modifiers: ModifiersState::empty(),
+            last_advance: None,
+        }
+    }
+
+    pub fn camera(&self) -> &Camera {
+        &self.camera
+    }
+
+    /// The pointer's position in pixels from the top left of the viewport.
+    pub fn cursor(&self) -> DVec2 {
+        self.cursor
+    }
+
+    pub fn set_viewport(&mut self, viewport: DVec2) {
+        self.viewport = viewport;
+    }
+
+    /// While looking around, the pointer should be hidden and held still.
+    pub fn is_looking(&self) -> bool {
+        self.drag.is_some_and(|drag| drag.kind == DragKind::Look)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    /// Whether the view is changing by itself, so frames are needed without further input.
+    pub fn is_moving(&self) -> bool {
+        self.camera.is_moving() || (self.is_looking() && self.fly_direction() != DVec3::ZERO)
+    }
+
+    /// Handles one event, returning whether the view needs redrawing.
+    ///
+    /// `ui_has_it` keeps new presses, keys and scrolling away from the camera. Releases always
+    /// count, so nothing stays held when a button comes up over a panel.
+    pub fn window_event(&mut self, event: &WindowEvent, ui_has_it: bool, bodies: &[Mesh]) -> bool {
+        match event {
+            WindowEvent::MouseInput { state, button, .. } => {
+                if *state == ElementState::Released {
+                    self.release(*button);
+                } else if !ui_has_it && self.drag.is_none() {
+                    self.press(*button, bodies);
+                }
+                true
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.move_cursor(DVec2::new(position.x, position.y))
+            }
+            WindowEvent::MouseWheel { delta, .. } if !ui_has_it && !self.is_pressing_wheel() => {
+                self.scroll(lines(*delta), bodies);
+                true
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic,
+                ..
+            } => match (event.physical_key, event.state) {
+                (PhysicalKey::Code(key), ElementState::Released) => {
+                    self.key_released(key);
+                    true
+                }
+                (PhysicalKey::Code(key), ElementState::Pressed)
+                    if !ui_has_it && !event.repeat && !is_synthetic =>
+                {
+                    self.key_pressed(key, bodies)
+                }
+                _ => false,
+            },
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = modifiers.state();
+                false
+            }
+            WindowEvent::Focused(false) => {
+                self.drag = None;
+                self.held_keys.clear();
+                self.modifiers = ModifiersState::empty();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handles raw mouse movement, which continues while the pointer is locked in place.
+    pub fn mouse_motion(&mut self, delta: DVec2) -> bool {
+        if self.is_looking() {
+            // The view turns against the mouse, so the scene follows the hand as in orbit and pan.
+            let turn = DVec2::new(-delta.x, delta.y) * LOOK_RADIANS_PER_COUNT;
+            self.camera.look(turn);
+        }
+        self.is_looking()
+    }
+
+    /// Moves flight and animation on to `now`. Call once per frame.
+    pub fn advance(&mut self, now: Instant) {
+        if self.is_moving() {
+            let elapsed = self.last_advance.map_or(Duration::ZERO, |last| {
+                now.duration_since(last).min(LONGEST_STEP)
+            });
+            if self.is_looking() && self.fly_direction() != DVec3::ZERO {
+                let sprint = self.modifiers.shift_key();
+                self.camera.fly(self.fly_direction(), sprint, elapsed);
+            }
+            self.camera.advance(elapsed);
+        }
+        // Time spent still must not count towards the next movement.
+        self.last_advance = self.is_moving().then_some(now);
+    }
+
+    fn press(&mut self, button: MouseButton, bodies: &[Mesh]) {
+        let kind = match button {
+            MouseButton::Right => DragKind::Look,
+            MouseButton::Left | MouseButton::Middle if self.modifiers.shift_key() => DragKind::Pan,
+            MouseButton::Left | MouseButton::Middle => DragKind::Orbit,
+            _ => return,
+        };
+        let anchor = self.anchor(self.aim(kind == DragKind::Look), bodies);
+        // For looking, this makes flying speed follow the distance to whatever is ahead.
+        self.camera.focus_on(anchor);
+        self.drag = Some(Drag {
+            button,
+            kind,
+            anchor,
+            applied_to: self.cursor,
+            started: false,
+        });
+    }
+
+    fn release(&mut self, button: MouseButton) {
+        self.drag.take_if(|drag| drag.button == button);
+    }
+
+    /// Pressing the wheel often nudges it, which should not zoom.
+    fn is_pressing_wheel(&self) -> bool {
+        self.drag
+            .is_some_and(|drag| drag.button == MouseButton::Middle)
+    }
+
+    /// The pixel being pointed at: straight ahead while looking, as the pointer is then hidden.
+    fn aim(&self, looking: bool) -> DVec2 {
+        if looking {
+            self.viewport / 2.0
+        } else {
+            self.cursor
+        }
+    }
+
+    fn move_cursor(&mut self, cursor: DVec2) -> bool {
+        self.cursor = cursor;
+        let Some(drag) = &mut self.drag else {
+            return false;
+        };
+        let moved = cursor - drag.applied_to;
+        drag.started |= moved.length() >= DRAG_THRESHOLD;
+        if !drag.started {
+            return false;
+        }
+        drag.applied_to = cursor;
+        match drag.kind {
+            DragKind::Orbit => self.camera.orbit(drag.anchor, moved, self.viewport),
+            DragKind::Pan => self.camera.pan(drag.anchor, moved, self.viewport),
+            // Looking follows raw mouse movement instead, as the pointer is locked.
+            DragKind::Look => return false,
+        }
+        true
+    }
+
+    fn scroll(&mut self, lines: f64, bodies: &[Mesh]) {
+        let scale = ZOOM_PER_LINE.powf(lines);
+        let aim = self.aim(self.is_looking());
+        if let Some(surface) = self.surface_under(aim, bodies) {
+            self.camera.focus_on(surface);
+            self.camera.zoom(surface, scale);
+        } else {
+            let ahead = self.camera.pivot_plane_point(aim, self.viewport);
+            self.camera.dolly(ahead, scale);
+        }
+    }
+
+    fn key_pressed(&mut self, key: KeyCode, bodies: &[Mesh]) -> bool {
+        let shortcut = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER;
+        if self.modifiers.intersects(shortcut) {
+            return false;
+        }
+        self.held_keys.insert(key);
+        match standard_view(key) {
+            Some(view) if self.drag.is_none() => {
+                self.camera.center_on(self.view_center(bodies));
+                self.camera.show(view);
+                true
+            }
+            _ => self.is_moving(),
+        }
+    }
+
+    fn key_released(&mut self, key: KeyCode) {
+        self.held_keys.remove(&key);
+    }
+
+    /// Right (x), ahead (y) and up (z), from whichever movement keys are held.
+    fn fly_direction(&self) -> DVec3 {
+        let axis = |positive, negative| {
+            let held = |key| f64::from(u8::from(self.held_keys.contains(&key)));
+            held(positive) - held(negative)
+        };
+        DVec3::new(
+            axis(KeyCode::KeyD, KeyCode::KeyA),
+            axis(KeyCode::KeyW, KeyCode::KeyS),
+            axis(KeyCode::KeyE, KeyCode::KeyQ),
+        )
+    }
+
+    fn surface_under(&self, cursor: DVec2, bodies: &[Mesh]) -> Option<DVec3> {
+        surface_under(self.camera.ray(cursor, self.viewport), bodies)
+    }
+
+    /// The surface under the cursor, or failing that the point level with the pivot.
+    fn anchor(&self, cursor: DVec2, bodies: &[Mesh]) -> DVec3 {
+        self.surface_under(cursor, bodies)
+            .unwrap_or_else(|| self.camera.pivot_plane_point(cursor, self.viewport))
+    }
+
+    /// What a standard view should turn about: the middle of the body straight ahead, keeping
+    /// the detail being looked at, or else the whole model.
+    fn view_center(&self, bodies: &[Mesh]) -> DVec3 {
+        let ahead = self.camera.ray(self.viewport / 2.0, self.viewport);
+        body_under(ahead, bodies)
+            .and_then(|body| center_of([body]))
+            .map(|center| ahead.closest_to(center))
+            .or_else(|| center_of(bodies))
+            .unwrap_or_else(|| self.anchor(self.viewport / 2.0, bodies))
+    }
+}
+
+fn lines(delta: MouseScrollDelta) -> f64 {
+    match delta {
+        MouseScrollDelta::LineDelta(_, lines) => f64::from(lines),
+        MouseScrollDelta::PixelDelta(pixels) => pixels.y / PIXELS_PER_LINE,
+    }
+}
+
+fn standard_view(key: KeyCode) -> Option<StandardView> {
+    match key {
+        KeyCode::Digit1 | KeyCode::Numpad1 => Some(StandardView::Top),
+        KeyCode::Digit2 | KeyCode::Numpad2 => Some(StandardView::Bottom),
+        KeyCode::Digit3 | KeyCode::Numpad3 => Some(StandardView::Front),
+        KeyCode::Digit4 | KeyCode::Numpad4 => Some(StandardView::Back),
+        KeyCode::Digit5 | KeyCode::Numpad5 => Some(StandardView::Left),
+        KeyCode::Digit6 | KeyCode::Numpad6 => Some(StandardView::Right),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+    use winit::dpi::PhysicalPosition;
+    use winit::event::{DeviceId, TouchPhase};
+
+    use super::super::camera::Projection;
+    use super::*;
+
+    const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
+    const FRAME: Duration = Duration::from_millis(16);
+    const IN_VIEWPORT: bool = false;
+    const OVER_UI: bool = true;
+
+    /// A navigator over a single box, with shorthand for the events winit would send.
+    struct Rig {
+        navigator: Navigator,
+        bodies: Vec<Mesh>,
+        now: Instant,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mut body = Mesh::default();
+            body.push_box(
+                Vec3::new(-25.0, -25.0, 0.0),
+                Vec3::new(25.0, 25.0, 30.0),
+                Vec3::ONE,
+            );
+            Self {
+                navigator: Navigator::new(Camera::default(), VIEWPORT),
+                bodies: vec![body],
+                now: Instant::now(),
+            }
+        }
+
+        fn send(&mut self, event: WindowEvent, ui_has_it: bool) -> bool {
+            self.navigator.window_event(&event, ui_has_it, &self.bodies)
+        }
+
+        fn button(&mut self, button: MouseButton, state: ElementState, ui_has_it: bool) {
+            let device_id = DeviceId::dummy();
+            self.send(
+                WindowEvent::MouseInput {
+                    device_id,
+                    state,
+                    button,
+                },
+                ui_has_it,
+            );
+        }
+
+        fn press(&mut self, button: MouseButton) {
+            self.button(button, ElementState::Pressed, IN_VIEWPORT);
+        }
+
+        fn release(&mut self, button: MouseButton) {
+            self.button(button, ElementState::Released, IN_VIEWPORT);
+        }
+
+        fn move_to(&mut self, x: f64, y: f64) -> bool {
+            let event = WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: PhysicalPosition::new(x, y),
+            };
+            self.send(event, IN_VIEWPORT)
+        }
+
+        fn scroll(&mut self, lines: f32, ui_has_it: bool) {
+            let event = WindowEvent::MouseWheel {
+                device_id: DeviceId::dummy(),
+                delta: MouseScrollDelta::LineDelta(0.0, lines),
+                phase: TouchPhase::Moved,
+            };
+            self.send(event, ui_has_it);
+        }
+
+        fn hold(&mut self, modifiers: ModifiersState) {
+            self.send(WindowEvent::ModifiersChanged(modifiers.into()), IN_VIEWPORT);
+        }
+
+        fn key(&mut self, key: KeyCode) -> bool {
+            self.navigator.key_pressed(key, &self.bodies)
+        }
+
+        fn frames(&mut self, count: u32) {
+            for _ in 0..count {
+                self.navigator.advance(self.now);
+                self.now += FRAME;
+            }
+        }
+
+        fn eye(&self) -> DVec3 {
+            self.navigator.camera.eye()
+        }
+
+        /// What is drawn at a pixel, which is where picking should find it.
+        fn surface_at(&self, pixel: DVec2) -> DVec3 {
+            surface_under(self.navigator.camera.ray(pixel, VIEWPORT), &self.bodies)
+                .expect("a surface at that pixel")
+        }
+
+        fn pixel(&self, point: DVec3) -> DVec2 {
+            let transform = self.navigator.camera.view_projection(VIEWPORT);
+            let ndc = transform.project_point3(point.as_vec3()).as_dvec3();
+            DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * VIEWPORT
+        }
+
+        fn show(&mut self, key: KeyCode) {
+            self.key(key);
+            self.frames(60);
+        }
+
+        fn is_orthographic(&self) -> bool {
+            self.navigator.camera.projection() == Projection::Orthographic
+        }
+    }
+
+    #[test]
+    fn nothing_moves_without_input() {
+        let mut rig = Rig::new();
+        let eye = rig.eye();
+        rig.move_to(300.0, 300.0);
+        rig.navigator.mouse_motion(DVec2::splat(50.0));
+        rig.key(KeyCode::KeyW);
+        rig.frames(5);
+        assert_eq!(rig.eye(), eye);
+        assert!(!rig.navigator.is_moving());
+    }
+
+    #[test]
+    fn right_button_looks_around_without_moving_the_eye() {
+        let mut rig = Rig::new();
+        let eye = rig.eye();
+        rig.press(MouseButton::Right);
+        assert!(rig.navigator.is_looking());
+        assert!(rig.navigator.mouse_motion(DVec2::new(40.0, 10.0)));
+        assert!(rig.eye().abs_diff_eq(eye, 1e-9));
+        assert!(!rig.move_to(700.0, 420.0), "the locked pointer is ignored");
+
+        rig.release(MouseButton::Right);
+        assert!(!rig.navigator.is_looking());
+        assert!(!rig.navigator.mouse_motion(DVec2::splat(50.0)));
+    }
+
+    #[test]
+    fn looking_drags_the_scene_along_with_the_mouse() {
+        for motion in [DVec2::X, DVec2::NEG_X, DVec2::Y, DVec2::NEG_Y] {
+            let mut rig = Rig::new();
+            let before = rig.pixel(BODY_CENTER);
+            rig.press(MouseButton::Right);
+            rig.navigator.mouse_motion(motion * 40.0);
+            let moved = rig.pixel(BODY_CENTER) - before;
+            assert!(moved.dot(motion) > 20.0, "{motion} moved it {moved}");
+        }
+    }
+
+    #[test]
+    fn movement_keys_fly_only_while_looking() {
+        let mut rig = Rig::new();
+        rig.key(KeyCode::KeyE); // held before the button goes down
+        let start = rig.eye();
+        rig.frames(5);
+        assert_eq!(rig.eye(), start);
+
+        rig.press(MouseButton::Right);
+        assert!(rig.navigator.is_moving());
+        rig.frames(5);
+        let risen = rig.eye();
+        assert!(risen.z > start.z + 1.0, "{start} to {risen}");
+
+        rig.navigator.key_released(KeyCode::KeyE);
+        assert!(!rig.navigator.is_moving());
+        rig.key(KeyCode::KeyD);
+        rig.release(MouseButton::Right);
+        rig.frames(5);
+        assert_eq!(rig.eye(), risen);
+    }
+
+    #[test]
+    fn each_movement_key_flies_its_own_way() {
+        // From the start the camera faces roughly -X and +Y.
+        let ahead = DVec3::new(-0.6, 0.8, 0.0);
+        let right = DVec3::new(0.8, 0.6, 0.0);
+        for (key, expected) in [
+            (KeyCode::KeyW, ahead),
+            (KeyCode::KeyS, -ahead),
+            (KeyCode::KeyD, right),
+            (KeyCode::KeyA, -right),
+            (KeyCode::KeyE, DVec3::Z),
+            (KeyCode::KeyQ, -DVec3::Z),
+        ] {
+            let mut rig = Rig::new();
+            let start = rig.eye();
+            rig.press(MouseButton::Right);
+            rig.key(key);
+            rig.frames(4);
+            let direction = (rig.eye() - start).normalize();
+            assert!(direction.dot(expected) > 0.99, "{key:?} went {direction}");
+        }
+    }
+
+    #[test]
+    fn shift_sprints() {
+        let travelled = |modifiers| {
+            let mut rig = Rig::new();
+            let start = rig.eye();
+            rig.press(MouseButton::Right);
+            rig.hold(modifiers);
+            rig.key(KeyCode::KeyD);
+            rig.frames(10);
+            rig.eye().distance(start)
+        };
+        assert!(travelled(ModifiersState::SHIFT) > 2.0 * travelled(ModifiersState::empty()));
+    }
+
+    #[test]
+    fn first_step_after_a_pause_is_no_leap() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Right);
+        rig.key(KeyCode::KeyD);
+        rig.frames(3);
+        rig.navigator.key_released(KeyCode::KeyD);
+        rig.frames(1);
+        rig.now += Duration::from_secs(60);
+
+        rig.key(KeyCode::KeyD);
+        let start = rig.eye();
+        rig.frames(1);
+        assert_eq!(rig.eye(), start);
+        rig.now += Duration::from_secs(5); // a stall mid-flight
+        rig.frames(1);
+        assert!(rig.eye().distance(start) < 50.0);
+    }
+
+    #[test]
+    fn middle_drag_orbits_the_surface_under_the_cursor() {
+        let mut rig = Rig::new();
+        rig.move_to(600.0, 420.0);
+        let anchor = rig.surface_at(DVec2::new(600.0, 420.0));
+        let distance = rig.eye().distance(anchor);
+        rig.press(MouseButton::Middle);
+        assert!(rig.move_to(760.0, 440.0));
+        assert!(rig.eye().distance(DVec3::new(95.0, -125.0, 95.0)) > 20.0);
+        assert!((rig.eye().distance(anchor) - distance).abs() < 1e-6);
+        rig.release(MouseButton::Middle);
+        assert!(!rig.move_to(100.0, 100.0));
+    }
+
+    #[test]
+    fn shift_middle_drag_keeps_the_grabbed_surface_under_the_cursor() {
+        let mut rig = Rig::new();
+        rig.move_to(600.0, 420.0);
+        let grabbed = rig.surface_at(DVec2::new(600.0, 420.0));
+        rig.hold(ModifiersState::SHIFT);
+        rig.press(MouseButton::Middle);
+        rig.hold(ModifiersState::empty()); // letting go of Shift mid-drag changes nothing
+        rig.move_to(650.0, 440.0);
+        rig.move_to(680.0, 390.0);
+        let now_there = rig.surface_at(DVec2::new(680.0, 390.0));
+        assert!(now_there.abs_diff_eq(grabbed, 1e-6), "{now_there}");
+    }
+
+    #[test]
+    fn scrolling_zooms_towards_the_surface_under_the_cursor() {
+        let mut rig = Rig::new();
+        let cursor = DVec2::new(560.0, 430.0);
+        rig.move_to(cursor.x, cursor.y);
+        let target = rig.surface_at(cursor);
+        let distance = rig.eye().distance(target);
+        rig.scroll(3.0, IN_VIEWPORT);
+        assert!(rig.eye().distance(target) < distance * 0.7);
+        assert!(rig.surface_at(cursor).abs_diff_eq(target, 1e-6));
+        rig.scroll(-3.0, IN_VIEWPORT);
+        assert!((rig.eye().distance(target) - distance).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scrolling_at_the_sky_keeps_moving() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Right);
+        rig.navigator.mouse_motion(DVec2::new(0.0, 500.0));
+        rig.release(MouseButton::Right);
+        let start = rig.eye();
+        for _ in 0..40 {
+            rig.scroll(1.0, IN_VIEWPORT);
+        }
+        assert!(rig.eye().distance(start) > 500.0);
+    }
+
+    #[test]
+    fn number_keys_choose_views_from_either_part_of_the_keyboard() {
+        for (digit, numpad, axis) in [
+            (KeyCode::Digit1, KeyCode::Numpad1, DVec3::Z),
+            (KeyCode::Digit2, KeyCode::Numpad2, DVec3::NEG_Z),
+            (KeyCode::Digit3, KeyCode::Numpad3, DVec3::NEG_Y),
+            (KeyCode::Digit4, KeyCode::Numpad4, DVec3::Y),
+            (KeyCode::Digit5, KeyCode::Numpad5, DVec3::NEG_X),
+            (KeyCode::Digit6, KeyCode::Numpad6, DVec3::X),
+        ] {
+            for key in [digit, numpad] {
+                let mut rig = Rig::new();
+                assert!(rig.key(key));
+                assert!(rig.navigator.is_moving());
+                rig.frames(60);
+                assert!(!rig.navigator.is_moving());
+                assert!(rig.is_orthographic());
+                let sight = rig.navigator.camera.ray(VIEWPORT / 2.0, VIEWPORT).direction;
+                assert!(
+                    sight.abs_diff_eq(-axis, 1e-9),
+                    "{key:?} looks along {sight}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn view_keys_are_ignored_mid_drag_and_with_shortcuts() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Middle);
+        assert!(!rig.key(KeyCode::Digit1));
+        rig.release(MouseButton::Middle);
+        for modifiers in [ModifiersState::CONTROL, ModifiersState::ALT] {
+            rig.hold(modifiers);
+            assert!(!rig.key(KeyCode::Digit1));
+        }
+        assert!(!rig.navigator.is_moving());
+    }
+
+    #[test]
+    fn input_meant_for_the_ui_never_moves_the_camera() {
+        let mut rig = Rig::new();
+        let eye = rig.eye();
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            rig.button(button, ElementState::Pressed, OVER_UI);
+            assert!(!rig.navigator.is_dragging());
+        }
+        rig.scroll(3.0, OVER_UI);
+        assert_eq!(rig.eye(), eye);
+    }
+
+    #[test]
+    fn a_drag_ends_even_when_released_over_the_ui() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Middle);
+        rig.button(MouseButton::Middle, ElementState::Released, OVER_UI);
+        assert!(!rig.navigator.is_dragging());
+    }
+
+    #[test]
+    fn only_the_button_that_started_a_drag_ends_it() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Right);
+        rig.press(MouseButton::Middle);
+        rig.release(MouseButton::Middle);
+        assert!(rig.navigator.is_looking());
+        rig.release(MouseButton::Right);
+        assert!(!rig.navigator.is_dragging());
+    }
+
+    #[test]
+    fn nudging_the_wheel_while_pressing_it_is_ignored() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Middle);
+        let eye = rig.eye();
+        rig.scroll(1.0, IN_VIEWPORT);
+        assert_eq!(rig.eye(), eye);
+    }
+
+    #[test]
+    fn losing_focus_lets_go_of_everything() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Right);
+        rig.hold(ModifiersState::SHIFT);
+        rig.key(KeyCode::KeyW);
+        rig.send(WindowEvent::Focused(false), IN_VIEWPORT);
+        assert!(!rig.navigator.is_dragging());
+        rig.press(MouseButton::Right);
+        assert!(!rig.navigator.is_moving(), "W is still held");
+    }
+
+    const BODY_CENTER: DVec3 = DVec3::new(0.0, 0.0, 15.0);
+    const VIEW_KEYS: [KeyCode; 6] = [
+        KeyCode::Digit1,
+        KeyCode::Digit2,
+        KeyCode::Digit3,
+        KeyCode::Digit4,
+        KeyCode::Digit5,
+        KeyCode::Digit6,
+    ];
+
+    #[test]
+    fn a_view_key_finds_the_model_when_it_is_not_in_the_middle() {
+        for key in VIEW_KEYS {
+            let mut rig = Rig::new();
+            rig.press(MouseButton::Right);
+            rig.navigator.mouse_motion(DVec2::new(250.0, 0.0)); // turn away, towards bare floor
+            rig.release(MouseButton::Right);
+            let offset = rig.pixel(BODY_CENTER).distance(VIEWPORT / 2.0);
+            assert!(offset > 200.0, "only {offset} px away");
+            rig.show(key);
+            let shown = rig.pixel(BODY_CENTER);
+            assert!(shown.abs_diff_eq(VIEWPORT / 2.0, 0.5), "{key:?}: {shown}");
+        }
+    }
+
+    #[test]
+    fn finding_the_model_is_a_glide_not_a_jump() {
+        let mut rig = Rig::new();
+        rig.press(MouseButton::Right);
+        rig.navigator.mouse_motion(DVec2::new(250.0, 0.0));
+        rig.release(MouseButton::Right);
+        let mut previous = rig.pixel(BODY_CENTER);
+        rig.key(KeyCode::Digit3);
+        assert!(rig.pixel(BODY_CENTER).distance(previous) < 0.5);
+        while rig.navigator.is_moving() {
+            rig.frames(1);
+            let current = rig.pixel(BODY_CENTER);
+            assert!(
+                current.distance(previous) < 120.0,
+                "{previous} to {current}"
+            );
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn going_through_the_views_does_not_drift() {
+        let mut rig = Rig::new();
+        let offset = |rig: &Rig| rig.pixel(BODY_CENTER).distance(VIEWPORT / 2.0);
+        rig.show(KeyCode::Digit3);
+        let mut previous = offset(&rig);
+        for key in VIEW_KEYS.into_iter().chain([KeyCode::Digit3]) {
+            rig.show(key);
+            let current = offset(&rig);
+            assert!(current < previous + 0.5, "{key:?}: {previous} to {current}");
+            previous = current;
+        }
+        assert!(previous < 1.0, "ended {previous} px off centre");
+    }
+
+    #[test]
+    fn a_view_key_stays_with_the_detail_being_looked_at() {
+        let detail = DVec3::new(20.0, 0.0, 26.0);
+        let mut rig = Rig::new();
+        rig.show(KeyCode::Digit3);
+        let from = rig.pixel(detail);
+        rig.move_to(from.x, from.y);
+        rig.hold(ModifiersState::SHIFT);
+        rig.press(MouseButton::Middle);
+        rig.move_to(VIEWPORT.x / 2.0, VIEWPORT.y / 2.0);
+        rig.release(MouseButton::Middle);
+        rig.hold(ModifiersState::empty());
+        rig.show(KeyCode::Digit1);
+        assert!(rig.pixel(detail).abs_diff_eq(VIEWPORT / 2.0, 0.5));
+    }
+
+    #[test]
+    fn left_drag_orbits_and_shift_left_drag_pans_like_the_middle_button() {
+        for modifiers in [ModifiersState::empty(), ModifiersState::SHIFT] {
+            let eye_after = |button| {
+                let mut rig = Rig::new();
+                rig.move_to(600.0, 420.0);
+                rig.hold(modifiers);
+                rig.press(button);
+                assert!(rig.move_to(680.0, 390.0));
+                rig.release(button);
+                assert!(!rig.move_to(100.0, 100.0));
+                rig.eye()
+            };
+            let left = eye_after(MouseButton::Left);
+            assert!(left.distance(Rig::new().eye()) > 5.0);
+            assert_eq!(left, eye_after(MouseButton::Middle));
+        }
+    }
+
+    #[test]
+    fn a_click_with_an_unsteady_hand_changes_nothing() {
+        let mut rig = Rig::new();
+        rig.show(KeyCode::Digit3);
+        let eye = rig.eye();
+        rig.move_to(600.0, 420.0);
+        rig.press(MouseButton::Left);
+        rig.move_to(600.0, 420.0);
+        rig.move_to(602.0, 421.0);
+        rig.release(MouseButton::Left);
+        assert!(rig.is_orthographic());
+        assert!((rig.eye() - eye).with_y(0.0).length() < 1e-9);
+    }
+
+    #[test]
+    fn scrolling_while_looking_moves_towards_what_is_straight_ahead() {
+        let mut rig = Rig::new();
+        let ahead = rig.surface_at(VIEWPORT / 2.0);
+        let distance = rig.eye().distance(ahead);
+        rig.move_to(200.0, 700.0); // where the hidden pointer was left does not matter
+        rig.press(MouseButton::Right);
+        rig.scroll(3.0, IN_VIEWPORT);
+        assert!(rig.eye().distance(ahead) < distance * 0.7);
+        assert!(rig.surface_at(VIEWPORT / 2.0).abs_diff_eq(ahead, 1e-6));
+        rig.scroll(-3.0, IN_VIEWPORT);
+        assert!((rig.eye().distance(ahead) - distance).abs() < 1e-6);
+        assert!(rig.navigator.is_looking());
+    }
+}

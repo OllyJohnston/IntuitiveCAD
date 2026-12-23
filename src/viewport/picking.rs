@@ -1,0 +1,128 @@
+//! Finds what lies under the cursor by casting a ray through the scene.
+
+use glam::DVec3;
+
+use super::mesh::Mesh;
+
+/// Below this slope a ray meets the floor so far away that using the hit would fling the view.
+const MIN_FLOOR_SLOPE: f64 = 0.05;
+
+/// A half-line in world space with a unit-length direction.
+#[derive(Clone, Copy, Debug)]
+pub struct Ray {
+    pub origin: DVec3,
+    pub direction: DVec3,
+}
+
+impl Ray {
+    fn at(self, distance: f64) -> DVec3 {
+        self.origin + self.direction * distance
+    }
+
+    /// The point on the ray's line closest to `point`.
+    pub fn closest_to(self, point: DVec3) -> DVec3 {
+        self.at((point - self.origin).dot(self.direction))
+    }
+}
+
+/// The nearest body under the ray, or the floor (Z = 0) where no body is hit.
+pub fn surface_under(ray: Ray, bodies: &[Mesh]) -> Option<DVec3> {
+    nearest_body(ray, bodies)
+        .map(|(_, distance)| distance)
+        .or_else(|| distance_to_floor(ray))
+        .map(|distance| ray.at(distance))
+}
+
+/// The nearest body under the ray.
+pub fn body_under(ray: Ray, bodies: &[Mesh]) -> Option<&Mesh> {
+    nearest_body(ray, bodies).map(|(body, _)| body)
+}
+
+fn nearest_body(ray: Ray, bodies: &[Mesh]) -> Option<(&Mesh, f64)> {
+    bodies
+        .iter()
+        .flat_map(|body| body.triangles().map(move |triangle| (body, triangle)))
+        .filter_map(|(body, triangle)| Some((body, distance_to_triangle(ray, triangle)?)))
+        .min_by(|(_, a), (_, b)| a.total_cmp(b))
+}
+
+fn distance_to_floor(ray: Ray) -> Option<f64> {
+    let distance = -ray.origin.z / ray.direction.z;
+    (ray.direction.z.abs() >= MIN_FLOOR_SLOPE && distance > 0.0).then_some(distance)
+}
+
+/// Möller–Trumbore intersection, hitting triangles from either side.
+fn distance_to_triangle(ray: Ray, [a, b, c]: [DVec3; 3]) -> Option<f64> {
+    let (ab, ac) = (b - a, c - a);
+    let p = ray.direction.cross(ac);
+    let determinant = ab.dot(p);
+    if determinant == 0.0 {
+        return None;
+    }
+    let to_origin = ray.origin - a;
+    let u = to_origin.dot(p) / determinant;
+    let q = to_origin.cross(ab);
+    let v = ray.direction.dot(q) / determinant;
+    let distance = ac.dot(q) / determinant;
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && distance > 0.0).then_some(distance)
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+
+    use super::*;
+
+    fn cube(min: f32, max: f32) -> Mesh {
+        let mut mesh = Mesh::default();
+        mesh.push_box(Vec3::splat(min), Vec3::splat(max), Vec3::ONE);
+        mesh
+    }
+
+    fn ray(origin: [f64; 3], direction: [f64; 3]) -> Ray {
+        Ray {
+            origin: DVec3::from(origin),
+            direction: DVec3::from(direction).normalize(),
+        }
+    }
+
+    #[track_caller]
+    fn assert_hits(ray: Ray, bodies: &[Mesh], expected: [f64; 3]) {
+        let hit = surface_under(ray, bodies).expect("the ray should hit something");
+        assert!(hit.abs_diff_eq(expected.into(), 1e-9), "{hit}");
+    }
+
+    #[test]
+    fn nearest_body_wins_regardless_of_order() {
+        let down = ray([5.0, 5.0, 100.0], [0.0, 0.0, -1.0]);
+        assert_hits(down, &[cube(0.0, 10.0), cube(0.0, 30.0)], [5.0, 5.0, 30.0]);
+        assert_hits(down, &[cube(0.0, 30.0), cube(0.0, 10.0)], [5.0, 5.0, 30.0]);
+    }
+
+    #[test]
+    fn floor_is_hit_beside_a_body_and_from_beneath() {
+        let bodies = [cube(0.0, 10.0)];
+        assert_hits(
+            ray([50.0, 0.0, 50.0], [1.0, 0.0, -1.0]),
+            &bodies,
+            [100.0, 0.0, 0.0],
+        );
+        assert_hits(
+            ray([50.0, 0.0, -50.0], [0.0, 0.0, 1.0]),
+            &bodies,
+            [50.0, 0.0, 0.0],
+        );
+    }
+
+    #[test]
+    fn surfaces_behind_the_ray_are_ignored() {
+        let up = ray([5.0, 5.0, 40.0], [0.0, 0.0, 1.0]);
+        assert!(surface_under(up, &[cube(0.0, 30.0)]).is_none());
+    }
+
+    #[test]
+    fn floor_near_the_horizon_is_ignored() {
+        let grazing = ray([0.0, 0.0, 50.0], [1.0, 0.0, -0.01]);
+        assert!(surface_under(grazing, &[]).is_none());
+    }
+}

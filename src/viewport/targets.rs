@@ -1,5 +1,7 @@
 //! Size-dependent render targets: the multisampled colour buffer and its depth buffer.
 
+use glam::DVec2;
+
 pub const SAMPLE_COUNT: u32 = 4;
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -27,8 +29,8 @@ impl TargetSize {
         self.height
     }
 
-    pub fn aspect_ratio(self) -> f32 {
-        self.width as f32 / self.height as f32
+    pub fn as_dvec2(self) -> DVec2 {
+        DVec2::new(self.width.into(), self.height.into())
     }
 
     pub fn extent(self) -> wgpu::Extent3d {
@@ -86,11 +88,5 @@ mod tests {
     fn size_is_clamped_to_the_gpu_limit() {
         let size = TargetSize::new(20_000, 720, 8192).expect("non-zero size");
         assert_eq!((size.width(), size.height()), (8192, 720));
-    }
-
-    #[test]
-    fn aspect_ratio_is_width_over_height() {
-        let size = TargetSize::new(1600, 800, 8192).expect("non-zero size");
-        assert_eq!(size.aspect_ratio(), 2.0);
     }
 }
