@@ -11,5 +11,6 @@ pub mod mesh;
 pub mod navigation;
 pub mod picking;
 pub mod renderer;
+pub mod sheet;
 pub mod targets;
 pub mod test_scene;

@@ -179,32 +179,29 @@ fn warning(workspace: &Workspace, bodies: &[FloorContact]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, pos2, vec2};
-    use glam::Vec3;
+    use egui::{Event, Pos2, Rect, pos2, vec2};
+    use glam::{DVec3, Vec3};
 
     use super::*;
+    use crate::ui::test_support::{Screen, button};
     use crate::ui::{owns_keyboard, owns_pointer};
     use crate::viewport::mesh::Mesh;
 
     /// An open panel on a screen of its own, worked by finding the words on it.
     struct Rig {
-        ctx: egui::Context,
+        screen: Screen,
         panel: WorkspacePanel,
         workspace: Workspace,
         bodies: Vec<FloorContact>,
-        screen: Vec2,
-        words: Vec<(String, Rect)>,
     }
 
     impl Rig {
         fn new(workspace: Workspace) -> Self {
             let mut rig = Self {
-                ctx: egui::Context::default(),
+                screen: Screen::new(vec2(1280.0, 800.0)),
                 panel: WorkspacePanel::default(),
                 workspace,
                 bodies: Vec::new(),
-                screen: vec2(1280.0, 800.0),
-                words: Vec::new(),
             };
             rig.settle();
             rig.click("Workspace", 0);
@@ -216,12 +213,6 @@ mod tests {
             self.shows("Units")
         }
 
-        fn area(&self, id: egui::Id) -> Rect {
-            self.ctx
-                .memory(|memory| memory.area_rect(id))
-                .expect("shown")
-        }
-
         fn sized(x: f64, y: f64, unit: LengthUnit, keep_proportions: bool) -> Self {
             Self::new(Workspace {
                 size: DVec2::new(x, y),
@@ -230,88 +221,42 @@ mod tests {
             })
         }
 
-        fn frame(&mut self, events: Vec<Event>) {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
-                events,
-                ..Default::default()
-            };
-            let mut output = self.ctx.run_pass(input, |ctx| {
+        fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
+            act(&mut self.screen, &mut |ctx| {
                 self.panel.show(ctx, &mut self.workspace, &self.bodies);
             });
-            output.textures_delta.clear();
-            self.words = output
-                .shapes
-                .into_iter()
-                .filter_map(|clipped| match clipped.shape {
-                    Shape::Text(text) => {
-                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
-                    }
-                    _ => None,
-                })
-                .collect();
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.with(|screen, ui| screen.frame(events, ui));
         }
 
         fn settle(&mut self) {
-            for _ in 0..3 {
-                self.frame(vec![]);
-            }
+            self.with(|screen, ui| screen.settle(ui));
         }
 
         fn shows(&self, words: &str) -> bool {
-            self.words.iter().any(|(shown, _)| shown == words)
+            self.screen.shows(words)
         }
 
-        /// Where some words are, counting from the top if they appear more than once.
         fn find(&self, words: &str, index: usize) -> Pos2 {
-            let mut found: Vec<_> = self
-                .words
-                .iter()
-                .filter(|(shown, _)| shown == words)
-                .map(|(_, rect)| rect.center())
-                .collect();
-            found.sort_by(|a, b| a.y.total_cmp(&b.y));
-            *found
-                .get(index)
-                .unwrap_or_else(|| panic!("no {words:?} in {:?}", self.words))
-        }
-
-        fn button(at: Pos2, pressed: bool) -> Event {
-            Event::PointerButton {
-                pos: at,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers: Modifiers::NONE,
-            }
+            self.screen.find(words, index)
         }
 
         fn click_at(&mut self, at: Pos2) {
-            self.frame(vec![Event::PointerMoved(at)]);
-            self.frame(vec![Self::button(at, true)]);
-            self.frame(vec![Self::button(at, false)]);
-            self.settle();
+            self.with(|screen, ui| screen.click_at(at, ui));
         }
 
         fn click(&mut self, words: &str, index: usize) {
-            self.click_at(self.find(words, index));
+            self.with(|screen, ui| screen.click(words, index, ui));
         }
 
         fn press(&mut self, key: Key) {
-            for pressed in [true, false] {
-                self.frame(vec![Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers: Modifiers::NONE,
-                }]);
-            }
+            self.with(|screen, ui| screen.press(key, ui));
         }
 
         fn type_in(&mut self, text: &str) {
-            for letter in text.chars() {
-                self.frame(vec![Event::Text(letter.to_string())]);
-            }
+            self.with(|screen, ui| screen.type_in(text, ui));
         }
     }
 
@@ -320,7 +265,10 @@ mod tests {
         let mut rig = Rig::new(Workspace::default());
         rig.click("250", 1);
         assert!(rig.panel.is_editing());
-        assert!(owns_keyboard(&rig.ctx), "3 must not mean the front view");
+        assert!(
+            owns_keyboard(&rig.screen.ctx),
+            "3 must not mean the front view"
+        );
         let mut seen = Vec::new();
         for letter in ["3", "0", "0"] {
             rig.type_in(letter);
@@ -331,7 +279,10 @@ mod tests {
         rig.settle();
         assert_eq!(rig.workspace.size, DVec2::new(250.0, 300.0));
         assert!(!rig.panel.is_editing());
-        assert!(!owns_keyboard(&rig.ctx), "keys move the camera again");
+        assert!(
+            !owns_keyboard(&rig.screen.ctx),
+            "keys move the camera again"
+        );
     }
 
     #[test]
@@ -385,7 +336,7 @@ mod tests {
             let mut rig = Rig::sized(300.0, 200.0, unit, false);
             rig.click(&unit.figure(300.0), 0);
             rig.type_in(typed);
-            assert!(rig.shows(typed), "{:?}", rig.words);
+            assert!(rig.shows(typed), "{:?}", rig.screen.words);
             rig.press(Key::Enter);
             rig.settle();
             assert!((rig.workspace.size.x - expected).abs() < 1e-9);
@@ -410,16 +361,16 @@ mod tests {
         let mut rig = Rig::new(Workspace::default());
         let from = rig.find("250", 0);
         rig.frame(vec![Event::PointerMoved(from)]);
-        rig.frame(vec![Rig::button(from, true)]);
+        rig.frame(vec![button(from, true)]);
         for step in 1..=20 {
             let at = from + vec2(5.0 * step as f32, -4.0 * step as f32);
             rig.frame(vec![Event::PointerMoved(at)]);
-            assert!(owns_pointer(&rig.ctx, at));
+            assert!(owns_pointer(&rig.screen.ctx, at));
         }
         assert!(rig.workspace.size.x > 300.0, "{}", rig.workspace.size);
         assert!(rig.panel.is_editing());
         let at = from + vec2(100.0, -80.0);
-        rig.frame(vec![Rig::button(at, false)]);
+        rig.frame(vec![button(at, false)]);
         rig.settle();
         assert!(!rig.panel.is_editing());
         assert_eq!(rig.workspace.size.y, 250.0);
@@ -432,7 +383,7 @@ mod tests {
         for (from, to) in [("mm", "in"), ("in", "m"), ("m", "cm"), ("cm", "mm")] {
             rig.click(from, 0);
             // The menu lists the unit in use as well as showing it.
-            assert!(owns_pointer(&rig.ctx, rig.find(to, 0)));
+            assert!(owns_pointer(&rig.screen.ctx, rig.find(to, 0)));
             rig.click(to, 0);
             assert_eq!(rig.workspace.unit.symbol(), to);
             assert!(!rig.shows(from), "choosing closes the list");
@@ -454,14 +405,19 @@ mod tests {
             block([0.0; 3], [9.0; 3]),
         ];
         rig.settle();
-        assert!(rig.shows("1 object hangs over the edge"), "{:?}", rig.words);
+        assert!(
+            rig.shows("1 object hangs over the edge"),
+            "{:?}",
+            rig.screen.words
+        );
         rig.bodies.push(block([0.0; 3], [9.0, 130.0, 260.0]));
         rig.settle();
         assert!(rig.shows("2 objects hang over the edge"));
         rig.click("Fit to objects", 0);
         assert_eq!(rig.workspace.size, DVec2::new(300.0, 260.0));
         assert!(
-            !rig.words
+            !rig.screen
+                .words
                 .iter()
                 .any(|(words, _)| words.contains("over the edge"))
         );
@@ -535,7 +491,10 @@ mod tests {
         rig.type_in("90");
         rig.click("Workspace", 0);
         assert!(!rig.is_open() && !rig.panel.is_editing());
-        assert!(!owns_keyboard(&rig.ctx), "keys move the camera again");
+        assert!(
+            !owns_keyboard(&rig.screen.ctx),
+            "keys move the camera again"
+        );
         assert_eq!(rig.workspace.size, DVec2::new(90.0, 250.0));
         rig.click("Workspace", 0);
         assert!(rig.shows("90") && !rig.panel.is_editing());
@@ -553,41 +512,36 @@ mod tests {
         use crate::ui::{compass, toolbar};
         use crate::viewport::axes::WorkPlane;
         use crate::viewport::camera::Camera;
+        use crate::viewport::sheet::Pointing;
         let camera = Camera::close_up();
         for unit in LengthUnit::ALL {
             let mut rig = Rig::sized(12345.678, 12345.678, unit, true);
-            rig.screen = vec2(640.0, 400.0);
+            rig.screen.size = vec2(640.0, 400.0);
             rig.bodies = vec![block([0.0; 3], [9000.0, 9.0, 9.0])];
-            rig.settle();
-            let screen = Rect::from_min_size(Pos2::ZERO, rig.screen);
-            for _ in 0..3 {
-                let input = RawInput {
-                    screen_rect: Some(screen),
-                    ..Default::default()
-                };
-                let show = |ctx: &egui::Context| {
-                    rig.panel.show(ctx, &mut rig.workspace, &rig.bodies);
-                    toolbar::show(ctx, &mut false, &mut false);
-                    let status = compass::ViewStatus {
-                        orientation: camera.orientation(),
-                        plane: WorkPlane::XY,
-                        view: None,
-                        projection: camera.projection(),
-                        beneath_floor: false,
-                        grid_spacing: 5000.0,
-                        unit,
-                    };
-                    compass::show(ctx, status);
-                };
-                rig.ctx.run_pass(input, show).textures_delta.clear();
-            }
+            let screen = Rect::from_min_size(Pos2::ZERO, rig.screen.size);
+            let status = compass::ViewStatus {
+                orientation: camera.orientation(),
+                plane: WorkPlane::XY,
+                is_locked: true,
+                view: None,
+                projection: camera.projection(),
+                beneath_floor: false,
+                grid_spacing: 5000.0,
+                pointing: Pointing::At(DVec3::new(-49_999.123, 49_999.123, 0.0)),
+                unit,
+            };
+            rig.screen.settle(&mut |ctx| {
+                rig.panel.show(ctx, &mut rig.workspace, &rig.bodies);
+                toolbar::show(ctx, &mut toolbar::Tools::default(), WorkPlane::XY, unit);
+                compass::show(ctx, status);
+            });
             let ids = [
                 button_id(),
                 panel_id(),
                 compass::compass_id(),
                 toolbar::toolbar_id(),
             ];
-            let areas = ids.map(|id| rig.area(id));
+            let areas = ids.map(|id| rig.screen.area(id));
             for (index, area) in areas.iter().enumerate() {
                 assert!(screen.contains_rect(*area), "{unit:?}: {areas:?}");
                 for other in &areas[..index] {

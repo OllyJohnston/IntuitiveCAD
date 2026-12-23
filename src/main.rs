@@ -6,6 +6,7 @@ mod app;
 mod frame_stats;
 mod gpu;
 mod redraw;
+mod snap;
 mod ui;
 mod units;
 mod viewport;

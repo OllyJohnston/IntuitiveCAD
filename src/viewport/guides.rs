@@ -3,7 +3,6 @@
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat4, DVec2, DVec3, DVec4, FloatExt, Mat4, Vec2, Vec3, Vec4};
 
-use crate::units::LengthUnit;
 use crate::workspace::Workspace;
 
 use super::axes::{Axis, UNDERSIDE_COLOR, WorkPlane};
@@ -11,7 +10,8 @@ use super::camera::{
     Camera, Projection, StandardView, millimetres_per_pixel_at_unit_depth, smoothstep,
 };
 use super::floor_contact::{FloorContact, Standing};
-use super::picking::surface_under;
+use super::picking::plane_under;
+use super::sheet::Sheet;
 
 /// How many pixels apart lines must be to be easy to see.
 const EASY_GAP: f64 = 12.0;
@@ -34,9 +34,13 @@ const FREE_HEIGHT: f64 = 0.25;
 /// The edge of the sheet and the numbers along it, as an sRGB colour.
 pub const EDGE_COLOR: [u8; 3] = [170, 185, 210];
 const EDGE_HALF_WIDTH: f32 = 0.9;
+/// How strongly the floor's edges show while an upright sheet is being worked on.
+const FLOOR_OUTLINE_OPACITY: f32 = 0.35;
 /// Marks a body that hangs over the edge, and the edge itself, as an sRGB colour.
 pub const OVERHANG_COLOR: [u8; 3] = [255, 60, 50];
 const CROSSED_EDGE_HALF_WIDTH: f32 = 1.8;
+/// Marks the point being pointed at, as an sRGB colour.
+pub const MARKER_COLOR: [u8; 3] = [255, 210, 63];
 const CONTACT_HALF_WIDTH: f32 = 2.0;
 const GAP_HALF_WIDTH: f32 = 1.0;
 
@@ -112,27 +116,29 @@ pub struct Guides {
 }
 
 impl Guides {
+    /// While a plane is `locked` its sheet is shown from every side. Otherwise the plane follows
+    /// the view.
     pub fn new(
         camera: &Camera,
         viewport: DVec2,
         workspace: Workspace,
+        locked: Option<WorkPlane>,
         contacts: &[FloorContact],
     ) -> Self {
-        let lift = ORTHOGRAPHIC_LIFT.lerp(PERSPECTIVE_LIFT, camera.perspectivity());
-        let clip_from_world =
-            DMat4::from_scale(DVec3::new(1.0, 1.0, 1.0 + lift)) * camera.clip_from_world(viewport);
-        let pen = Pen {
-            clip_from_world,
-            pixel: (2.0 / viewport).as_vec2(),
-        };
-        let shown = plane_opacities(camera);
+        let pen = Pen::new(camera, viewport);
+        let shown = plane_opacities(camera, locked);
         let visible = || shown.into_iter().filter(|(_, opacity)| *opacity > 0.0);
         let planes = visible()
-            .map(|(plane, opacity)| grid_plane(camera, clip_from_world, workspace, plane, opacity))
+            .map(|(plane, opacity)| grid_plane(camera, &pen, workspace, plane, opacity))
             .collect();
         // Axes come after edges, as in a side view one runs along the foot of the sheet.
-        let lines = visible()
-            .flat_map(|(plane, opacity)| edge_lines(workspace, contacts, plane, opacity, &pen))
+        let outline = locked
+            .filter(|&plane| plane != WorkPlane::XY)
+            .map(|_| (WorkPlane::XY, [FLOOR_OUTLINE_OPACITY, 1.0]));
+        let lines = outline
+            .into_iter()
+            .chain(visible().map(|(plane, opacity)| (plane, [opacity as f32; 2])))
+            .flat_map(|(plane, opacities)| edge_lines(workspace, contacts, plane, opacities, &pen))
             .chain(axis_lines(workspace, shown, &pen))
             .chain(
                 contacts
@@ -155,12 +161,13 @@ pub fn visible_plane(camera: &Camera) -> WorkPlane {
 }
 
 /// The size in millimetres of the smallest grid squares that are easy to see mid-view.
-pub fn visible_spacing(camera: &Camera, viewport: DVec2, unit: LengthUnit) -> f64 {
+pub fn visible_spacing(camera: &Camera, viewport: DVec2, sheet: Sheet) -> f64 {
+    let unit = sheet.workspace.unit;
     let distance = match camera.projection() {
         Projection::Orthographic => camera.distance(),
-        // The floor in the middle of the view, unless that is too near the horizon to judge by.
-        Projection::Perspective => surface_under(camera.ray(viewport / 2.0, viewport), &[])
-            .map_or(camera.distance(), |floor| floor.distance(camera.eye())),
+        // The plane in the middle of the view, unless it is too nearly edge-on there to judge by.
+        Projection::Perspective => plane_under(camera.ray(viewport / 2.0, viewport), sheet.plane)
+            .map_or(camera.distance(), |middle| middle.distance(camera.eye())),
     };
     let easy_to_see = EASY_GAP * distance * millimetres_per_pixel_at_unit_depth(viewport);
     let spacings = unit.grid_spacings();
@@ -170,9 +177,12 @@ pub fn visible_spacing(camera: &Camera, viewport: DVec2, unit: LengthUnit) -> f6
         .unwrap_or(spacings[spacings.len() - 1])
 }
 
-/// How strongly to show each plane. Side planes appear only as an orthographic view faces them,
-/// where the floor would be edge-on.
-fn plane_opacities(camera: &Camera) -> [(WorkPlane, f64); 3] {
+/// How strongly to show each plane: only the locked one, if there is one. Otherwise side planes
+/// appear as an orthographic view faces them, where the floor would be edge-on.
+fn plane_opacities(camera: &Camera, locked: Option<WorkPlane>) -> [(WorkPlane, f64); 3] {
+    if let Some(locked) = locked {
+        return WorkPlane::ALL.map(|plane| (plane, f64::from(u8::from(plane == locked))));
+    }
     let forward = camera.orientation().z_axis;
     let facing = |plane: WorkPlane| {
         let alignment = forward.dot(plane.normal().direction()).abs();
@@ -188,7 +198,7 @@ fn plane_opacities(camera: &Camera) -> [(WorkPlane, f64); 3] {
 
 fn grid_plane(
     camera: &Camera,
-    clip_from_world: DMat4,
+    pen: &Pen,
     workspace: Workspace,
     plane: WorkPlane,
     opacity: f64,
@@ -197,7 +207,8 @@ fn grid_plane(
     let [u, v] = plane.axes().map(Axis::direction);
     let in_plane = |point: DVec3| DVec2::new(point.dot(u), point.dot(v));
     // Beneath the eye, where lines are closest and need the most precision.
-    let center = camera.eye() - normal * camera.eye().dot(normal);
+    let height = camera.eye().dot(normal);
+    let center = camera.eye() - normal * height;
     let coordinates = in_plane(center);
     let [sheet_min, sheet_max] = workspace.sheet(plane);
     let from_underneath = plane == WorkPlane::XY && camera.is_beneath_floor();
@@ -217,22 +228,22 @@ fn grid_plane(
     let coarsest = spacings[spacings.len() - 1];
     let nearest_multiple = (coordinates / coarsest).round() * coarsest;
     GridPlane {
-        clip_from_plane: (clip_from_world * world_from_plane).as_mat4(),
+        clip_from_plane: (pen.clip_from_world * world_from_plane).as_mat4(),
         tint: linear(tint),
         opacity: opacity as f32,
         sheet_min: (in_plane(sheet_min) - coordinates).as_vec2(),
         sheet_max: (in_plane(sheet_max) - coordinates).as_vec2(),
         origin: (coordinates - nearest_multiple).as_vec2(),
-        radius: fade_radius(camera) as f32,
+        radius: fade_radius(camera, height) as f32,
         fill,
         spacings: spacings.map(|spacing| spacing as f32),
     }
 }
 
-/// How far the grid reaches, growing with the view so that zooming out never empties it.
-fn fade_radius(camera: &Camera) -> f64 {
-    let height = camera.eye().z.abs();
-    (camera.distance().max(height) * FADE_DISTANCES).max(MIN_FADE_RADIUS)
+/// How far the grid reaches when seen from a height above its plane, growing with the view so that
+/// zooming out never empties it.
+fn fade_radius(camera: &Camera, height: f64) -> f64 {
+    (camera.distance().max(height.abs()) * FADE_DISTANCES).max(MIN_FADE_RADIUS)
 }
 
 /// The axes as far as the edges of the sheet. The negative halves are dimmer, and Z starts from
@@ -273,12 +284,13 @@ fn axis_lines(
     })
 }
 
-/// The edges of the sheet as shown in a plane, marking those a body hangs over.
+/// The edges of the sheet as shown in a plane, marking those a body hangs over. `opacities` are for
+/// an ordinary edge and for one of those.
 fn edge_lines(
     workspace: Workspace,
     contacts: &[FloorContact],
     plane: WorkPlane,
-    opacity: f64,
+    [ordinary, crossed]: [f32; 2],
     pen: &Pen,
 ) -> impl Iterator<Item = Option<Line>> {
     plane
@@ -292,13 +304,13 @@ fn edge_lines(
                     let crossed = workspace.crossed_edges(contact.bounds);
                     crossed[usize::from(highest)][across as usize]
                 });
-            let (color, half_width) = if is_crossed {
-                (OVERHANG_COLOR, CROSSED_EDGE_HALF_WIDTH)
+            let (color, half_width, opacity) = if is_crossed {
+                (OVERHANG_COLOR, CROSSED_EDGE_HALF_WIDTH, crossed)
             } else {
-                (EDGE_COLOR, EDGE_HALF_WIDTH)
+                (EDGE_COLOR, EDGE_HALF_WIDTH, ordinary)
             };
             let ends = workspace.edge(plane, across, highest);
-            pen.line(ends, linear(color), [opacity as f32; 2], half_width)
+            pen.line(ends, linear(color), [opacity; 2], half_width)
         })
 }
 
@@ -324,6 +336,15 @@ struct Pen {
 }
 
 impl Pen {
+    fn new(camera: &Camera, viewport: DVec2) -> Self {
+        let lift = ORTHOGRAPHIC_LIFT.lerp(PERSPECTIVE_LIFT, camera.perspectivity());
+        Self {
+            clip_from_world: DMat4::from_scale(DVec3::new(1.0, 1.0, 1.0 + lift))
+                * camera.clip_from_world(viewport),
+            pixel: (2.0 / viewport).as_vec2(),
+        }
+    }
+
     /// Returns `None` for a line entirely behind the camera.
     fn line(
         &self,
@@ -376,6 +397,7 @@ mod tests {
     use super::super::mesh::Mesh;
     use super::super::renderer::test_support::{Image, render};
     use super::*;
+    use crate::units::LengthUnit;
 
     const VIEWPORT: DVec2 = DVec2::new(512.0, 320.0);
     /// How far a pixel must stand out from the background to count as drawn on.
@@ -393,13 +415,20 @@ mod tests {
         }
     }
 
+    fn floor_in(unit: LengthUnit) -> Sheet {
+        Sheet {
+            workspace: Workspace { unit, ..endless() },
+            plane: WorkPlane::XY,
+        }
+    }
+
     fn draw(camera: &Camera, bodies: &[Mesh]) -> Image {
         draw_on(endless(), camera, bodies)
     }
 
     /// Draws bodies on a sheet, without marking how they stand.
     fn draw_on(workspace: Workspace, camera: &Camera, bodies: &[Mesh]) -> Image {
-        let guides = Guides::new(camera, VIEWPORT, workspace, &[]);
+        let guides = Guides::new(camera, VIEWPORT, workspace, None, &[]);
         render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
     }
 
@@ -434,7 +463,7 @@ mod tests {
 
     fn draw_contacts(workspace: Workspace, camera: &Camera, bodies: &[Mesh]) -> Image {
         let contacts: Vec<_> = bodies.iter().filter_map(FloorContact::of).collect();
-        let guides = Guides::new(camera, VIEWPORT, workspace, &contacts);
+        let guides = Guides::new(camera, VIEWPORT, workspace, None, &contacts);
         render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
     }
 
@@ -519,7 +548,7 @@ mod tests {
             unit: LengthUnit::Inch,
             ..endless()
         };
-        let guides = Guides::new(&camera, VIEWPORT, workspace, &[]);
+        let guides = Guides::new(&camera, VIEWPORT, workspace, None, &[]);
         let image = render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides);
         let y = 28.6; // midway between quarter inches
         for x in [25.4, -50.8, 6.35] {
@@ -542,7 +571,7 @@ mod tests {
             (view(Right, 700.0), WorkPlane::YZ),
         ] {
             assert_eq!(visible_plane(&camera), plane);
-            let mut guides = Guides::new(&camera, VIEWPORT, workspace, &[]);
+            let mut guides = Guides::new(&camera, VIEWPORT, workspace, None, &[]);
             // Upwards in a free view, so not part of the sheet.
             let axes = guides.lines.split_off(4);
             guides.lines.extend(&axes[..4]);
@@ -630,7 +659,7 @@ mod tests {
             DVec3::new(-4_500.0, -4_500.0, 0.0),
             DVec3::new(-4_900.0, -5_100.0, 500.0),
         );
-        let mut guides = Guides::new(&camera, VIEWPORT, sheet(10_000.0, 10_000.0), &[]);
+        let mut guides = Guides::new(&camera, VIEWPORT, sheet(10_000.0, 10_000.0), None, &[]);
         guides.lines.clear();
         let image = render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides);
         let far = pixel_of(&camera, DVec3::new(4_000.0, 4_000.0, 0.0));
@@ -648,7 +677,7 @@ mod tests {
                 view(Top, distance),
                 Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -0.6, 0.8) * distance),
             ] {
-                let spacing = visible_spacing(&camera, VIEWPORT, unit);
+                let spacing = visible_spacing(&camera, VIEWPORT, floor_in(unit));
                 let gap = |size: f64| {
                     pixel_of(&camera, DVec3::X * size / 2.0)
                         .distance(pixel_of(&camera, DVec3::X * size / -2.0))
@@ -671,11 +700,11 @@ mod tests {
     fn stated_spacing_follows_the_floor_while_flying() {
         let unit = LengthUnit::default();
         let mut camera = Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -60.0, 80.0));
-        let before = visible_spacing(&camera, VIEWPORT, unit);
+        let before = visible_spacing(&camera, VIEWPORT, floor_in(unit));
         for _ in 0..100 {
             camera.fly(DVec3::Z, true, Duration::from_millis(100));
         }
-        assert!(visible_spacing(&camera, VIEWPORT, unit) > before);
+        assert!(visible_spacing(&camera, VIEWPORT, floor_in(unit)) > before);
     }
 
     #[test]
@@ -754,7 +783,7 @@ mod tests {
         camera.orbit(DVec3::ZERO, DVec2::new(10.0, 20.0), VIEWPORT);
         assert_eq!(visible_plane(&camera), WorkPlane::XY);
         camera.advance(Duration::from_secs(1));
-        let guides = Guides::new(&camera, VIEWPORT, endless(), &[]);
+        let guides = Guides::new(&camera, VIEWPORT, endless(), None, &[]);
         assert_eq!(guides.planes.len(), 1);
         assert_eq!(guides.planes[0].opacity, 1.0);
     }
@@ -766,7 +795,7 @@ mod tests {
         let mut previous = [1.0, 0.0];
         while camera.is_moving() {
             camera.advance(Duration::from_millis(10));
-            let guides = Guides::new(&camera, VIEWPORT, endless(), &[]);
+            let guides = Guides::new(&camera, VIEWPORT, endless(), None, &[]);
             let opacity = |normal: Axis| {
                 let tint = guides.planes.iter().find(|p| {
                     let strongest = p.tint.to_array().into_iter().fold(0.0, f32::max);
@@ -835,7 +864,7 @@ mod tests {
                 DVec3::new(0.35, -0.5, -0.79).normalize() * distance,
             );
             let draw_grid_only = |bodies: &[Mesh]| {
-                let mut guides = Guides::new(&camera, VIEWPORT, endless(), &[]);
+                let mut guides = Guides::new(&camera, VIEWPORT, endless(), None, &[]);
                 guides.lines.clear();
                 render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
             };
@@ -866,7 +895,7 @@ mod tests {
         let camera =
             Camera::looking_at(DVec3::new(60.0, 60.0, 120.0), DVec3::new(-20.0, 5.0, 125.0));
         let workspace = Workspace::default();
-        let guides = Guides::new(&camera, VIEWPORT, workspace, &[]);
+        let guides = Guides::new(&camera, VIEWPORT, workspace, None, &[]);
         assert!(guides.lines.len() < 9, "nothing was clipped away");
         for line in &guides.lines {
             for point in [line.start, line.end] {
@@ -881,9 +910,102 @@ mod tests {
     #[test]
     fn end_on_lines_leave_no_invalid_pixels() {
         for side in [Top, Bottom, Front, Back, Left, Right] {
-            let image = draw(&view(side, 400.0), &[]);
-            let strong = image.share_where(|contrast| contrast > 60);
-            assert!((0.001..0.3).contains(&strong), "{side:?}: {strong}");
+            let camera = view(side, 400.0);
+            let locked = WorkPlane::ALL.map(|plane| draw_locked(endless(), &camera, plane));
+            for image in locked.into_iter().chain([draw(&camera, &[])]) {
+                let strong = image.share_where(|contrast| contrast > 60);
+                assert!((0.001..0.3).contains(&strong), "{side:?}: {strong}");
+            }
         }
+    }
+
+    /// Draws the sheet for a locked plane.
+    fn draw_locked(workspace: Workspace, camera: &Camera, plane: WorkPlane) -> Image {
+        let guides = Guides::new(camera, VIEWPORT, workspace, Some(plane), &[]);
+        render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides)
+    }
+
+    #[test]
+    fn a_locked_sheet_stays_put_however_the_view_turns() {
+        for plane in WorkPlane::ALL {
+            let [u, v] = plane.axes().map(Axis::direction);
+            for eye in [
+                [90.0, -120.0, 80.0],
+                [-60.0, -90.0, 130.0],
+                [120.0, 90.0, 70.0],
+            ] {
+                let camera = Camera::looking_at(DVec3::ZERO, eye.into());
+                let image = draw_locked(endless(), &camera, plane);
+                let point = u * 20.0 + v * 10.0;
+                let line = at(&image, &camera, point);
+                let gap = image.at(pixel_of(&camera, point + (u + v) * 2.5));
+                let label = format!("{plane:?} from {eye:?}: {line:?}");
+                assert!(image.contrast(line) > image.contrast(gap) + 10, "{label}");
+                let channel = plane.normal() as usize;
+                let others = (0..3).filter(|&c| c != channel).map(|c| line[c]).max();
+                assert!(line[channel] > others.unwrap() + 8, "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_locked_sheet_is_shown_even_in_a_flat_view_of_another() {
+        for side in [Top, Front, Right] {
+            for plane in WorkPlane::ALL {
+                let guides = Guides::new(&view(side, 120.0), VIEWPORT, endless(), Some(plane), &[]);
+                let tints: Vec<_> = guides.planes.iter().map(|plane| plane.tint).collect();
+                assert_eq!(tints, [linear(plane.normal().color())], "{side:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_floor_fades_to_an_outline_behind_an_upright_sheet() {
+        let workspace = sheet(200.0, 200.0);
+        let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(150.0, -350.0, 260.0));
+        for plane in [WorkPlane::XZ, WorkPlane::YZ] {
+            let image = draw_locked(workspace, &camera, plane);
+            let [near, far] = [[-70.0, -100.0, 0.0], [-70.0, -70.0, 0.0]].map(DVec3::from);
+            let outline = image.contrast(at(&image, &camera, near));
+            assert_eq!(image.contrast(image.at(pixel_of(&camera, far))), 0);
+            let edge = plane.axes()[0].direction() * 100.0 + DVec3::Z * 30.0;
+            let edge = image.contrast(at(&image, &camera, edge));
+            assert!((12..edge - 40).contains(&outline), "{outline} and {edge}");
+        }
+    }
+
+    #[test]
+    fn a_body_over_the_edge_is_still_marked_behind_an_upright_sheet() {
+        let workspace = sheet(200.0, 200.0);
+        let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(150.0, -350.0, 260.0));
+        let over = FloorContact::of(&body([20.0, -120.0, 0.0], [40.0, -80.0, 20.0])).unwrap();
+        let mut guides = Guides::new(&camera, VIEWPORT, workspace, Some(WorkPlane::XZ), &[over]);
+        guides.planes.clear();
+        let image = render(camera.view_projection(VIEWPORT), VIEWPORT, &[], &guides);
+        let crossed = DVec3::new(-60.0, -100.0, 0.0);
+        assert!(shows(&image, &camera, crossed, OVERHANG_COLOR));
+    }
+
+    #[test]
+    fn stated_spacing_is_measured_on_the_sheet_being_worked_on() {
+        // Close to the upright sheet, far above the floor.
+        let camera = Camera::looking_at(DVec3::Z * 5_000.0, DVec3::new(0.0, -60.0, 5_010.0));
+        let spacing = |plane| {
+            let sheet = Sheet {
+                workspace: endless(),
+                plane,
+            };
+            visible_spacing(&camera, VIEWPORT, sheet)
+        };
+        assert_eq!(spacing(WorkPlane::XZ), 5.0);
+        assert!(spacing(WorkPlane::XY) > 100.0);
+    }
+
+    #[test]
+    fn a_locked_sheet_far_from_the_eye_does_not_fade_away() {
+        let eye = DVec3::new(0.0, -50_000.0, 10.0);
+        let camera = Camera::looking_at(eye + DVec3::Y * 100.0, eye);
+        let guides = Guides::new(&camera, VIEWPORT, endless(), Some(WorkPlane::XZ), &[]);
+        assert!(guides.planes[0].radius > 1e6);
     }
 }

@@ -18,8 +18,9 @@ use crate::ui::compass::{self, ViewStatus};
 use crate::ui::floor_tags::Space;
 use crate::ui::painter::EguiPainter;
 use crate::ui::size_labels::SizeLabels;
+use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
-use crate::ui::{edge_numbers, floor_tags, stats_readout, toolbar};
+use crate::ui::{edge_numbers, floor_tags, marker, stats_readout, toolbar};
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
 use crate::viewport::floor_contact::FloorContact;
@@ -28,6 +29,7 @@ use crate::viewport::guides::{Guides, visible_plane, visible_spacing};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::Navigator;
 use crate::viewport::renderer::{GpuMesh, SceneRenderer};
+use crate::viewport::sheet::{Pointing, Sheet};
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::viewport::test_scene;
 use crate::workspace::Workspace;
@@ -137,7 +139,7 @@ struct Session {
     meshes: Vec<GpuMesh>,
     /// One for each body, in the same order.
     contacts: Vec<FloorContact>,
-    show_sizes: bool,
+    tools: Tools,
     /// The body being looked at close up, whose sizes are shown.
     focus: Option<usize>,
     workspace: Workspace,
@@ -197,7 +199,7 @@ impl Session {
                 .map(|body| GpuMesh::upload(&gpu.device, body))
                 .collect(),
             contacts,
-            show_sizes: true,
+            tools: Tools::default(),
             focus: None,
             bodies,
             workspace,
@@ -225,8 +227,7 @@ impl Session {
         let ctx = self.egui.egui_ctx();
         let ui_has_it = match event {
             WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => {
-                let cursor = self.navigator.cursor().as_vec2() / ctx.pixels_per_point();
-                ui::owns_pointer(ctx, egui::pos2(cursor.x, cursor.y))
+                ui::owns_cursor(ctx, self.navigator.cursor())
             }
             WindowEvent::KeyboardInput { .. } => ui::owns_keyboard(ctx),
             _ => response.consumed,
@@ -288,36 +289,50 @@ impl Session {
         let input = self.egui.take_egui_input(&self.window);
         let summary = self.stats.summary();
         let camera = self.navigator.camera();
-        let plane = visible_plane(camera);
-        let sheet_before = self.workspace.sheet(plane);
+        let followed = visible_plane(camera);
+        let workspace_before = self.workspace;
         let mid_edit = self.panel.is_editing();
         let was_locked = camera.is_floor_locked();
-        let mut lock_floor = was_locked;
+        self.tools.stay_above_floor = was_locked;
+        let cursor = (!self.navigator.is_dragging()).then(|| self.navigator.cursor());
+        let mut sheet = Sheet {
+            workspace: self.workspace,
+            plane: followed,
+        };
+        let mut pointing = Pointing::Elsewhere;
         let mut chosen_view = None;
         let mut covered = 0.0;
         let mut output = ctx.run_pass(input, |ctx| {
             // First, so that everything else shows the unit and size just chosen.
             self.panel.show(ctx, &mut self.workspace, &self.contacts);
-            let bar = toolbar::show(ctx, &mut lock_floor, &mut self.show_sizes);
+            let bar = toolbar::show(ctx, &mut self.tools, followed, self.workspace.unit);
             if self.panel.show_stats {
                 stats_readout::show(ctx, summary);
             }
             let unit = self.workspace.unit;
+            let viewport = size.as_dvec2();
+            sheet = Sheet {
+                workspace: self.workspace,
+                plane: self.tools.locked_plane.unwrap_or(followed),
+            };
+            let cursor = cursor.filter(|&cursor| ui::is_over_viewport(ctx, cursor));
+            pointing = sheet.pointed_at(camera, viewport, cursor, &self.bodies, self.tools.snap);
             let status = ViewStatus {
                 orientation: camera.orientation(),
-                plane,
+                plane: sheet.plane,
+                is_locked: self.tools.locked_plane.is_some(),
                 view: camera.standard_view(),
                 projection: camera.projection(),
                 beneath_floor: camera.is_beneath_floor(),
-                grid_spacing: visible_spacing(camera, size.as_dvec2(), unit),
+                grid_spacing: visible_spacing(camera, viewport, sheet),
+                pointing,
                 unit,
             };
             chosen_view = compass::show(ctx, status);
             let screen = ctx.content_rect();
             covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
             let room = screen.with_max_y(bar.top());
-            let viewport = size.as_dvec2();
-            let sized = self.focus.filter(|_| self.show_sizes);
+            let sized = self.focus.filter(|_| self.tools.show_sizes);
             let sizes = sized.map_or_else(SizeLabels::default, |body| {
                 SizeLabels::place(ctx, camera, viewport, &self.bodies, body, unit, room)
             });
@@ -325,7 +340,7 @@ impl Session {
                 ctx,
                 camera,
                 viewport,
-                &self.workspace,
+                sheet,
                 &self.contacts,
                 screen,
                 &sizes.taken,
@@ -343,15 +358,25 @@ impl Session {
                 },
             );
             sizes.draw(ctx);
+            if let Some(point) = pointing.point() {
+                marker::show(ctx, camera, viewport, point);
+            }
         });
-        let sheet = self.workspace.sheet(plane);
-        self.navigator
-            .follow_workspace(sheet_before, sheet, covered, mid_edit);
+        // Judged on the plane in use now, as choosing another must not move the view.
+        self.navigator.follow_workspace(
+            workspace_before.sheet(sheet.plane),
+            sheet.corners(),
+            covered,
+            mid_edit,
+        );
+        let locked_sheet = self.tools.locked_plane.map(|_| sheet);
+        self.navigator.set_locked_sheet(locked_sheet);
         if let Some(view) = chosen_view {
             self.navigator.show(view, &self.bodies);
         }
-        if lock_floor != was_locked {
-            self.navigator.lock_floor(lock_floor, &self.bodies);
+        if self.tools.stay_above_floor != was_locked {
+            self.navigator
+                .lock_floor(self.tools.stay_above_floor, &self.bodies);
         }
         if self.navigator.is_looking() {
             output.platform_output.cursor_icon = egui::CursorIcon::None;
@@ -372,10 +397,12 @@ impl Session {
             &self.gpu.queue,
             self.navigator.camera().view_projection(size.as_dvec2()),
         );
+        let camera = self.navigator.camera();
         let guides = Guides::new(
-            self.navigator.camera(),
+            camera,
             size.as_dvec2(),
             self.workspace,
+            self.tools.locked_plane,
             &self.contacts,
         );
         self.scene.draw(
@@ -405,8 +432,7 @@ impl Session {
 
     /// Works out which body, if any, is being looked at close up.
     fn update_focus(&mut self, ctx: &egui::Context, viewport: DVec2) {
-        let cursor = self.navigator.cursor().as_vec2() / ctx.pixels_per_point();
-        let pointed_at = if ui::owns_pointer(ctx, egui::pos2(cursor.x, cursor.y)) {
+        let pointed_at = if ui::owns_cursor(ctx, self.navigator.cursor()) {
             None
         } else {
             self.navigator.pointed_at(&self.bodies)

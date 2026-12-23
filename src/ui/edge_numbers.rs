@@ -7,11 +7,11 @@ use glam::{DVec2, DVec3};
 
 use super::to_color;
 use crate::units::LengthUnit;
-use crate::viewport::axes::{Axis, WorkPlane};
+use crate::viewport::axes::Axis;
 use crate::viewport::camera::Camera;
 use crate::viewport::floor_contact::FloorContact;
-use crate::viewport::guides::{EDGE_COLOR, visible_plane};
-use crate::workspace::Workspace;
+use crate::viewport::guides::EDGE_COLOR;
+use crate::viewport::sheet::Sheet;
 
 const TEXT_SIZE: f32 = 12.0;
 /// Between the edge and its numbers.
@@ -33,19 +33,18 @@ pub fn show(
     ctx: &egui::Context,
     camera: &Camera,
     viewport: DVec2,
-    workspace: &Workspace,
+    sheet: Sheet,
     bodies: &[FloorContact],
     room: Rect,
     taken: &[Rect],
 ) {
     // Beneath the panels, and out of the way of the pointer.
     let painter = ctx.layer_painter(LayerId::background());
-    let plane = visible_plane(camera);
-    let [u, v] = plane.axes();
+    let [u, v] = sheet.plane.axes();
     let mut taken = taken.to_vec();
     for (along, across) in [(u, v), (v, u)] {
-        let edge = Edge::nearest(camera, viewport, workspace, plane, along, across);
-        for number in edge.numbers(&painter, workspace.unit) {
+        let edge = Edge::nearest(camera, viewport, sheet, along, across);
+        for number in edge.numbers(&painter, sheet.workspace.unit) {
             let is_clear = !taken.iter().any(|other| other.intersects(number.rect));
             let is_covered = || {
                 let rect = number.rect;
@@ -73,24 +72,24 @@ struct Edge<'a> {
 }
 
 impl<'a> Edge<'a> {
-    /// The edge running `along` an axis that is nearest the viewer, or lowest in a flat view.
+    /// The edge running `along` an axis that is nearest the viewer, or lowest in a flat view. An
+    /// upright sheet is always numbered along its foot, as its top is often out of view.
     fn nearest(
         camera: &'a Camera,
         viewport: DVec2,
-        workspace: &Workspace,
-        plane: WorkPlane,
+        sheet: Sheet,
         along: Axis,
         across: Axis,
     ) -> Self {
         let direction = across.direction();
         let view = camera.orientation();
         let nearness = -2.0 * view.z_axis - view.y_axis - LEFT_BIAS * view.x_axis;
-        let highest = direction.dot(nearness) > 0.0;
+        let highest = across != Axis::Z && direction.dot(nearness) > 0.0;
         Self {
             camera,
             viewport,
             along,
-            ends: workspace.edge(plane, across, highest),
+            ends: sheet.workspace.edge(sheet.plane, across, highest),
             outwards: if highest { direction } else { -direction },
         }
     }
@@ -163,8 +162,11 @@ mod tests {
     use glam::Vec3;
 
     use super::*;
+    use crate::viewport::axes::WorkPlane;
     use crate::viewport::camera::StandardView;
+    use crate::viewport::guides::visible_plane;
     use crate::viewport::mesh::Mesh;
+    use crate::workspace::Workspace;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
 
@@ -206,7 +208,11 @@ mod tests {
             };
             let mut output = ctx.run_pass(input, |ctx| {
                 let room = ctx.content_rect();
-                show(ctx, camera, VIEWPORT, workspace, bodies, room, taken);
+                let sheet = Sheet {
+                    workspace: *workspace,
+                    plane: visible_plane(camera),
+                };
+                show(ctx, camera, VIEWPORT, sheet, bodies, room, taken);
             });
             output.textures_delta.clear();
             found = output
@@ -358,14 +364,33 @@ mod tests {
 
     #[test]
     fn numbers_run_along_the_edges_nearest_the_viewer() {
-        let workspace = sheet(250.0, 250.0, LengthUnit::Millimetre);
+        let floor = Sheet {
+            workspace: sheet(250.0, 250.0, LengthUnit::Millimetre),
+            plane: WorkPlane::XY,
+        };
         for (x, y) in [(1.0, -1.2), (-1.0, -1.2), (1.0, 1.2), (-1.2, 1.0)] {
             let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(x, y, 0.8) * 350.0);
-            let plane = WorkPlane::XY;
             for (along, across, towards) in [(Axis::X, Axis::Y, y), (Axis::Y, Axis::X, x)] {
-                let edge = Edge::nearest(&camera, VIEWPORT, &workspace, plane, along, across);
+                let edge = Edge::nearest(&camera, VIEWPORT, floor, along, across);
                 let side = edge.ends[0][across as usize];
                 assert_eq!(side.signum(), towards.signum(), "from ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn an_upright_sheet_is_numbered_along_its_foot() {
+        for plane in [WorkPlane::XZ, WorkPlane::YZ] {
+            let upright = Sheet {
+                workspace: sheet(250.0, 250.0, LengthUnit::Millimetre),
+                plane,
+            };
+            for height in [0.1, 0.8, 3.0, -0.8] {
+                let eye = DVec3::new(1.0, -1.2, height) * 350.0;
+                let camera = Camera::looking_at(DVec3::ZERO, eye);
+                let [along, _] = plane.axes();
+                let edge = Edge::nearest(&camera, VIEWPORT, upright, along, Axis::Z);
+                assert_eq!(edge.ends.map(|end| end.z), [0.0; 2], "{plane:?}, {height}");
             }
         }
     }

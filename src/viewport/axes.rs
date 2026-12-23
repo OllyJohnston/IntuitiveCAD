@@ -50,11 +50,23 @@ pub enum WorkPlane {
 }
 
 impl WorkPlane {
-    pub fn name(self) -> &'static str {
+    pub const ALL: [Self; 3] = [Self::XY, Self::XZ, Self::YZ];
+
+    /// The names of the two axes that lie in the plane.
+    pub fn axis_names(self) -> &'static str {
         match self {
-            Self::XY => "XY plane",
-            Self::XZ => "XZ plane",
-            Self::YZ => "YZ plane",
+            Self::XY => "XY",
+            Self::XZ => "XZ",
+            Self::YZ => "YZ",
+        }
+    }
+
+    /// What someone facing the model would call it.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::XY => "Floor",
+            Self::XZ => "Front",
+            Self::YZ => "Side",
         }
     }
 

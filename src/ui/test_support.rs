@@ -1,0 +1,121 @@
+//! Works panels in tests by finding the words on them.
+
+use egui::epaint::CircleShape;
+use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
+
+pub struct Screen {
+    pub ctx: Context,
+    pub size: Vec2,
+    /// Everything written on the last frame, and where.
+    pub words: Vec<(String, Rect)>,
+    /// Every circle drawn on the last frame.
+    pub circles: Vec<CircleShape>,
+}
+
+impl Screen {
+    pub fn new(size: Vec2) -> Self {
+        Self {
+            ctx: Context::default(),
+            size,
+            words: Vec::new(),
+            circles: Vec::new(),
+        }
+    }
+
+    pub fn frame(&mut self, events: Vec<Event>, ui: &mut dyn FnMut(&Context)) {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+            events,
+            ..Default::default()
+        };
+        let mut output = self.ctx.run_pass(input, |ctx| ui(ctx));
+        output.textures_delta.clear();
+        self.words.clear();
+        self.circles.clear();
+        for clipped in output.shapes {
+            match clipped.shape {
+                Shape::Text(text) => {
+                    let words = text.galley.text().to_owned();
+                    self.words.push((words, text.visual_bounding_rect()));
+                }
+                Shape::Circle(circle) => self.circles.push(circle),
+                _ => {}
+            }
+        }
+    }
+
+    /// Long enough for new panels and lists to be laid out.
+    pub fn settle(&mut self, ui: &mut dyn FnMut(&Context)) {
+        for _ in 0..3 {
+            self.frame(vec![], ui);
+        }
+    }
+
+    pub fn area(&self, id: egui::Id) -> Rect {
+        self.ctx
+            .memory(|memory| memory.area_rect(id))
+            .expect("shown")
+    }
+
+    pub fn shows(&self, words: &str) -> bool {
+        self.words.iter().any(|(shown, _)| shown == words)
+    }
+
+    /// Where some words are, counting from the top if they appear more than once.
+    pub fn find(&self, words: &str, index: usize) -> Pos2 {
+        let mut found: Vec<_> = self
+            .words
+            .iter()
+            .filter(|(shown, _)| shown == words)
+            .map(|(_, rect)| rect.center())
+            .collect();
+        found.sort_by(|a, b| a.y.total_cmp(&b.y));
+        *found
+            .get(index)
+            .unwrap_or_else(|| panic!("no {words:?} in {:?}", self.words))
+    }
+
+    pub fn click_at(&mut self, at: Pos2, ui: &mut dyn FnMut(&Context)) {
+        self.frame(vec![Event::PointerMoved(at)], ui);
+        for pressed in [true, false] {
+            self.frame(vec![button(at, pressed)], ui);
+        }
+        self.settle(ui);
+    }
+
+    pub fn click(&mut self, words: &str, index: usize, ui: &mut dyn FnMut(&Context)) {
+        self.click_at(self.find(words, index), ui);
+    }
+
+    pub fn press(&mut self, key: Key, ui: &mut dyn FnMut(&Context)) {
+        for pressed in [true, false] {
+            self.frame(vec![key_event(key, pressed, Modifiers::NONE)], ui);
+        }
+    }
+
+    pub fn type_in(&mut self, text: &str, ui: &mut dyn FnMut(&Context)) {
+        for letter in text.chars() {
+            self.frame(vec![Event::Text(letter.to_string())], ui);
+        }
+    }
+}
+
+pub fn button(at: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos: at,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+/// A key going down or coming up. egui works out for itself which presses are repeats.
+pub fn key_event(key: Key, pressed: bool, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    }
+}

@@ -2,10 +2,12 @@
 
 use glam::DVec3;
 
+use super::axes::WorkPlane;
 use super::mesh::Mesh;
 
-/// Below this slope a ray meets the floor so far away that using the hit would fling the view.
-const MIN_FLOOR_SLOPE: f64 = 0.05;
+/// Below this slope a ray meets a plane so far away that using the hit would fling the view, and
+/// one point on the plane is hard to tell from the next.
+pub const MIN_SLOPE: f64 = 0.05;
 
 /// A half-line in world space with a unit-length direction.
 #[derive(Clone, Copy, Debug)]
@@ -38,8 +40,16 @@ impl Ray {
 pub fn surface_under(ray: Ray, bodies: &[Mesh]) -> Option<DVec3> {
     nearest_body(ray, bodies)
         .map(|(_, distance)| distance)
-        .or_else(|| distance_to_floor(ray))
         .map(|distance| ray.at(distance))
+        .or_else(|| plane_under(ray, WorkPlane::XY))
+}
+
+/// Where the ray meets a plane, unless it only skims it.
+pub fn plane_under(ray: Ray, plane: WorkPlane) -> Option<DVec3> {
+    let normal = plane.normal().direction();
+    let slope = ray.direction.dot(normal);
+    let distance = -ray.origin.dot(normal) / slope;
+    (slope.abs() >= MIN_SLOPE && distance > 0.0).then(|| ray.at(distance))
 }
 
 /// Which of the bodies is the nearest under the ray.
@@ -60,11 +70,6 @@ fn nearest_body(ray: Ray, bodies: &[Mesh]) -> Option<(usize, f64)> {
         .flat_map(|(index, body)| body.triangles().map(move |triangle| (index, triangle)))
         .filter_map(|(body, triangle)| Some((body, distance_to_triangle(ray, triangle)?)))
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
-}
-
-fn distance_to_floor(ray: Ray) -> Option<f64> {
-    let distance = -ray.origin.z / ray.direction.z;
-    (ray.direction.z.abs() >= MIN_FLOOR_SLOPE && distance > 0.0).then_some(distance)
 }
 
 /// Möller–Trumbore intersection, hitting triangles from either side.

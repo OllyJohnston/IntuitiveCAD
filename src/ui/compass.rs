@@ -1,13 +1,15 @@
 //! Corner compass showing which way the axes point, with the plane and view named beneath it.
 
-use egui::{Align2, Color32, FontId, Sense, Stroke, Vec2};
-use glam::DMat3;
+use egui::{Align2, Color32, FontId, RichText, Sense, Stroke, Vec2};
+use glam::{DMat3, DVec3};
 
 use super::workspace_panel::BUTTON_HEIGHT;
 use super::{CORNER_WIDTH, MARGIN, PANEL_GAP, to_color};
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, UNDERSIDE_COLOR, WorkPlane};
 use crate::viewport::camera::{Projection, StandardView};
+use crate::viewport::guides::MARKER_COLOR;
+use crate::viewport::sheet::Pointing;
 
 /// What the compass and its label describe.
 #[derive(Clone, Copy, Debug)]
@@ -15,11 +17,14 @@ pub struct ViewStatus {
     /// The camera's right, up and forward directions.
     pub orientation: DMat3,
     pub plane: WorkPlane,
+    /// Whether the plane stays the same as the view turns.
+    pub is_locked: bool,
     pub view: Option<StandardView>,
     pub projection: Projection,
     pub beneath_floor: bool,
     /// The size of the smallest easily seen grid squares, in millimetres.
     pub grid_spacing: f64,
+    pub pointing: Pointing,
     pub unit: LengthUnit,
 }
 
@@ -32,6 +37,8 @@ const ARM: f32 = 38.0;
 const END_RADIUS: f32 = 10.0;
 const BACKDROP: Color32 = Color32::from_black_alpha(150);
 const PLANE_NAME_SIZE: f32 = 18.0;
+/// Small enough for the longest position to fit on one line.
+const POSITION_SIZE: f32 = 12.0;
 
 /// One end of an axis as seen from the camera.
 #[derive(Clone, Copy, Debug)]
@@ -152,15 +159,42 @@ fn label(ui: &mut egui::Ui, status: ViewStatus) {
     } else {
         status.plane.normal().color()
     };
+    let plane = status.plane;
+    let name = format!("{} plane · {}", plane.axis_names(), plane.title());
     ui.label(
-        egui::RichText::new(status.plane.name())
+        RichText::new(name)
             .size(PLANE_NAME_SIZE)
             .strong()
             .color(to_color(color)),
     );
     ui.label(description(status));
+    let warning = to_color(MARKER_COLOR);
+    if status.is_locked {
+        ui.colored_label(warning, "Locked");
+    } else {
+        ui.weak("Follows the view");
+    }
     let spacing = status.unit.describe_spacing(status.grid_spacing);
     ui.label(format!("Grid {spacing}"));
+    // Always there, so that the panel stays the same size as the pointer moves.
+    let position = match status.pointing {
+        Pointing::Elsewhere => RichText::new("–").weak(),
+        Pointing::EdgeOn => RichText::new("Edge-on: turn the view").color(warning),
+        Pointing::At(point) => RichText::new(position(status, point)).strong(),
+    };
+    ui.label(position.size(POSITION_SIZE));
+}
+
+/// How far along each axis of the plane a point is, such as "X -40   Z 60 mm".
+fn position(status: ViewStatus, point: DVec3) -> String {
+    let [first, second] = status.plane.axes().map(|axis| {
+        format!(
+            "{} {}",
+            axis.name(),
+            status.unit.figure(point[axis as usize])
+        )
+    });
+    format!("{first}   {second} {}", status.unit.symbol())
 }
 
 /// Where the plane is being seen from, such as "Top · Orthographic".
@@ -178,10 +212,10 @@ mod tests {
     use std::time::Duration;
 
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
-    use glam::DVec3;
 
     use super::*;
     use crate::ui::owns_pointer;
+    use crate::ui::test_support::Screen;
     use crate::viewport::camera::Camera;
 
     const SCREEN: Vec2 = vec2(640.0, 400.0);
@@ -199,10 +233,12 @@ mod tests {
         ViewStatus {
             orientation: camera.orientation(),
             plane: WorkPlane::XY,
+            is_locked: false,
             view: camera.standard_view(),
             projection: camera.projection(),
             beneath_floor: camera.is_beneath_floor(),
             grid_spacing: 5000.0,
+            pointing: Pointing::Elsewhere,
             unit: LengthUnit::Millimetre,
         }
     }
@@ -304,6 +340,73 @@ mod tests {
         assert_eq!(click(&ctx, status(&camera), between), None);
         assert!(owns_pointer(&ctx, between));
         assert!(!owns_pointer(&ctx, pos2(320.0, 300.0)));
+    }
+
+    fn shown(status: ViewStatus) -> Screen {
+        let mut screen = Screen::new(SCREEN);
+        screen.settle(&mut |ctx| {
+            show(ctx, status);
+        });
+        screen
+    }
+
+    #[test]
+    fn the_plane_is_named_with_whether_it_is_locked() {
+        let free = status(&Camera::close_up());
+        let screen = shown(free);
+        assert!(screen.shows("XY plane · Floor") && screen.shows("Follows the view"));
+        let screen = shown(ViewStatus {
+            plane: WorkPlane::YZ,
+            is_locked: true,
+            ..free
+        });
+        assert!(screen.shows("YZ plane · Side") && screen.shows("Locked"));
+    }
+
+    #[test]
+    fn the_point_is_given_along_the_two_axes_of_the_plane() {
+        let free = status(&Camera::close_up());
+        let point = DVec3::new(-40.0, 25.4, 60.0);
+        for (plane, unit, expected) in [
+            (WorkPlane::XY, LengthUnit::Millimetre, "X -40   Y 25.4 mm"),
+            (WorkPlane::XZ, LengthUnit::Centimetre, "X -4   Z 6 cm"),
+            (WorkPlane::YZ, LengthUnit::Inch, "Y 1   Z 2.3622 in"),
+        ] {
+            let screen = shown(ViewStatus {
+                plane,
+                unit,
+                pointing: Pointing::At(point),
+                ..free
+            });
+            assert!(screen.shows(expected), "{:?}", screen.words);
+        }
+        let screen = shown(ViewStatus {
+            pointing: Pointing::EdgeOn,
+            ..free
+        });
+        assert!(screen.shows("Edge-on: turn the view"));
+    }
+
+    #[test]
+    fn the_panel_keeps_its_size_wherever_the_pointer_is() {
+        let far = DVec3::new(-49_999.123, 0.0, 99_999.123);
+        let free = ViewStatus {
+            plane: WorkPlane::XZ,
+            ..status(&Camera::close_up())
+        };
+        for unit in LengthUnit::ALL {
+            let sizes =
+                [Pointing::Elsewhere, Pointing::EdgeOn, Pointing::At(far)].map(|pointing| {
+                    let status = ViewStatus {
+                        pointing,
+                        unit,
+                        ..free
+                    };
+                    shown(status).area(compass_id()).size()
+                });
+            assert_eq!(sizes, [sizes[0]; 3], "{unit:?}");
+            assert!((sizes[0].x - CORNER_WIDTH).abs() < 0.5);
+        }
     }
 
     #[test]

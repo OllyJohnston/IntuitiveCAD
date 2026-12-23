@@ -3,11 +3,16 @@
 pub mod compass;
 pub mod edge_numbers;
 pub mod floor_tags;
+pub mod marker;
 pub mod painter;
 pub mod size_labels;
 pub mod stats_readout;
+#[cfg(test)]
+mod test_support;
 pub mod toolbar;
 pub mod workspace_panel;
+
+use glam::DVec2;
 
 /// Between the panels and the sides of the window, in points.
 const MARGIN: f32 = 12.0;
@@ -26,6 +31,18 @@ fn to_color([r, g, b]: [u8; 3]) -> egui::Color32 {
 /// egui's own answer describes the last frame it drew, which a quick flick and click can outrun.
 pub fn owns_pointer(ctx: &egui::Context, position: egui::Pos2) -> bool {
     is_over_panel(ctx, position) || ctx.egui_is_using_pointer()
+}
+
+/// The same as [`owns_pointer`], for a position in pixels.
+pub fn owns_cursor(ctx: &egui::Context, cursor: DVec2) -> bool {
+    let cursor = cursor.as_vec2() / ctx.pixels_per_point();
+    owns_pointer(ctx, egui::pos2(cursor.x, cursor.y))
+}
+
+/// Whether the pointer, last seen at `cursor` in pixels, is in the window and clear of the panels.
+pub fn is_over_viewport(ctx: &egui::Context, cursor: DVec2) -> bool {
+    let is_in_window = ctx.input(|input| input.pointer.has_pointer());
+    is_in_window && !owns_cursor(ctx, cursor)
 }
 
 fn is_over_panel(ctx: &egui::Context, position: egui::Pos2) -> bool {
@@ -57,11 +74,18 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
 mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
+    use super::toolbar::Tools;
     use super::*;
+    use crate::snap::Snap;
+    use crate::units::LengthUnit;
+    use crate::viewport::axes::WorkPlane;
+    use crate::viewport::camera::Camera;
+    use crate::viewport::sheet::{Pointing, Sheet};
+    use crate::workspace::Workspace;
 
     const SCREEN: Vec2 = Vec2::new(800.0, 600.0);
-    /// Within the toolbar, on its first checkbox.
-    const ON_PANEL: Pos2 = Pos2::new(340.0, 570.0);
+    /// On the toolbar's checkbox for staying above the floor.
+    const ON_PANEL: Pos2 = Pos2::new(560.0, 570.0);
     const ON_VIEWPORT: Pos2 = Pos2::new(600.0, 400.0);
 
     fn input(events: Vec<Event>) -> RawInput {
@@ -72,8 +96,12 @@ mod tests {
         }
     }
 
+    fn show_tools(ctx: &egui::Context, tools: &mut Tools) {
+        toolbar::show(ctx, tools, WorkPlane::XY, LengthUnit::Millimetre);
+    }
+
     fn show_panel(ctx: &egui::Context) {
-        toolbar::show(ctx, &mut false, &mut false);
+        show_tools(ctx, &mut Tools::default());
     }
 
     /// A context whose last drawn frame saw the pointer at `seen`, perhaps with a button down.
@@ -111,6 +139,37 @@ mod tests {
     }
 
     #[test]
+    fn a_point_is_marked_only_while_the_pointer_is_over_the_viewport() {
+        let camera = Camera::close_up();
+        let viewport = DVec2::new(f64::from(SCREEN.x), f64::from(SCREEN.y));
+        let sheet = Sheet {
+            workspace: Workspace::default(),
+            plane: WorkPlane::XY,
+        };
+        let ctx = egui::Context::default();
+        let pointing_after = |events: Vec<Event>, at: Pos2| {
+            let mut pointing = Pointing::Elsewhere;
+            run(&ctx, events, |ctx| {
+                show_panel(ctx);
+                let cursor = DVec2::new(at.x.into(), at.y.into());
+                let cursor = Some(cursor).filter(|&cursor| is_over_viewport(ctx, cursor));
+                pointing = sheet.pointed_at(&camera, viewport, cursor, &[], Snap::default());
+            });
+            pointing
+        };
+        let on_sheet = Pos2::new(400.0, 330.0);
+        let moved = |at| vec![Event::PointerMoved(at)];
+        let before = pointing_after(vec![], on_sheet);
+        assert_eq!(before, Pointing::Elsewhere, "before it first arrives");
+        assert!(pointing_after(moved(on_sheet), on_sheet).point().is_some());
+        let over_panel = pointing_after(moved(ON_PANEL), ON_PANEL);
+        assert_eq!(over_panel, Pointing::Elsewhere);
+        assert!(pointing_after(moved(on_sheet), on_sheet).point().is_some());
+        let left = pointing_after(vec![Event::PointerGone], on_sheet);
+        assert_eq!(left, Pointing::Elsewhere, "after it leaves the window");
+    }
+
+    #[test]
     fn a_second_button_on_the_panel_still_belongs_to_it() {
         assert!(owns_pointer(&context(ON_PANEL, true), ON_PANEL));
     }
@@ -133,7 +192,7 @@ mod tests {
     #[test]
     fn using_the_checkbox_leaves_view_keys_with_the_viewport() {
         let ctx = egui::Context::default();
-        let mut locked = false;
+        let mut tools = Tools::default();
         for events in [
             vec![],
             vec![Event::PointerMoved(ON_PANEL)],
@@ -142,10 +201,10 @@ mod tests {
             vec![],
         ] {
             run(&ctx, events, |ctx| {
-                toolbar::show(ctx, &mut locked, &mut false);
+                show_tools(ctx, &mut tools);
             });
         }
-        assert!(locked, "the click missed the checkbox");
+        assert!(tools.stay_above_floor, "the click missed the checkbox");
         assert!(!owns_keyboard(&ctx));
     }
 

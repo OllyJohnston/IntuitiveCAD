@@ -41,6 +41,14 @@ impl LengthUnit {
         }
     }
 
+    /// The steps offered for snapping, in millimetres, finest first.
+    pub fn snap_steps(self) -> [f64; 4] {
+        match self {
+            Self::Millimetre | Self::Centimetre | Self::Metre => [0.1, 1.0, 5.0, 10.0],
+            Self::Inch => [0.03125, 0.0625, 0.25, 1.0].map(|inches| inches * MILLIMETRES_PER_INCH),
+        }
+    }
+
     /// How far apart to number an edge, in millimetres, from the closest to the furthest. Each is
     /// a size of grid square or a multiple of one, so that numbers fall on lines.
     pub fn number_steps(self) -> impl Iterator<Item = f64> {
@@ -67,7 +75,9 @@ impl LengthUnit {
     /// A length in millimetres as a bare number in this unit.
     pub fn figure(self, length: f64) -> String {
         let scale = 10_f64.powi(self.decimals());
-        format!("{}", (length / self.millimetres() * scale).round() / scale)
+        // Adding nothing turns a negative zero into a plain one.
+        let rounded = (length / self.millimetres() * scale).round() / scale + 0.0;
+        format!("{rounded}")
     }
 
     /// A positive length in millimetres in words, never calling the smallest nothing.
@@ -115,6 +125,13 @@ mod tests {
         ] {
             assert_eq!(unit.describe(length), expected);
         }
+    }
+
+    #[test]
+    fn nothing_is_never_negative() {
+        assert_eq!(Millimetre.figure(-0.0), "0");
+        assert_eq!(Millimetre.figure(-0.0001), "0");
+        assert_eq!(Millimetre.figure(-0.5), "-0.5");
     }
 
     #[test]

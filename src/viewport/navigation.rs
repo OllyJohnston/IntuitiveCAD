@@ -10,6 +10,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use super::camera::{Camera, Projection, StandardView};
 use super::mesh::{Mesh, center_of};
 use super::picking::{body_under, surface_under};
+use super::sheet::Sheet;
 
 const ZOOM_PER_LINE: f64 = 0.85;
 const PIXELS_PER_LINE: f64 = 40.0;
@@ -50,6 +51,8 @@ pub struct Navigator {
     last_advance: Option<Instant>,
     /// Whether the whole workspace was in view before it last began to change.
     saw_workspace: bool,
+    /// Can be pointed at like a body, but unlike the endless floor.
+    locked_sheet: Option<Sheet>,
 }
 
 impl Navigator {
@@ -63,6 +66,7 @@ impl Navigator {
             modifiers: ModifiersState::empty(),
             last_advance: None,
             saw_workspace: false,
+            locked_sheet: None,
         }
     }
 
@@ -123,6 +127,10 @@ impl Navigator {
 
     pub fn set_viewport(&mut self, viewport: DVec2) {
         self.viewport = viewport;
+    }
+
+    pub fn set_locked_sheet(&mut self, sheet: Option<Sheet>) {
+        self.locked_sheet = sheet;
     }
 
     /// While looking around, the pointer should be hidden and held still.
@@ -347,8 +355,13 @@ impl Navigator {
         )
     }
 
+    /// The nearest body under the cursor, or else the locked sheet, or else the floor.
     fn surface_under(&self, cursor: DVec2, bodies: &[Mesh]) -> Option<DVec3> {
-        surface_under(self.camera.ray(cursor, self.viewport), bodies)
+        let ray = self.camera.ray(cursor, self.viewport);
+        self.locked_sheet
+            .filter(|_| body_under(ray, bodies).is_none())
+            .and_then(|sheet| sheet.under(ray))
+            .or_else(|| surface_under(ray, bodies))
     }
 
     /// The surface under the cursor, or failing that the point level with the pivot.
@@ -394,7 +407,9 @@ mod tests {
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, TouchPhase};
 
+    use super::super::axes::WorkPlane;
     use super::*;
+    use crate::workspace::Workspace;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const FRAME: Duration = Duration::from_millis(16);
@@ -503,6 +518,57 @@ mod tests {
         fn is_orthographic(&self) -> bool {
             self.navigator.camera.projection() == Projection::Orthographic
         }
+    }
+
+    #[test]
+    fn zooming_and_panning_hold_the_point_of_a_locked_sheet_under_the_pointer() {
+        for plane in [WorkPlane::XZ, WorkPlane::YZ] {
+            let sheet = Sheet {
+                workspace: Workspace::default(),
+                plane,
+            };
+            // Above the body, where the floor is far behind the sheet.
+            let point = plane.axes()[0].direction() * 40.0 + DVec3::Z * 90.0;
+            let mut rig = Rig::new();
+            rig.navigator.set_locked_sheet(Some(sheet));
+            let pointer = rig.pixel(point);
+            rig.move_to(pointer.x, pointer.y);
+            for lines in [1.0, 2.0, 1.0, -3.0] {
+                rig.scroll(lines, IN_VIEWPORT);
+                rig.frames(5);
+                let drift = rig.pixel(point).distance(pointer);
+                assert!(drift < 0.1, "{plane:?}: zooming moved it {drift} pixels");
+            }
+            rig.hold(ModifiersState::SHIFT);
+            rig.press(MouseButton::Left);
+            let moved = pointer + DVec2::new(60.0, -40.0);
+            rig.move_to(moved.x, moved.y);
+            let drift = rig.pixel(point).distance(moved);
+            assert!(
+                drift < 0.1,
+                "{plane:?}: panning left it {drift} pixels away"
+            );
+        }
+    }
+
+    #[test]
+    fn a_body_seen_through_a_locked_sheet_is_what_zooming_holds() {
+        let mut rig = Rig::new();
+        let eye = rig.eye();
+        let far = DVec3::new(0.0, -25.0 * eye.y.signum(), 28.0);
+        let mut behind = Mesh::default();
+        let (min, max) = (far.with_x(-10.0).with_z(0.0), far.with_x(10.0) + DVec3::Y);
+        behind.push_box(min.min(max).as_vec3(), min.max(max).as_vec3(), Vec3::ONE);
+        rig.bodies = vec![behind];
+        rig.navigator.set_locked_sheet(Some(Sheet {
+            workspace: Workspace::default(),
+            plane: WorkPlane::XZ,
+        }));
+        let pointer = rig.pixel(far.with_z(15.0));
+        let held = rig.surface_at(pointer);
+        rig.move_to(pointer.x, pointer.y);
+        rig.scroll(3.0, IN_VIEWPORT);
+        assert!(rig.pixel(held).distance(pointer) < 0.1);
     }
 
     #[test]
