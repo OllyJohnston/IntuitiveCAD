@@ -191,7 +191,7 @@ fn clear_of(taken: &[Rect], tag: Rect, room: Rect) -> Rect {
 }
 
 /// Says how a body stands, never calling the smallest gap nothing.
-fn description(standing: Standing, unit: LengthUnit) -> String {
+pub fn description(standing: Standing, unit: LengthUnit) -> String {
     match standing {
         Standing::Touching => "On floor".to_owned(),
         Standing::Above(gap) => format!("{} above floor", unit.describe(gap)),
@@ -315,6 +315,29 @@ mod tests {
                     assert!((5.0..120.0).contains(&offset.y), "{offset}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_body_that_overlaps_another_still_says_how_far_up_it_is() {
+        let part = |min: [f32; 3], max: [f32; 3]| {
+            let mut mesh = Mesh::default();
+            mesh.push_box(min.into(), max.into(), Vec3::ONE);
+            mesh
+        };
+        let bodies = [
+            part([-25.0, -25.0, 0.0], [25.0, 25.0, 30.0]),
+            part([-10.0, -40.0, 10.0], [10.0, 40.0, 50.0]),
+        ];
+        for eye in [
+            [60.0, -110.0, 40.0],
+            [-60.0, -110.0, 40.0],
+            [60.0, 110.0, 80.0],
+        ] {
+            let camera = Camera::looking_at(DVec3::new(0.0, 0.0, 25.0), eye.into());
+            let shown = tags(&egui::Context::default(), &camera, &bodies, 1.0);
+            let words: Vec<_> = shown.iter().map(|(text, _)| text.as_str()).collect();
+            assert!(words.contains(&"10 mm above floor"), "{eye:?}: {words:?}");
         }
     }
 

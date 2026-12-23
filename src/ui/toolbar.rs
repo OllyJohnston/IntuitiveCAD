@@ -1,11 +1,13 @@
 //! Toolbar along the bottom, for the tools and switches used while working.
 
 use egui::{
-    Align2, Atom, Button, ComboBox, DragValue, Event, Key, Modifiers, PopupCloseBehavior, Rect,
-    RichText, Ui, Vec2,
+    Align2, Atom, Button, CornerRadius, DragValue, Event, Key, Modifiers, Popup,
+    PopupCloseBehavior, Rect, RectAlign, Response, RichText, Sense, Ui, Vec2,
 };
 
-use super::{BACKDROP, MARGIN, owns_keyboard, to_color};
+use super::icons::{Accent, Icon};
+use super::tool_button::{self, Hint, Tool, icon_list, switch, text_list};
+use super::{BACKDROP, owns_keyboard};
 use crate::snap::{STEP_LIMITS, Snap, Step};
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
@@ -13,16 +15,15 @@ use crate::viewport::axes::WorkPlane;
 const LOCK_KEY: Key = Key::L;
 const SNAP_KEY: Key = Key::N;
 const SIZES_KEY: Key = Key::M;
-/// Between one group of tools and the next, in points.
-const GROUP_GAP: f32 = 12.0;
-/// In windows narrower than this the tools take up two rows.
-const ONE_ROW_WIDTH: f32 = 800.0;
-const PLANE_LIST_WIDTH: f32 = 112.0;
-const STEP_LIST_WIDTH: f32 = 84.0;
+const PADDING: i8 = 6;
+/// Between one button and the next, in points.
+const SPACING: f32 = 4.0;
+/// The space taken up by the line between two groups of tools.
+const DIVIDER_WIDTH: f32 = 5.0;
+const ROW_ICON_SIZE: f32 = 20.0;
+const PLANE_LIST_WIDTH: f32 = 170.0;
 /// How much of its own length a step changes by for each point dragged.
 const DRAG_RATE: f64 = 0.01;
-/// Across the spot that shows a plane's colour.
-const DOT_SIZE: f32 = 10.0;
 
 /// Everything that can be chosen on the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,115 +71,168 @@ pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: L
     if is_pressed(ctx, SIZES_KEY) {
         tools.show_sizes = !tools.show_sizes;
     }
+    let corners = CornerRadius {
+        nw: 8,
+        ne: 8,
+        ..CornerRadius::ZERO
+    };
     egui::Area::new(toolbar_id())
-        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -MARGIN))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::ZERO)
         .show(ctx, |ui| {
             egui::Frame::new()
                 .fill(BACKDROP)
-                .corner_radius(8)
-                .inner_margin(10)
+                .corner_radius(corners)
+                .inner_margin(PADDING)
                 .show(ui, |ui| {
-                    if ctx.content_rect().width() < ONE_ROW_WIDTH {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| placing_tools(ui, tools, followed, unit));
-                            ui.horizontal(|ui| view_switches(ui, tools));
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            placing_tools(ui, tools, followed, unit);
-                            ui.add_space(GROUP_GAP);
-                            view_switches(ui, tools);
-                        });
-                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACING;
+                        plane_tools(ui, tools, followed);
+                        divider(ui);
+                        snap_tools(ui, &mut tools.snap, unit);
+                        divider(ui);
+                        view_tools(ui, tools);
+                    });
                 });
         })
         .response
         .rect
 }
 
-/// Which plane to work on, and how positions on it are rounded.
-fn placing_tools(ui: &mut Ui, tools: &mut Tools, followed: WorkPlane, unit: LengthUnit) {
-    plane_list(ui, &mut tools.locked_plane, followed);
-    let mut is_locked = tools.locked_plane.is_some();
-    if ui.checkbox(&mut is_locked, "Lock (L)").clicked() {
+fn divider(ui: &mut Ui) {
+    let size = Vec2::new(DIVIDER_WIDTH, tool_button::SIZE);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let line = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter()
+        .vline(rect.center().x, rect.shrink(6.0).y_range(), line);
+}
+
+fn plane_tools(ui: &mut Ui, tools: &mut Tools, followed: WorkPlane) {
+    let plane = tools.locked_plane.unwrap_or(followed);
+    let hint = Hint {
+        name: &format!("Work plane: {}", plane.title()),
+        key: None,
+        purpose: "Chooses the sheet to work on.",
+    };
+    let button = icon_list(ui, Tool::Plane, Icon::Plane(plane), &hint);
+    list(&button, PopupCloseBehavior::CloseOnClick)
+        .width(PLANE_LIST_WIDTH)
+        .show(|ui| plane_rows(ui, &mut tools.locked_plane));
+
+    let is_locked = tools.locked_plane.is_some();
+    let icon = if is_locked {
+        Icon::ClosedPadlock
+    } else {
+        Icon::OpenPadlock
+    };
+    let hint = Hint {
+        name: "Lock the plane",
+        key: Some("L"),
+        purpose: "Keeps the same sheet however you turn the view.",
+    };
+    if switch(ui, Tool::Lock, icon, is_locked, &hint).clicked() {
         tools.toggle_lock(followed);
     }
-    ui.add_space(GROUP_GAP);
-    ui.checkbox(&mut tools.snap.is_on, "Snap (N)");
-    step_list(ui, &mut tools.snap, unit);
 }
 
-fn view_switches(ui: &mut Ui, tools: &mut Tools) {
-    ui.checkbox(&mut tools.stay_above_floor, "Stay above floor (G)");
-    ui.add_space(GROUP_GAP);
-    ui.checkbox(&mut tools.show_sizes, "Show sizes (M)");
+fn snap_tools(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
+    let hint = Hint {
+        name: "Snap",
+        key: Some("N"),
+        purpose: "Rounds the pointer's position to whole steps.",
+    };
+    if switch(ui, Tool::Snap, Icon::Magnet, snap.is_on, &hint).clicked() {
+        snap.is_on = !snap.is_on;
+    }
+    let hint = Hint {
+        name: "Snap step",
+        key: None,
+        purpose: "Sets how far apart the steps are.",
+    };
+    let step = snap.step.describe(unit);
+    let button = text_list(ui, Tool::Step, &step, snap.is_on, &hint);
+    // The list has a number to type in, which takes more than one click.
+    list(&button, PopupCloseBehavior::CloseOnClickOutside).show(|ui| step_rows(ui, snap, unit));
 }
 
-fn plane_list(ui: &mut Ui, locked: &mut Option<WorkPlane>, followed: WorkPlane) {
-    let plane = locked.unwrap_or(followed);
-    let list = ComboBox::from_id_salt("plane")
-        .width(PLANE_LIST_WIDTH)
-        .selected_text((dot_space(), format!("{} plane", plane.title())))
-        .show_ui(ui, |ui| {
-            let follow = Button::selectable(locked.is_none(), "Follow the view");
-            if ui.add(follow).clicked() {
-                *locked = None;
-            }
-            for plane in WorkPlane::ALL {
-                let row = Button::selectable(*locked == Some(plane), (dot_space(), plane.title()))
-                    .right_text(RichText::new(plane.axis_names()).weak());
-                let row = ui.add(row);
-                paint_dot(ui, row.rect, plane);
-                if row.clicked() {
-                    *locked = Some(plane);
-                }
-            }
-        });
-    paint_dot(ui, list.response.rect, plane);
+fn view_tools(ui: &mut Ui, tools: &mut Tools) {
+    let hint = Hint {
+        name: "Stay above floor",
+        key: Some("G"),
+        purpose: "Stops the view going below the floor.",
+    };
+    let is_on = tools.stay_above_floor;
+    if switch(ui, Tool::StayAboveFloor, Icon::EyeAboveFloor, is_on, &hint).clicked() {
+        tools.stay_above_floor = !is_on;
+    }
+    let hint = Hint {
+        name: "Show sizes",
+        key: Some("M"),
+        purpose: "Measures the object you are close to.",
+    };
+    let is_on = tools.show_sizes;
+    if switch(ui, Tool::Sizes, Icon::Dimension, is_on, &hint).clicked() {
+        tools.show_sizes = !is_on;
+    }
 }
 
-/// Room at the start of a button for [`paint_dot`]. The font has no symbol as big.
-fn dot_space() -> Atom<'static> {
-    Atom::custom(egui::IdSalt::new("dot"), Vec2::splat(DOT_SIZE))
+/// A list that opens above a button when it is pressed.
+fn list(button: &Response, close_behavior: PopupCloseBehavior) -> Popup<'static> {
+    Popup::menu(button)
+        .align(RectAlign::TOP_START)
+        .close_behavior(close_behavior)
 }
 
-/// Paints a spot in the colour the plane's sheet is drawn in.
-fn paint_dot(ui: &Ui, button: Rect, plane: WorkPlane) {
-    let radius = DOT_SIZE / 2.0;
-    let inset = ui.spacing().button_padding.x + radius;
-    let center = button.left_center() + Vec2::new(inset, 0.0);
-    let color = to_color(plane.normal().color());
-    ui.painter().circle_filled(center, radius, color);
+fn plane_rows(ui: &mut Ui, locked: &mut Option<WorkPlane>) {
+    let mut row = |plane: Option<WorkPlane>, icon: Icon, name: &str, axes: &str| {
+        let button = Button::selectable(*locked == plane, (icon_space(), name))
+            .right_text(RichText::new(axes).weak());
+        let button = ui.add(button);
+        let middle = ui.spacing().button_padding.x + ROW_ICON_SIZE / 2.0;
+        let middle = button.rect.left_center() + Vec2::new(middle, 0.0);
+        let square = Rect::from_center_size(middle, Vec2::splat(ROW_ICON_SIZE));
+        let color = ui.visuals().text_color();
+        icon.paint(ui.painter(), square, color, Accent::Plain);
+        if button.clicked() {
+            *locked = plane;
+        }
+    };
+    row(None, Icon::Eye, "Follow the view", "");
+    for plane in WorkPlane::ALL {
+        row(
+            Some(plane),
+            Icon::Plane(plane),
+            plane.title(),
+            plane.axis_names(),
+        );
+    }
 }
 
-fn step_list(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
-    ComboBox::from_id_salt("snap step")
-        .width(STEP_LIST_WIDTH)
-        .selected_text(snap.step.describe(unit))
-        // The list has a number to type in, which takes more than one click.
-        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-        .show_ui(ui, |ui| {
-            let before = snap.step;
-            for index in 0..unit.snap_steps().len() {
-                let step = Step::Preset(index);
-                let row = Button::selectable(snap.step == step, step.describe(unit));
-                if ui.add(row).clicked() {
-                    snap.step = step;
-                    snap.is_on = true;
-                    ui.close();
-                }
-            }
-            ui.horizontal(|ui| {
-                let name = ui.label("Your own");
-                let number = own_step(ui, &mut snap.step, unit).labelled_by(name.id);
-                if number.lost_focus() {
-                    ui.close();
-                }
-            });
-            if snap.step != before {
-                snap.is_on = true;
-            }
-        });
+/// Room at the start of a row for its icon.
+fn icon_space() -> Atom<'static> {
+    Atom::custom(egui::IdSalt::new("icon"), Vec2::splat(ROW_ICON_SIZE))
+}
+
+fn step_rows(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
+    let before = snap.step;
+    for index in 0..unit.snap_steps().len() {
+        let step = Step::Preset(index);
+        let row = Button::selectable(snap.step == step, step.describe(unit));
+        if ui.add(row).clicked() {
+            snap.step = step;
+            snap.is_on = true;
+            ui.close();
+        }
+    }
+    ui.horizontal(|ui| {
+        let name = ui.label("Your own");
+        let number = own_step(ui, &mut snap.step, unit).labelled_by(name.id);
+        if number.lost_focus() {
+            ui.close();
+        }
+    });
+    if snap.step != before {
+        snap.is_on = true;
+    }
 }
 
 /// A number to type or drag for a step that is not in the list.
@@ -220,11 +274,11 @@ fn is_pressed(ctx: &egui::Context, wanted: Key) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use egui::vec2;
+    use egui::{Shape, vec2};
 
     use super::*;
-    use crate::ui::owns_pointer;
     use crate::ui::test_support::{Screen, key_event};
+    use crate::ui::{owns_pointer, to_color};
 
     /// A toolbar on a screen of its own, in a view that suits the front plane.
     struct Rig {
@@ -258,6 +312,21 @@ mod tests {
             self.with(|screen, ui| screen.click(words, 0, ui));
         }
 
+        fn tap(&mut self, tool: Tool) {
+            let at = self.screen.widget(tool.id()).center();
+            self.with(|screen, ui| screen.click_at(at, ui));
+        }
+
+        /// Everything the tooltip says.
+        fn tip(&mut self, tool: Tool) -> Vec<String> {
+            let at = self.screen.widget(tool.id()).center();
+            self.with(|screen, ui| screen.hover(egui::pos2(9.0, 9.0), ui));
+            let before = self.screen.words.len();
+            self.with(|screen, ui| screen.hover(at, ui));
+            let words = self.screen.words.split_off(before);
+            words.into_iter().map(|(text, _)| text).collect()
+        }
+
         fn press(&mut self, key: Key) {
             self.with(|screen, ui| screen.press(key, ui));
         }
@@ -276,11 +345,10 @@ mod tests {
         ] {
             let mut rig = Rig::new();
             assert_eq!(rig.tools.locked_plane, None);
-            rig.click("Front plane");
+            rig.tap(Tool::Plane);
             assert!(rig.screen.shows("XY") && rig.screen.shows("YZ"));
             rig.click(words);
             assert_eq!(rig.tools.locked_plane, Some(plane));
-            assert!(rig.screen.shows(&format!("{words} plane")));
             assert!(!rig.screen.shows("Follow the view"), "the list stays open");
         }
     }
@@ -290,10 +358,9 @@ mod tests {
         let mut rig = Rig::new();
         rig.tools.locked_plane = Some(WorkPlane::YZ);
         rig.with(|screen, ui| screen.settle(ui));
-        rig.click("Side plane");
+        rig.tap(Tool::Plane);
         rig.click("Follow the view");
         assert_eq!(rig.tools.locked_plane, None);
-        assert!(rig.screen.shows("Front plane"));
     }
 
     #[test]
@@ -304,7 +371,7 @@ mod tests {
                 if use_key {
                     rig.press(LOCK_KEY);
                 } else {
-                    rig.click("Lock (L)");
+                    rig.tap(Tool::Lock);
                 }
             };
             switch(&mut rig);
@@ -315,10 +382,10 @@ mod tests {
     }
 
     #[test]
-    fn snapping_is_switched_by_its_box_or_its_key() {
+    fn snapping_is_switched_by_its_button_or_its_key() {
         let mut rig = Rig::new();
         assert!(rig.tools.snap.is_on);
-        rig.click("Snap (N)");
+        rig.tap(Tool::Snap);
         assert!(!rig.tools.snap.is_on);
         rig.press(SNAP_KEY);
         assert!(rig.tools.snap.is_on);
@@ -327,12 +394,12 @@ mod tests {
     #[test]
     fn a_step_is_chosen_from_the_list() {
         let mut rig = Rig::new();
-        rig.click("1 mm");
+        rig.tap(Tool::Step);
         rig.click("5 mm");
         assert_eq!(rig.tools.snap.step, Step::Preset(2));
         assert!(rig.screen.shows("5 mm") && !rig.screen.shows("10 mm"));
         let mut inches = Rig::in_unit(LengthUnit::Inch);
-        inches.click("1/16 in");
+        inches.tap(Tool::Step);
         inches.click("1/4 in");
         assert_eq!(inches.tools.snap.step, Step::Preset(2));
     }
@@ -341,19 +408,19 @@ mod tests {
     fn choosing_a_step_turns_snapping_back_on() {
         let mut rig = Rig::new();
         rig.press(SNAP_KEY);
-        rig.click("1 mm");
+        rig.tap(Tool::Step);
         rig.click("10 mm");
         assert!(rig.tools.snap.is_on);
     }
 
     #[test]
     fn a_step_can_be_typed() {
-        for (unit, preset, typed, expected) in [
-            (LengthUnit::Millimetre, "1 mm", "0.5", 0.5),
-            (LengthUnit::Inch, "1/16 in", "0.3", 7.62),
+        for (unit, typed, expected) in [
+            (LengthUnit::Millimetre, "0.5", 0.5),
+            (LengthUnit::Inch, "0.3", 7.62),
         ] {
             let mut rig = Rig::in_unit(unit);
-            rig.click(preset);
+            rig.tap(Tool::Step);
             let own = rig.screen.find("Your own", 0) + vec2(70.0, 0.0);
             rig.with(|screen, ui| screen.click_at(own, ui));
             assert!(owns_keyboard(&rig.screen.ctx), "1 must not mean the top");
@@ -377,7 +444,7 @@ mod tests {
     fn escape_or_an_unusable_number_keeps_the_step() {
         for (typed, finish) in [("7", Key::Escape), ("0", Key::Enter), ("x", Key::Enter)] {
             let mut rig = Rig::new();
-            rig.click("1 mm");
+            rig.tap(Tool::Step);
             let own = rig.screen.find("Your own", 0) + vec2(70.0, 0.0);
             rig.with(|screen, ui| screen.click_at(own, ui));
             rig.type_in(typed);
@@ -395,7 +462,7 @@ mod tests {
     #[test]
     fn clicking_away_keeps_what_was_typed() {
         let mut rig = Rig::new();
-        rig.click("1 mm");
+        rig.tap(Tool::Step);
         let own = rig.screen.find("Your own", 0) + vec2(70.0, 0.0);
         rig.with(|screen, ui| screen.click_at(own, ui));
         rig.type_in("7");
@@ -411,52 +478,109 @@ mod tests {
     #[test]
     fn an_open_list_keeps_the_pointer_from_the_viewport() {
         let mut rig = Rig::new();
-        rig.click("Front plane");
+        rig.tap(Tool::Plane);
         let row = rig.screen.find("Side", 0);
         assert!(owns_pointer(&rig.screen.ctx, row));
     }
 
     #[test]
-    fn planes_are_marked_with_the_colours_of_their_sheets() {
+    fn planes_are_pictured_in_the_colours_of_their_sheets() {
         let mut rig = Rig::new();
-        rig.click("Front plane");
+        rig.tap(Tool::Plane);
         // New panels and lists fade in.
         for _ in 0..5 {
             rig.with(|screen, ui| screen.settle(ui));
         }
-        for (words, plane) in [
-            ("Front plane", WorkPlane::XZ),
-            ("Floor", WorkPlane::XY),
-            ("Front", WorkPlane::XZ),
-            ("Side", WorkPlane::YZ),
+        let button = rig.screen.widget(Tool::Plane.id());
+        let row = |words| {
+            let at = rig.screen.find(words, 0);
+            Rect::from_center_size(at, vec2(150.0, 16.0))
+        };
+        for (place, plane) in [
+            (button, WorkPlane::XZ),
+            (row("Floor"), WorkPlane::XY),
+            (row("Front"), WorkPlane::XZ),
+            (row("Side"), WorkPlane::YZ),
         ] {
-            let (_, text) = rig
+            let colors: Vec<_> = rig
                 .screen
-                .words
+                .shapes
                 .iter()
-                .find(|(shown, _)| shown == words)
-                .unwrap();
-            let beside = rig.screen.circles.iter().find(|dot| {
-                let gap = text.left() - dot.center.x - dot.radius;
-                (1.0..12.0).contains(&gap) && (dot.center.y - text.center().y).abs() < 3.0
-            });
-            let color = beside.map(|dot| dot.fill);
-            assert_eq!(color, Some(to_color(plane.normal().color())), "{words}");
+                .filter_map(|shape| match shape {
+                    Shape::Circle(end) if place.contains(end.center) => Some(end.fill),
+                    _ => None,
+                })
+                .collect();
+            assert!(!colors.is_empty(), "{plane:?} has no picture");
+            let expected = to_color(plane.normal().color());
+            assert!(colors.iter().all(|&color| color == expected), "{plane:?}");
         }
     }
 
     #[test]
-    fn the_toolbar_fits_every_window() {
-        for width in [640.0, ONE_ROW_WIDTH - 1.0, ONE_ROW_WIDTH, 1280.0] {
+    fn a_tooltip_gives_the_name_the_key_and_the_state() {
+        let mut rig = Rig::new();
+        for (tool, name, key, state) in [
+            (Tool::Plane, "Work plane: Front", None, None),
+            (Tool::Lock, "Lock the plane", Some("L"), Some("Now off.")),
+            (Tool::Snap, "Snap", Some("N"), Some("Now on.")),
+            (Tool::Step, "Snap step", None, None),
+            (
+                Tool::StayAboveFloor,
+                "Stay above floor",
+                Some("G"),
+                Some("Now off."),
+            ),
+            (Tool::Sizes, "Show sizes", Some("M"), Some("Now on.")),
+        ] {
+            let tip = rig.tip(tool);
+            let says = |words: &str| tip.iter().any(|shown| shown == words);
+            assert!(says(name), "{tool:?}: {tip:?}");
+            assert!(key.is_none_or(says), "{tool:?}: {tip:?}");
+            assert_eq!(tip.len(), 2 + usize::from(key.is_some()), "{tip:?}");
+            let purpose = &tip[tip.len() - 1];
+            assert!(purpose.len() > 20 && state.is_none_or(|state| purpose.ends_with(state)));
+        }
+    }
+
+    #[test]
+    fn a_tooltip_waits_for_the_pointer_to_rest_and_makes_way_for_a_list() {
+        let mut rig = Rig::new();
+        let at = rig.screen.widget(Tool::Step.id()).center();
+        rig.with(|screen, ui| screen.frame(vec![Event::PointerMoved(at)], ui));
+        rig.with(|screen, ui| screen.settle(ui));
+        assert!(!rig.screen.shows("Snap step"), "too soon");
+        rig.tap(Tool::Step);
+        rig.with(|screen, ui| screen.hover(at, ui));
+        assert!(rig.screen.shows("Your own") && !rig.screen.shows("Snap step"));
+    }
+
+    #[test]
+    fn a_switch_looks_different_when_it_is_on() {
+        let mut rig = Rig::new();
+        let button = rig.screen.widget(Tool::Lock.id());
+        let look = |rig: &mut Rig| -> Vec<Shape> {
+            rig.with(|screen, ui| screen.settle(ui));
+            let shapes = rig.screen.shapes.iter();
+            let within = |shape: &&Shape| button.contains_rect(shape.visual_bounding_rect());
+            shapes.filter(within).cloned().collect()
+        };
+        let off = look(&mut rig);
+        rig.press(LOCK_KEY);
+        assert_ne!(look(&mut rig), off);
+    }
+
+    #[test]
+    fn the_toolbar_sits_on_the_bottom_edge_of_every_window() {
+        for size in [vec2(640.0, 400.0), vec2(1280.0, 800.0)] {
             let mut rig = Rig::in_unit(LengthUnit::Metre);
             rig.tools.snap.step = Step::Own(1234.567);
-            rig.screen.size = vec2(width, 400.0);
+            rig.screen.size = size;
             rig.with(|screen, ui| screen.settle(ui));
             let area = rig.screen.area(toolbar_id());
-            assert!(area.left() >= MARGIN, "{width}: {area:?}");
-            assert!((area.center().x - width / 2.0).abs() < 1.0);
-            let is_one_row = area.height() < 50.0;
-            assert_eq!(is_one_row, width >= ONE_ROW_WIDTH, "{width}: {area:?}");
+            assert_eq!(area.bottom(), size.y);
+            assert!(area.left() > 0.0 && area.height() < 60.0, "{area:?}");
+            assert!((area.center().x - size.x / 2.0).abs() < 1.0);
         }
     }
 

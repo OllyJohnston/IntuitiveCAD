@@ -16,11 +16,12 @@ use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::ui;
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::floor_tags::Space;
+use crate::ui::marker::Marker;
 use crate::ui::painter::EguiPainter;
 use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
-use crate::ui::{edge_numbers, floor_tags, marker, stats_readout, toolbar};
+use crate::ui::{edge_numbers, floor_tags, stats_readout, toolbar};
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
 use crate::viewport::floor_contact::FloorContact;
@@ -68,7 +69,7 @@ impl App {
         let Some(session) = &mut self.session else {
             return;
         };
-        match session.redraw() {
+        match session.redraw(event_loop) {
             Ok(NextRedraw::Immediately) => session.window.request_redraw(),
             Ok(NextRedraw::After(delay)) => {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + delay));
@@ -140,6 +141,7 @@ struct Session {
     /// One for each body, in the same order.
     contacts: Vec<FloorContact>,
     tools: Tools,
+    marker: Marker,
     /// The body being looked at close up, whose sizes are shown.
     focus: Option<usize>,
     workspace: Workspace,
@@ -200,6 +202,7 @@ impl Session {
                 .collect(),
             contacts,
             tools: Tools::default(),
+            marker: Marker::default(),
             focus: None,
             bodies,
             workspace,
@@ -216,7 +219,7 @@ impl Session {
             gpu,
             window,
         };
-        session.redraw()?;
+        session.redraw(event_loop)?;
         session.window.set_visible(true);
         Ok(session)
     }
@@ -262,7 +265,7 @@ impl Session {
         }
     }
 
-    fn redraw(&mut self) -> Result<NextRedraw, InitError> {
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> Result<NextRedraw, InitError> {
         let inner = self.window.inner_size();
         let max_dimension = self.gpu.max_texture_dimension();
         let Some(size) = TargetSize::new(inner.width, inner.height, max_dimension) else {
@@ -358,8 +361,8 @@ impl Session {
                 },
             );
             sizes.draw(ctx);
-            if let Some(point) = pointing.point() {
-                marker::show(ctx, camera, viewport, point);
+            if let Some((cursor, point)) = cursor.zip(pointing.point()) {
+                self.marker.show(ctx, camera, viewport, cursor, point);
             }
         });
         // Judged on the plane in use now, as choosing another must not move the view.
@@ -381,8 +384,11 @@ impl Session {
         if self.navigator.is_looking() {
             output.platform_output.cursor_icon = egui::CursorIcon::None;
         }
-        self.egui
-            .handle_platform_output(&self.window, std::mem::take(&mut output.platform_output));
+        self.egui.handle_platform_output_with_event_loop(
+            &self.window,
+            event_loop,
+            std::mem::take(&mut output.platform_output),
+        );
         let ui_delay = output
             .viewport_output
             .get(&egui::ViewportId::ROOT)

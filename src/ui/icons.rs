@@ -1,0 +1,243 @@
+//! Pictures for the toolbar's buttons, drawn on the spot so that they stay sharp at any scale.
+
+use std::f32::consts::TAU;
+
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2};
+
+use super::to_color;
+use crate::viewport::axes::{Axis, WorkPlane};
+
+/// Icons are drawn on a square this many units wide.
+const GRID: f32 = 24.0;
+const LINE_WIDTH: f32 = 1.8;
+const THIN_LINE_WIDTH: f32 = 1.2;
+/// How much of its colour a plane keeps between its lines.
+const PLANE_FILL: f32 = 0.45;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    /// A sheet as it stands, in its own colour.
+    Plane(WorkPlane),
+    OpenPadlock,
+    ClosedPadlock,
+    Magnet,
+    /// An eye over a line.
+    EyeAboveFloor,
+    Eye,
+    /// An arrow between two marks, as on a drawing.
+    Dimension,
+}
+
+impl Icon {
+    /// Draws the icon in a square. `accent` picks out a part of some icons.
+    pub fn paint(self, painter: &Painter, square: Rect, color: Color32, accent: Accent) {
+        let pen = Pen {
+            painter,
+            square,
+            color,
+        };
+        match self {
+            Self::Plane(plane) => pen.plane(plane),
+            Self::OpenPadlock => pen.padlock(17.0),
+            Self::ClosedPadlock => pen.padlock(12.0),
+            Self::Magnet => pen.magnet(accent.color(Axis::X, color)),
+            Self::EyeAboveFloor => {
+                pen.eye(7.5);
+                let floor = pen.colored(accent.color(Axis::Z, color));
+                floor.line(&[(2.5, 18.5), (21.5, 18.5)], 2.4);
+            }
+            Self::Eye => pen.eye(12.0),
+            Self::Dimension => pen.dimension(),
+        }
+    }
+}
+
+/// Whether parts of an icon are picked out in a colour of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Accent {
+    Colored,
+    Plain,
+}
+
+impl Accent {
+    fn color(self, axis: Axis, plain: Color32) -> Color32 {
+        match self {
+            Self::Colored => to_color(axis.color()),
+            Self::Plain => plain,
+        }
+    }
+}
+
+/// Draws in units of the icon's grid.
+#[derive(Clone, Copy)]
+struct Pen<'a> {
+    painter: &'a Painter,
+    square: Rect,
+    color: Color32,
+}
+
+impl Pen<'_> {
+    fn colored(self, color: Color32) -> Self {
+        Self { color, ..self }
+    }
+
+    fn unit(self) -> f32 {
+        self.square.width() / GRID
+    }
+
+    fn at(self, (x, y): (f32, f32)) -> Pos2 {
+        self.square.min + pos2(x, y).to_vec2() * self.unit()
+    }
+
+    /// A line with round ends.
+    fn line(self, points: &[(f32, f32)], width: f32) {
+        let points: Vec<_> = points.iter().map(|&point| self.at(point)).collect();
+        let width = width * self.unit();
+        for end in [points[0], points[points.len() - 1]] {
+            self.painter.circle_filled(end, width / 2.0, self.color);
+        }
+        self.painter
+            .add(Shape::line(points, Stroke::new(width, self.color)));
+    }
+
+    /// Part of an ellipse, from one share of a turn to another, clockwise from the right.
+    fn arc(self, center: (f32, f32), radius: (f32, f32), turns: [f32; 2], width: f32) {
+        const STEPS: u8 = 24;
+        let points: Vec<_> = (0..=STEPS)
+            .map(|step| {
+                let share = f32::from(step) / f32::from(STEPS);
+                let (sin, cos) = (egui::lerp(turns[0]..=turns[1], share) * TAU).sin_cos();
+                (center.0 + radius.0 * cos, center.1 + radius.1 * sin)
+            })
+            .collect();
+        self.line(&points, width);
+    }
+
+    fn dot(self, center: (f32, f32), radius: f32) {
+        self.painter
+            .circle_filled(self.at(center), radius * self.unit(), self.color);
+    }
+
+    fn plane(self, plane: WorkPlane) {
+        let corners = match plane {
+            WorkPlane::XY => [(2.0, 13.0), (12.0, 7.0), (22.0, 13.0), (12.0, 19.0)],
+            WorkPlane::XZ => [(5.0, 7.0), (19.0, 4.0), (19.0, 17.0), (5.0, 20.0)],
+            WorkPlane::YZ => [(6.0, 4.0), (18.0, 8.0), (18.0, 21.0), (6.0, 17.0)],
+        };
+        let pen = self.colored(to_color(plane.normal().color()));
+        self.painter.add(Shape::convex_polygon(
+            corners.map(|corner| pen.at(corner)).to_vec(),
+            pen.color.gamma_multiply(PLANE_FILL),
+            Stroke::new(1.4 * pen.unit(), pen.color),
+        ));
+        let halfway = |a: usize, b: usize| {
+            let ((ax, ay), (bx, by)) = (corners[a], corners[b]);
+            ((ax + bx) / 2.0, (ay + by) / 2.0)
+        };
+        pen.line(&[halfway(0, 1), halfway(2, 3)], THIN_LINE_WIDTH);
+        pen.line(&[halfway(1, 2), halfway(3, 0)], THIN_LINE_WIDTH);
+    }
+
+    /// A padlock whose shackle is centred on `middle`, which is off to one side when it is open.
+    fn padlock(self, middle: f32) {
+        let body = Rect::from_min_max(self.at((5.0, 11.0)), self.at((19.0, 21.0)));
+        self.painter
+            .rect_filled(body, 1.5 * self.unit(), self.color);
+        let radius = 3.8;
+        self.arc((middle, 7.5), (radius, radius), [0.5, 1.0], 2.0);
+        self.line(&[(middle - radius, 7.5), (middle - radius, 11.0)], 2.0);
+        if middle == 12.0 {
+            self.line(&[(middle + radius, 7.5), (middle + radius, 11.0)], 2.0);
+        }
+        self.colored(Color32::BLACK).dot((12.0, 16.0), 1.7);
+    }
+
+    fn magnet(self, tips: Color32) {
+        self.arc((12.0, 12.5), (5.9, 5.9), [0.0, 0.5], 4.2);
+        for x in [6.1, 17.9] {
+            self.line(&[(x, 12.5), (x, 9.0)], 4.2);
+            self.colored(tips).line(&[(x, 4.5), (x, 5.5)], 4.2);
+        }
+    }
+
+    fn eye(self, middle: f32) {
+        // Two shallow curves that meet at the corners.
+        for side in [-1.0, 1.0] {
+            self.arc((12.0, middle), (9.0, side * 5.0), [0.5, 1.0], LINE_WIDTH);
+        }
+        self.dot((12.0, middle), 2.3);
+    }
+
+    fn dimension(self) {
+        for x in [3.0, 21.0] {
+            self.line(&[(x, 5.0), (x, 19.0)], LINE_WIDTH);
+        }
+        self.line(&[(5.5, 12.0), (18.5, 12.0)], LINE_WIDTH);
+        self.line(&[(8.5, 9.0), (5.5, 12.0), (8.5, 15.0)], LINE_WIDTH);
+        self.line(&[(15.5, 9.0), (18.5, 12.0), (15.5, 15.0)], LINE_WIDTH);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{RawInput, vec2};
+
+    use super::*;
+
+    const ALL: [Icon; 9] = [
+        Icon::Plane(WorkPlane::XY),
+        Icon::Plane(WorkPlane::XZ),
+        Icon::Plane(WorkPlane::YZ),
+        Icon::OpenPadlock,
+        Icon::ClosedPadlock,
+        Icon::Magnet,
+        Icon::EyeAboveFloor,
+        Icon::Eye,
+        Icon::Dimension,
+    ];
+
+    fn shapes(icon: Icon, square: Rect, accent: Accent) -> Vec<Shape> {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_pass(RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::background());
+            icon.paint(&painter, square, Color32::WHITE, accent);
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .into_iter()
+            .map(|clipped| clipped.shape)
+            .collect()
+    }
+
+    #[test]
+    fn every_icon_fills_its_square_without_spilling_out() {
+        for size in [18.0, 22.0, 40.0] {
+            let square = Rect::from_min_size(pos2(10.0, 20.0), vec2(size, size));
+            for icon in ALL {
+                let drawn = shapes(icon, square, Accent::Colored)
+                    .iter()
+                    .map(Shape::visual_bounding_rect)
+                    .reduce(Rect::union)
+                    .expect("something is drawn");
+                assert!(
+                    square.expand(0.5).contains_rect(drawn),
+                    "{icon:?}: {drawn:?}"
+                );
+                assert!(drawn.width() > size * 0.55, "{icon:?} is narrow: {drawn:?}");
+                assert!(drawn.height() > size * 0.4, "{icon:?} is flat: {drawn:?}");
+                let shift = (drawn.center() - square.center()).length();
+                assert!(shift < size * 0.12, "{icon:?} is off centre by {shift}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_two_icons_look_the_same() {
+        let square = Rect::from_min_size(Pos2::ZERO, vec2(22.0, 22.0));
+        let drawn = ALL.map(|icon| shapes(icon, square, Accent::Plain));
+        for (index, shapes) in drawn.iter().enumerate() {
+            assert!(!drawn[..index].contains(shapes), "{:?}", ALL[index]);
+        }
+    }
+}

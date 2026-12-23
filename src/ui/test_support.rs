@@ -1,6 +1,5 @@
 //! Works panels in tests by finding the words on them.
 
-use egui::epaint::CircleShape;
 use egui::{Context, Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
 
 pub struct Screen {
@@ -8,8 +7,8 @@ pub struct Screen {
     pub size: Vec2,
     /// Everything written on the last frame, and where.
     pub words: Vec<(String, Rect)>,
-    /// Every circle drawn on the last frame.
-    pub circles: Vec<CircleShape>,
+    /// Everything else drawn on the last frame.
+    pub shapes: Vec<Shape>,
 }
 
 impl Screen {
@@ -18,7 +17,7 @@ impl Screen {
             ctx: Context::default(),
             size,
             words: Vec::new(),
-            circles: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -31,15 +30,14 @@ impl Screen {
         let mut output = self.ctx.run_pass(input, |ctx| ui(ctx));
         output.textures_delta.clear();
         self.words.clear();
-        self.circles.clear();
+        self.shapes.clear();
         for clipped in output.shapes {
             match clipped.shape {
                 Shape::Text(text) => {
                     let words = text.galley.text().to_owned();
                     self.words.push((words, text.visual_bounding_rect()));
                 }
-                Shape::Circle(circle) => self.circles.push(circle),
-                _ => {}
+                shape => self.shapes.push(shape),
             }
         }
     }
@@ -55,6 +53,11 @@ impl Screen {
         self.ctx
             .memory(|memory| memory.area_rect(id))
             .expect("shown")
+    }
+
+    /// Where a widget with an id of its own is.
+    pub fn widget(&self, id: egui::Id) -> Rect {
+        self.ctx.read_response(id).expect("shown").rect
     }
 
     pub fn shows(&self, words: &str) -> bool {
@@ -85,6 +88,14 @@ impl Screen {
 
     pub fn click(&mut self, words: &str, index: usize, ui: &mut dyn FnMut(&Context)) {
         self.click_at(self.find(words, index), ui);
+    }
+
+    /// Holds the pointer over something for long enough to be told about it.
+    pub fn hover(&mut self, at: Pos2, ui: &mut dyn FnMut(&Context)) {
+        self.frame(vec![Event::PointerMoved(at)], ui);
+        for _ in 0..60 {
+            self.frame(vec![], ui);
+        }
     }
 
     pub fn press(&mut self, key: Key, ui: &mut dyn FnMut(&Context)) {

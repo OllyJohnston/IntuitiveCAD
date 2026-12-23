@@ -6,10 +6,12 @@ use std::sync::Arc;
 use egui::{Color32, FontId, Galley, LayerId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use glam::{DVec2, DVec3};
 
+use super::floor_tags::description;
 use super::{BACKDROP, is_under_panel, to_color};
 use crate::units::LengthUnit;
 use crate::viewport::box_edges::Edge;
 use crate::viewport::camera::Camera;
+use crate::viewport::floor_contact::{Standing, drops};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::is_in_sight;
 
@@ -73,6 +75,9 @@ struct Measure {
     length: f64,
     text: String,
     lines: Vec<Line>,
+    /// Whether this is the empty space beneath a part, whose label is best at the foot of the line,
+    /// leaving what is behind in view.
+    is_gap: bool,
 }
 
 impl SizeLabels {
@@ -87,11 +92,31 @@ impl SizeLabels {
         unit: LengthUnit,
         room: Rect,
     ) -> Self {
+        let gaps = gaps(camera, viewport, bodies, measured, unit);
+        let sizes = measures(camera, viewport, bodies, measured, unit);
+        let placed = Self::fit(ctx, sizes.iter().chain(&gaps), room);
+        let has_room = |gap: &Measure| {
+            let mut texts = placed.sizes.iter().map(|size| size.text.text());
+            texts.any(|text| text == gap.text)
+        };
+        if gaps.iter().all(has_room) {
+            return placed;
+        }
+        // Rather a size less than a gap that nothing tells of.
+        Self::fit(ctx, gaps.iter().chain(&sizes), room)
+    }
+
+    /// Finds room for as many as possible, those that come first having the first choice.
+    fn fit<'a>(
+        ctx: &egui::Context,
+        measures: impl Iterator<Item = &'a Measure>,
+        room: Rect,
+    ) -> Self {
         let painter = ctx.layer_painter(LayerId::background());
         let mut placed = Self::default();
-        for measure in measures(camera, viewport, bodies, measured, unit) {
+        for measure in measures {
             let font = FontId::proportional(TEXT_SIZE);
-            let text = painter.layout_no_wrap(measure.text, font, TEXT_COLOR);
+            let text = painter.layout_no_wrap(measure.text.clone(), font, TEXT_COLOR);
             let size = text.size() + 2.0 * PADDING;
             let is_free = |label: &Rect| {
                 room.contains_rect(*label)
@@ -106,12 +131,20 @@ impl SizeLabels {
                         && size.line.gap_to(line) < REPEAT_GAP
                 })
             };
+            let is_covered = |line: &Line| {
+                let mut labels = placed.sizes.iter().map(|size| size.label);
+                labels.any(|label| line.space().any(|part| part.intersects(label)))
+            };
             let found = measure
                 .lines
-                .into_iter()
+                .iter()
                 .map(|line| line.scaled(1.0 / ctx.pixels_per_point()))
-                .filter(|line| !is_repeat(line))
-                .find_map(|line| line.places(size).find(is_free).map(|label| (line, label)));
+                .filter(|line| !is_repeat(line) && !(measure.is_gap && is_covered(line)))
+                .find_map(|line| {
+                    let around_end = measure.is_gap.then(|| line.around_end(size));
+                    let mut places = around_end.into_iter().flatten().chain(line.places(size));
+                    places.find(is_free).map(|label| (line, label))
+                });
             if let Some((line, label)) = found {
                 placed.taken.push(label);
                 placed.taken.extend(line.space());
@@ -140,6 +173,49 @@ impl SizeLabels {
             painter.galley(size.label.min + PADDING, size.text, TEXT_COLOR);
         }
     }
+}
+
+/// How far above the floor each raised part of a body is.
+fn gaps(
+    camera: &Camera,
+    viewport: DVec2,
+    bodies: &[Mesh],
+    measured: usize,
+    unit: LengthUnit,
+) -> Vec<Measure> {
+    let mut gaps: Vec<Measure> = Vec::new();
+    for ends in drops(&bodies[measured]) {
+        // Seen from every side, as there is nothing beside it.
+        let towards_eye = -camera.sight_to((ends[0] + ends[1]) / 2.0).normalize();
+        let edge = Edge {
+            ends,
+            faces: [towards_eye; 2],
+        };
+        let Some(line) = line_along(camera, viewport, &edge, bodies) else {
+            continue;
+        };
+        let height = ends[0].z;
+        let same = |gap: &&mut Measure| (gap.height - height).abs() < LEVEL_TOLERANCE;
+        match gaps.iter_mut().find(same) {
+            Some(gap) => gap.lines.push(line),
+            None => {
+                let standing = Standing::Above(height);
+                gaps.push(Measure {
+                    direction: edge.direction(),
+                    color: to_color(standing.color()),
+                    height,
+                    length: edge.length(),
+                    text: description(standing, unit),
+                    lines: vec![line],
+                    is_gap: true,
+                });
+            }
+        }
+    }
+    for gap in &mut gaps {
+        gap.lines.sort_by(Line::compare);
+    }
+    gaps
 }
 
 /// Every size to show, new ones before repeats and longest first, each with the best edge to show
@@ -183,6 +259,7 @@ fn measures(
                 length: edge.length(),
                 text,
                 lines: vec![line],
+                is_gap: false,
             }),
         }
     }
@@ -364,6 +441,18 @@ impl Line {
             .map(move |center| Rect::from_center_size(center, size))
     }
 
+    /// Where a label of the given size could go around the second end, best first: past it, or to
+    /// either side.
+    fn around_end(&self, size: Vec2) -> impl Iterator<Item = Rect> + use<> {
+        let [from, to] = self.measure();
+        let along = (to - from).normalized();
+        let sides = [along, along.rot90(), -along.rot90()];
+        sides.into_iter().map(move |side| {
+            let reach = side.abs().dot(size) / 2.0;
+            Rect::from_center_size(to + side * (GAP + TICK_HALF_LENGTH + reach), size)
+        })
+    }
+
     fn draw(&self, painter: &Painter, color: Color32) {
         let [from, to] = self.measure();
         let tick = (to - from).normalized().rot90() * TICK_HALF_LENGTH;
@@ -409,6 +498,9 @@ mod tests {
     const MIDDLE: DVec3 = DVec3::new(125.0, 80.0, 15.0);
     /// Of the first body in the scene, which is made of two parts.
     const JOINED_MIDDLE: DVec3 = DVec3::new(0.0, 0.0, 25.0);
+
+    /// What is said of the part of that body that is held up by the other.
+    const GAP_BENEATH: &str = "10 mm above floor";
 
     #[derive(Default)]
     struct Shown {
@@ -543,6 +635,9 @@ mod tests {
                 let shown = in_mm(&camera, &bodies);
                 assert!(shown.lines.len() >= 4, "from {bearing}°, {height}° up");
                 for (text, line) in shown.lines {
+                    if text == GAP_BENEATH {
+                        continue;
+                    }
                     assert!(
                         is_true_of(&camera, &bodies[0], &text, line),
                         "{text} from {bearing}°, {height}° up"
@@ -550,6 +645,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_part_that_sticks_out_above_the_floor_says_how_far_up_it_is() {
+        // Alone, as the blocks around it stand in front from some sides.
+        let bodies = &test_scene::bodies()[..1];
+        for height in [10, 25, 40] {
+            // Round either end that sticks out, as far as they can be seen past the wide part.
+            for bearing in (-150..=-30).step_by(10).chain((30..=150).step_by(10)) {
+                let camera = around(JOINED_MIDDLE, bearing.into(), height.into(), 130.0);
+                let shown = in_mm(&camera, bodies);
+                let gaps: Vec<_> = shown
+                    .lines
+                    .iter()
+                    .filter(|(text, _)| text.contains("floor"))
+                    .collect();
+                let place = format!("{bearing}°, {height}° up");
+                assert_eq!(gaps.len(), 1, "from {place}: {:?}", shown.words());
+                let (text, line) = gaps[0];
+                assert_eq!(text, GAP_BENEATH);
+                let is_a_drop = drops(&bodies[0]).into_iter().any(|ends| {
+                    ends.into_iter().zip(line).all(|(end, shown)| {
+                        let at = camera.pixel_of(end, VIEWPORT).unwrap().as_vec2();
+                        shown.distance(Pos2::new(at.x, at.y)) < 1.0
+                    })
+                });
+                assert!(is_a_drop, "from {place}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn saying_how_far_up_a_part_is_costs_at_most_a_repeat_of_a_size_and_only_close_to() {
+        let bodies = &test_scene::bodies()[..1];
+        let plain = |camera: &Camera| {
+            let ctx = egui::Context::default();
+            let mut words = Vec::new();
+            for _ in 0..2 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_pass(input, |ctx| {
+                    let sizes = measures(camera, VIEWPORT, bodies, 0, LengthUnit::Millimetre);
+                    let sizes = SizeLabels::fit(ctx, sizes.iter(), room(ctx)).sizes;
+                    words = sizes
+                        .iter()
+                        .map(|size| size.text.text().to_owned())
+                        .collect();
+                });
+                output.textures_delta.clear();
+            }
+            words.sort_unstable();
+            words
+        };
+        for (distance, is_close) in [(110.0, true), (130.0, false), (150.0, false)] {
+            for height in [10, 20, 30] {
+                for bearing in (-150..=150).step_by(20) {
+                    let camera = around(JOINED_MIDDLE, bearing.into(), height.into(), distance);
+                    let shown = in_mm(&camera, bodies);
+                    let mut words = shown.words();
+                    words.retain(|text| *text != GAP_BENEATH);
+                    let mut expected = plain(&camera);
+                    if is_close {
+                        words.dedup();
+                        expected.dedup();
+                    }
+                    assert_eq!(words, expected, "{bearing}°, {height}° up, {distance} mm");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_wholly_above_the_floor_leaves_its_gap_to_its_tag() {
+        let camera = around(JOINED_MIDDLE, -60.0, 15.0, 130.0);
+        let upright = body([Vec3::new(-10.0, -40.0, 10.0), Vec3::new(10.0, 40.0, 50.0)]);
+        let shown = in_mm(&camera, &[upright]);
+        assert!(!shown.words().contains(&GAP_BENEATH));
     }
 
     #[test]

@@ -3,12 +3,14 @@
 pub mod compass;
 pub mod edge_numbers;
 pub mod floor_tags;
+mod icons;
 pub mod marker;
 pub mod painter;
 pub mod size_labels;
 pub mod stats_readout;
 #[cfg(test)]
 mod test_support;
+mod tool_button;
 pub mod toolbar;
 pub mod workspace_panel;
 
@@ -65,7 +67,7 @@ fn is_under_panel(ctx: &egui::Context, rect: egui::Rect) -> bool {
 
 /// Whether key presses belong to a panel rather than the viewport.
 ///
-/// Only typing counts: a focused checkbox must not silence the viewport's keys.
+/// Only typing counts: a focused button must not silence the viewport's keys.
 pub fn owns_keyboard(ctx: &egui::Context) -> bool {
     ctx.text_edit_focused()
 }
@@ -74,6 +76,8 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
 mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
+    use super::test_support::Screen;
+    use super::tool_button::Tool;
     use super::toolbar::Tools;
     use super::*;
     use crate::snap::Snap;
@@ -84,8 +88,6 @@ mod tests {
     use crate::workspace::Workspace;
 
     const SCREEN: Vec2 = Vec2::new(800.0, 600.0);
-    /// On the toolbar's checkbox for staying above the floor.
-    const ON_PANEL: Pos2 = Pos2::new(560.0, 570.0);
     const ON_VIEWPORT: Pos2 = Pos2::new(600.0, 400.0);
 
     fn input(events: Vec<Event>) -> RawInput {
@@ -98,6 +100,13 @@ mod tests {
 
     fn show_tools(ctx: &egui::Context, tools: &mut Tools) {
         toolbar::show(ctx, tools, WorkPlane::XY, LengthUnit::Millimetre);
+    }
+
+    /// On the toolbar's button for staying above the floor.
+    fn on_panel() -> Pos2 {
+        let mut screen = Screen::new(SCREEN);
+        screen.settle(&mut show_panel);
+        screen.widget(Tool::StayAboveFloor.id()).center()
     }
 
     fn show_panel(ctx: &egui::Context) {
@@ -128,14 +137,14 @@ mod tests {
 
     #[test]
     fn panel_owns_the_pointer_only_while_it_is_over_the_panel() {
-        assert!(owns_pointer(&context(ON_PANEL, false), ON_PANEL));
+        assert!(owns_pointer(&context(on_panel(), false), on_panel()));
         assert!(!owns_pointer(&context(ON_VIEWPORT, false), ON_VIEWPORT));
     }
 
     #[test]
     fn a_pointer_that_moved_since_the_last_frame_is_judged_where_it_is_now() {
-        assert!(owns_pointer(&context(ON_VIEWPORT, false), ON_PANEL));
-        assert!(!owns_pointer(&context(ON_PANEL, false), ON_VIEWPORT));
+        assert!(owns_pointer(&context(ON_VIEWPORT, false), on_panel()));
+        assert!(!owns_pointer(&context(on_panel(), false), ON_VIEWPORT));
     }
 
     #[test]
@@ -162,7 +171,7 @@ mod tests {
         let before = pointing_after(vec![], on_sheet);
         assert_eq!(before, Pointing::Elsewhere, "before it first arrives");
         assert!(pointing_after(moved(on_sheet), on_sheet).point().is_some());
-        let over_panel = pointing_after(moved(ON_PANEL), ON_PANEL);
+        let over_panel = pointing_after(moved(on_panel()), on_panel());
         assert_eq!(over_panel, Pointing::Elsewhere);
         assert!(pointing_after(moved(on_sheet), on_sheet).point().is_some());
         let left = pointing_after(vec![Event::PointerGone], on_sheet);
@@ -171,7 +180,7 @@ mod tests {
 
     #[test]
     fn a_second_button_on_the_panel_still_belongs_to_it() {
-        assert!(owns_pointer(&context(ON_PANEL, true), ON_PANEL));
+        assert!(owns_pointer(&context(on_panel(), true), on_panel()));
     }
 
     fn run(ctx: &egui::Context, events: Vec<Event>, mut ui: impl FnMut(&egui::Context)) {
@@ -182,7 +191,7 @@ mod tests {
 
     fn click(pressed: bool) -> Event {
         Event::PointerButton {
-            pos: ON_PANEL,
+            pos: on_panel(),
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
@@ -190,12 +199,12 @@ mod tests {
     }
 
     #[test]
-    fn using_the_checkbox_leaves_view_keys_with_the_viewport() {
+    fn using_a_switch_leaves_view_keys_with_the_viewport() {
         let ctx = egui::Context::default();
         let mut tools = Tools::default();
         for events in [
             vec![],
-            vec![Event::PointerMoved(ON_PANEL)],
+            vec![Event::PointerMoved(on_panel())],
             vec![click(true)],
             vec![click(false)],
             vec![],
@@ -204,12 +213,12 @@ mod tests {
                 show_tools(ctx, &mut tools);
             });
         }
-        assert!(tools.stay_above_floor, "the click missed the checkbox");
+        assert!(tools.stay_above_floor, "the click missed the button");
         assert!(!owns_keyboard(&ctx));
     }
 
     #[test]
-    fn tabbing_to_the_checkbox_leaves_view_keys_with_the_viewport() {
+    fn tabbing_to_a_tool_leaves_view_keys_with_the_viewport() {
         let ctx = egui::Context::default();
         let tab = Event::Key {
             key: egui::Key::Tab,

@@ -1,14 +1,20 @@
 //! Works out exactly how a body stands on the floor (Z = 0), so that nobody has to look underneath.
 
 use std::collections::BTreeMap;
+use std::slice;
 
 use glam::{DVec2, DVec3};
 
+use super::box_edges::Edge;
 use super::mesh::Mesh;
+use super::picking::{Ray, is_in_sight};
 
 /// Nearer the floor than this many millimetres is touching it: finer than single precision can
 /// place a vertex a metre away, and far finer than anything can be made.
 const TOLERANCE: f64 = 1e-5;
+
+/// How far from an edge, in millimetres, to look past it.
+const CLEARANCE: f64 = 1e-3;
 
 /// Where a body's lowest point is, in millimetres from the floor.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +74,44 @@ impl FloorContact {
     }
 }
 
+/// Lines straight down to the floor from the ends of a body's raised undersides, wherever nothing is
+/// in the way. The lowest part of the body has none, as its standing already says where that is.
+pub fn drops(body: &Mesh) -> Vec<[DVec3; 2]> {
+    let heights = body.triangles().flatten().map(|corner| corner.z);
+    let lowest = heights.fold(f64::INFINITY, f64::min);
+    body.edges
+        .iter()
+        .filter(|edge| is_beneath(edge))
+        .flat_map(|edge| {
+            let [from, to] = edge.ends;
+            let along = edge.direction() * CLEARANCE;
+            [(from, from + along), (to, to - along)]
+        })
+        .filter(|(end, _)| end.z > TOLERANCE && !is_level(*end, lowest))
+        // Clear of any part that the edge runs into.
+        .filter(|(_, clear)| {
+            let down = Ray {
+                origin: clear - DVec3::Z * CLEARANCE,
+                direction: -DVec3::Z,
+            };
+            is_in_sight(down, clear.with_z(0.0), slice::from_ref(body), 0.0)
+        })
+        .map(|(end, _)| [end, end.with_z(0.0)])
+        .collect()
+}
+
+/// Whether the body lies wholly above a level edge, at least close to it.
+fn is_beneath(edge: &Edge) -> bool {
+    let along = edge.direction();
+    let [a, b] = edge.faces;
+    // Straight down lies between the ways that the two faces look.
+    let between = a.cross(b).dot(along);
+    let is_between = |part: f64| part / between >= -TOLERANCE;
+    is_level(edge.ends[0], edge.ends[1].z)
+        && is_between(DVec3::NEG_Z.cross(b).dot(along))
+        && is_between(a.cross(DVec3::NEG_Z).dot(along))
+}
+
 fn is_level(point: DVec3, height: f64) -> bool {
     (point.z - height).abs() <= TOLERANCE
 }
@@ -124,6 +168,7 @@ fn outermost(points: &[DVec3]) -> Vec<DVec3> {
 mod tests {
     use glam::Vec3;
 
+    use super::super::test_scene;
     use super::*;
 
     fn block(bottom: f32, top: f32) -> Mesh {
@@ -258,6 +303,70 @@ mod tests {
         corners.sort_by(|a, b| (a.x, a.y).partial_cmp(&(b.x, b.y)).unwrap());
         let expected = [(-10.0, -20.0), (-10.0, 20.0), (10.0, -20.0), (10.0, 20.0)];
         assert_eq!(corners, expected.map(|(x, y)| DVec3::new(x, y, 7.0)));
+    }
+
+    /// Where the drops start, in order.
+    fn drops_from(mesh: &Mesh) -> Vec<[f64; 3]> {
+        let mut starts = Vec::new();
+        for [from, to] in drops(mesh) {
+            assert_eq!(to, from.with_z(0.0));
+            starts.push(from.to_array());
+        }
+        starts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        starts.dedup();
+        starts
+    }
+
+    #[test]
+    fn a_part_held_up_by_another_drops_to_the_floor_where_it_sticks_out() {
+        let joined = &test_scene::bodies()[0];
+        let expected = [
+            [-10.0, -40.0, 10.0],
+            [-10.0, -25.0, 10.0],
+            [-10.0, 25.0, 10.0],
+            [-10.0, 40.0, 10.0],
+            [10.0, -40.0, 10.0],
+            [10.0, -25.0, 10.0],
+            [10.0, 25.0, 10.0],
+            [10.0, 40.0, 10.0],
+        ];
+        assert_eq!(drops_from(joined), expected);
+    }
+
+    #[test]
+    fn a_plain_body_has_no_drops_however_it_stands() {
+        for bottom in [-5.0, 0.0, 12.0] {
+            assert!(drops_from(&block(bottom, 30.0)).is_empty(), "{bottom}");
+        }
+        assert!(drops_from(&test_scene::bodies()[4]).is_empty());
+        assert!(drops_from(&Mesh::default()).is_empty());
+    }
+
+    #[test]
+    fn nothing_drops_through_a_part_beneath() {
+        // A wide shelf low down, and a narrow one straight above it.
+        let mut mesh = block(0.0, 5.0);
+        mesh.push_box(
+            Vec3::new(-5.0, -5.0, 20.0),
+            Vec3::new(5.0, 5.0, 30.0),
+            Vec3::ONE,
+        );
+        assert!(drops_from(&mesh).is_empty());
+    }
+
+    #[test]
+    fn a_part_resting_on_its_edge_drops_from_that_edge_alone() {
+        let mut mesh = block(0.0, 5.0);
+        let (left, right) = (DVec3::new(50.0, 0.0, 8.0), DVec3::new(70.0, 0.0, 8.0));
+        let up = |y: f64| DVec3::new(0.0, y, 6.0);
+        let slope = |y: f64| DVec3::new(0.0, y, -1.0).normalize();
+        let edge = |ends, faces| Edge { ends, faces };
+        mesh.edges.extend([
+            edge([left, right], [slope(1.0), slope(-1.0)]),
+            edge([left + up(6.0), right + up(6.0)], [slope(1.0), DVec3::Z]),
+            edge([left + up(-6.0), right + up(-6.0)], [slope(-1.0), DVec3::Z]),
+        ]);
+        assert_eq!(drops_from(&mesh), [left.to_array(), right.to_array()]);
     }
 
     #[test]

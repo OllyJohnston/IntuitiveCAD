@@ -89,6 +89,8 @@ pub fn attach(window: Arc<Window>, size: TargetSize) -> Result<(Gpu, WindowSurfa
     config.format = config.format.remove_srgb_suffix();
     config.view_formats = vec![config.format.add_srgb_suffix()];
     config.present_mode = wgpu::PresentMode::Fifo;
+    // Frames take little of the time between refreshes, so none need queue to keep the pace.
+    config.desired_maximum_frame_latency = 1;
     surface.configure(&gpu.device, &config);
 
     let surface = WindowSurface {
