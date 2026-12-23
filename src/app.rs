@@ -14,9 +14,13 @@ use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::ui;
+use crate::ui::compass::{self, ViewStatus};
+use crate::ui::floor_tags;
 use crate::ui::painter::EguiPainter;
 use crate::ui::view_panel::{FloorView, ViewPanel};
 use crate::viewport::camera::Camera;
+use crate::viewport::floor_contact::FloorContact;
+use crate::viewport::guides::{BuildVolume, Guides, visible_plane, visible_spacing};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::Navigator;
 use crate::viewport::renderer::{GpuMesh, SceneRenderer};
@@ -126,6 +130,8 @@ struct Session {
     scene: SceneRenderer,
     bodies: Vec<Mesh>,
     meshes: Vec<GpuMesh>,
+    contacts: Vec<FloorContact>,
+    volume: BuildVolume,
     navigator: Navigator,
     pointer_locked: bool,
     egui: egui_winit::State,
@@ -167,7 +173,8 @@ impl Session {
             window.theme(),
             Some(gpu.max_texture_dimension() as usize),
         );
-        let bodies = vec![test_scene::mesh()];
+        let bodies = test_scene::bodies();
+        let volume = BuildVolume::default();
         let mut session = Self {
             targets: RenderTargets::new(&gpu.device, size, surface.scene_format()),
             scene: SceneRenderer::new(&gpu.device, surface.scene_format()),
@@ -175,8 +182,10 @@ impl Session {
                 .iter()
                 .map(|body| GpuMesh::upload(&gpu.device, body))
                 .collect(),
+            contacts: bodies.iter().filter_map(FloorContact::of).collect(),
             bodies,
-            navigator: Navigator::new(Camera::default(), size.as_dvec2()),
+            volume,
+            navigator: Navigator::new(Camera::framing(volume.min(), volume.max()), size.as_dvec2()),
             pointer_locked: false,
             painter: EguiPainter::new(&gpu.device, surface.overlay_format()),
             panel: ViewPanel { show_stats },
@@ -266,10 +275,25 @@ impl Session {
             locked: camera.is_floor_locked(),
             beneath: camera.is_beneath_floor(),
         };
+        let status = ViewStatus {
+            orientation: camera.orientation(),
+            plane: visible_plane(camera),
+            view: camera.standard_view(),
+            projection: camera.projection(),
+            beneath_floor: camera.is_beneath_floor(),
+            build_volume: self.volume.size,
+            grid_spacing: visible_spacing(camera, size.as_dvec2()),
+        };
         let mut lock_floor = floor.locked;
+        let mut chosen_view = None;
         let mut output = ctx.run_pass(input, |ctx| {
             lock_floor = self.panel.show(ctx, summary, floor);
+            chosen_view = compass::show(ctx, status);
+            floor_tags::show(ctx, camera, size.as_dvec2(), &self.contacts);
         });
+        if let Some(view) = chosen_view {
+            self.navigator.show(view, &self.bodies);
+        }
         if lock_floor != floor.locked {
             self.navigator.lock_floor(lock_floor, &self.bodies);
         }
@@ -292,8 +316,20 @@ impl Session {
             &self.gpu.queue,
             self.navigator.camera().view_projection(size.as_dvec2()),
         );
-        self.scene
-            .draw(&mut encoder, &self.targets, &scene_view, &self.meshes);
+        let guides = Guides::new(
+            self.navigator.camera(),
+            size.as_dvec2(),
+            self.volume,
+            &self.contacts,
+        );
+        self.scene.draw(
+            &self.gpu.queue,
+            &mut encoder,
+            &self.targets,
+            &scene_view,
+            &self.meshes,
+            &guides,
+        );
         let overlay_view = frame.texture.create_view(&Default::default());
         self.painter
             .paint(&self.gpu, &mut encoder, &overlay_view, size, &ctx, output);

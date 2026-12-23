@@ -3,6 +3,8 @@
 use glam::Mat4;
 use wgpu::util::DeviceExt;
 
+use super::guide_renderer::GuideRenderer;
+use super::guides::Guides;
 use super::mesh::{Mesh, Vertex};
 use super::targets::{DEPTH_FORMAT, RenderTargets, SAMPLE_COUNT};
 
@@ -53,6 +55,7 @@ pub struct SceneRenderer {
     pipeline: wgpu::RenderPipeline,
     view_projection: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    guides: GuideRenderer,
 }
 
 impl SceneRenderer {
@@ -77,6 +80,7 @@ impl SceneRenderer {
             pipeline,
             view_projection,
             bind_group,
+            guides: GuideRenderer::new(device, color_format),
         }
     }
 
@@ -88,13 +92,15 @@ impl SceneRenderer {
         );
     }
 
-    /// Clears the targets, draws every mesh, and resolves the result into `resolve_to`.
+    /// Clears the targets, draws every mesh and then the guides over them, and resolves the result into `resolve_to`.
     pub fn draw(
-        &self,
+        &mut self,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         targets: &RenderTargets,
         resolve_to: &wgpu::TextureView,
         meshes: &[GpuMesh],
+        guides: &Guides,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("scene"),
@@ -124,6 +130,7 @@ impl SceneRenderer {
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..mesh.index_count, 0, 0..1);
         }
+        self.guides.draw(queue, &mut pass, guides);
     }
 }
 
@@ -168,6 +175,91 @@ fn create_pipeline(
 }
 
 #[cfg(test)]
+pub mod test_support {
+    use glam::DVec2;
+
+    use super::super::targets::TargetSize;
+    use super::*;
+    use crate::gpu::Gpu;
+    use crate::gpu::test_support::{read_pixels, resolve_texture};
+
+    pub struct Image {
+        pixels: Vec<[u8; 4]>,
+        width: i32,
+        height: i32,
+        background: [i32; 3],
+    }
+
+    impl Image {
+        pub fn rgb(&self, x: i32, y: i32) -> [i32; 3] {
+            let (x, y) = (x.clamp(0, self.width - 1), y.clamp(0, self.height - 1));
+            let [r, g, b, _] = self.pixels[(y * self.width + x) as usize];
+            [r, g, b].map(i32::from)
+        }
+
+        pub fn at(&self, pixel: DVec2) -> [i32; 3] {
+            self.rgb(pixel.x as i32, pixel.y as i32)
+        }
+
+        /// The largest difference from the background in any channel.
+        pub fn contrast(&self, rgb: [i32; 3]) -> i32 {
+            (0..3)
+                .map(|c| (rgb[c] - self.background[c]).abs())
+                .max()
+                .unwrap_or(0)
+        }
+
+        /// The share of pixels whose contrast passes a test.
+        pub fn share_where(&self, passes: impl Fn(i32) -> bool) -> f64 {
+            let count = self
+                .pixels
+                .iter()
+                .filter(|p| passes(self.contrast([p[0], p[1], p[2]].map(i32::from))))
+                .count();
+            count as f64 / self.pixels.len() as f64
+        }
+    }
+
+    /// Draws one frame offscreen.
+    pub fn render(
+        view_projection: Mat4,
+        viewport: DVec2,
+        bodies: &[Mesh],
+        guides: &Guides,
+    ) -> Image {
+        let gpu = Gpu::headless();
+        let draw = |bodies: &[Mesh], guides: &Guides| {
+            let size =
+                TargetSize::new(viewport.x as u32, viewport.y as u32, 8192).expect("non-zero size");
+            let color = resolve_texture(&gpu, size);
+            let format = color.format().add_srgb_suffix();
+            let view = color.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(format),
+                ..Default::default()
+            });
+            let mut renderer = SceneRenderer::new(&gpu.device, format);
+            let targets = RenderTargets::new(&gpu.device, size, format);
+            let meshes: Vec<_> = bodies
+                .iter()
+                .map(|body| GpuMesh::upload(&gpu.device, body))
+                .collect();
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            renderer.set_view_projection(&gpu.queue, view_projection);
+            renderer.draw(&gpu.queue, &mut encoder, &targets, &view, &meshes, guides);
+            gpu.queue.submit([encoder.finish()]);
+            read_pixels(&gpu, &color, size)
+        };
+        let empty = draw(&[], &Guides::default())[0];
+        Image {
+            pixels: draw(bodies, guides),
+            width: viewport.x as i32,
+            height: viewport.y as i32,
+            background: [empty[0], empty[1], empty[2]].map(i32::from),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use glam::Vec3;
 
@@ -204,7 +296,7 @@ mod tests {
             format: Some(color.format().add_srgb_suffix()),
             ..Default::default()
         });
-        let renderer = SceneRenderer::new(&gpu.device, color.format().add_srgb_suffix());
+        let mut renderer = SceneRenderer::new(&gpu.device, color.format().add_srgb_suffix());
         let targets = RenderTargets::new(&gpu.device, size, color.format().add_srgb_suffix());
         let uploaded: Vec<_> = meshes
             .iter()
@@ -213,7 +305,14 @@ mod tests {
 
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         renderer.set_view_projection(&gpu.queue, Mat4::IDENTITY);
-        renderer.draw(&mut encoder, &targets, &scene_view, &uploaded);
+        renderer.draw(
+            &gpu.queue,
+            &mut encoder,
+            &targets,
+            &scene_view,
+            &uploaded,
+            &Guides::default(),
+        );
         if let Some(fill) = overlay {
             let ctx = egui::Context::default();
             let input = egui::RawInput {

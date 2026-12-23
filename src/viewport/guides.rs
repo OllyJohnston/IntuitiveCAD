@@ -1,0 +1,745 @@
+//! Works out the grid, axes, build volume and floor contacts to draw for the current view.
+
+use bytemuck::{Pod, Zeroable};
+use glam::{DMat4, DVec2, DVec3, DVec4, FloatExt, Mat4, Vec2, Vec3, Vec4};
+
+use super::axes::{Axis, UNDERSIDE_COLOR, WorkPlane};
+use super::camera::{
+    Camera, Projection, StandardView, millimetres_per_pixel_at_unit_depth, smoothstep,
+};
+use super::floor_contact::{FloorContact, Standing};
+use super::picking::surface_under;
+
+/// The space the finished part must fit, standing on the floor and centred on the origin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BuildVolume {
+    pub size: DVec3,
+}
+
+impl Default for BuildVolume {
+    fn default() -> Self {
+        Self {
+            size: DVec3::splat(250.0),
+        }
+    }
+}
+
+impl BuildVolume {
+    pub fn min(self) -> DVec3 {
+        DVec3::new(-self.size.x / 2.0, -self.size.y / 2.0, 0.0)
+    }
+
+    pub fn max(self) -> DVec3 {
+        self.min() + self.size
+    }
+}
+
+/// Every grid spacing divides this, so it can be taken off coordinates without moving a line.
+const COARSEST_SPACING: f64 = SPACINGS[SPACINGS.len() - 1];
+/// In millimetres, matching those in `grid.wgsl`.
+const SPACINGS: [f64; 8] = [1.0, 5.0, 10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0];
+/// How many pixels apart lines must be to be easy to see.
+const EASY_GAP: f64 = 12.0;
+/// The grid fades out at this many times the camera's distance, and never nearer than this in mm.
+const FADE_DISTANCES: f64 = 20.0;
+const MIN_FADE_RADIUS: f64 = 2000.0;
+/// How far guides are drawn towards the camera, as a share of depth, so that they win over a
+/// surface in the same plane. Orthographic depth spans a far greater range.
+const PERSPECTIVE_LIFT: f64 = 5e-4;
+const ORTHOGRAPHIC_LIFT: f64 = 5e-6;
+
+const TOP_FILL: f32 = 0.05;
+const UNDERSIDE_FILL: f32 = 0.07;
+
+const AXIS_HALF_WIDTH: f32 = 1.25;
+const NEGATIVE_AXIS_OPACITY: f32 = 0.35;
+const VOLUME_COLOR: [u8; 3] = [170, 185, 210];
+const VOLUME_OPACITY: f32 = 0.45;
+const VOLUME_HALF_WIDTH: f32 = 0.7;
+const CONTACT_HALF_WIDTH: f32 = 2.0;
+const GAP_HALF_WIDTH: f32 = 1.0;
+
+/// One grid plane as the GPU receives it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GridPlane {
+    /// From millimetres in the plane, measured from the grid's centre, to clip space.
+    clip_from_plane: Mat4,
+    tint: Vec3,
+    opacity: f32,
+    /// The build volume's footprint, measured from the grid's centre.
+    footprint_min: Vec2,
+    footprint_max: Vec2,
+    /// The grid centre's own coordinates, less whole multiples of the coarsest spacing.
+    origin: Vec2,
+    radius: f32,
+    /// Opacity of the tint laid over the footprint.
+    fill: f32,
+}
+
+impl GridPlane {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
+        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4,
+        4 => Float32x4, 5 => Float32x4, 6 => Float32x2, 7 => Float32x2
+    ];
+
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> =
+        instance_layout::<Self>(&Self::ATTRIBUTES);
+}
+
+/// One straight line as the GPU receives it, already in clip space.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct Line {
+    start: Vec4,
+    end: Vec4,
+    color: Vec3,
+    start_opacity: f32,
+    end_opacity: f32,
+    /// In pixels.
+    half_width: f32,
+    /// The size of a pixel in normalised device coordinates.
+    pixel: Vec2,
+}
+
+impl Line {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![
+        0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4
+    ];
+
+    pub const LAYOUT: wgpu::VertexBufferLayout<'static> =
+        instance_layout::<Self>(&Self::ATTRIBUTES);
+}
+
+const fn instance_layout<T>(
+    attributes: &'static [wgpu::VertexAttribute],
+) -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: size_of::<T>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes,
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Guides {
+    pub planes: Vec<GridPlane>,
+    pub lines: Vec<Line>,
+}
+
+impl Guides {
+    pub fn new(
+        camera: &Camera,
+        viewport: DVec2,
+        volume: BuildVolume,
+        contacts: &[FloorContact],
+    ) -> Self {
+        let lift = ORTHOGRAPHIC_LIFT.lerp(PERSPECTIVE_LIFT, camera.perspectivity());
+        let clip_from_world =
+            DMat4::from_scale(DVec3::new(1.0, 1.0, 1.0 + lift)) * camera.clip_from_world(viewport);
+        let planes = plane_opacities(camera)
+            .into_iter()
+            .filter(|(_, opacity)| *opacity > 0.0)
+            .map(|(plane, opacity)| grid_plane(camera, clip_from_world, volume, plane, opacity))
+            .collect();
+
+        let pen = Pen {
+            clip_from_world,
+            pixel: (2.0 / viewport).as_vec2(),
+        };
+        let lines = axis_lines(camera, &pen)
+            .chain(volume_lines(volume, &pen))
+            .chain(
+                contacts
+                    .iter()
+                    .flat_map(|contact| contact_lines(contact, &pen)),
+            )
+            .flatten()
+            .collect();
+        Self { planes, lines }
+    }
+}
+
+/// The plane whose grid is shown: the one facing an orthographic side view, otherwise the floor.
+pub fn visible_plane(camera: &Camera) -> WorkPlane {
+    match (camera.projection(), camera.standard_view()) {
+        (Projection::Orthographic, Some(StandardView::Front | StandardView::Back)) => WorkPlane::XZ,
+        (Projection::Orthographic, Some(StandardView::Left | StandardView::Right)) => WorkPlane::YZ,
+        _ => WorkPlane::XY,
+    }
+}
+
+/// The size in millimetres of the smallest grid squares that are easy to see mid-view.
+pub fn visible_spacing(camera: &Camera, viewport: DVec2) -> f64 {
+    let distance = match camera.projection() {
+        Projection::Orthographic => camera.distance(),
+        // The floor in the middle of the view, unless that is too near the horizon to judge by.
+        Projection::Perspective => surface_under(camera.ray(viewport / 2.0, viewport), &[])
+            .map_or(camera.distance(), |floor| floor.distance(camera.eye())),
+    };
+    let easy_to_see = EASY_GAP * distance * millimetres_per_pixel_at_unit_depth(viewport);
+    SPACINGS
+        .into_iter()
+        .find(|&spacing| spacing >= easy_to_see)
+        .unwrap_or(COARSEST_SPACING)
+}
+
+/// How strongly to show each plane. Side planes appear only as an orthographic view faces them,
+/// where the floor would be edge-on.
+fn plane_opacities(camera: &Camera) -> [(WorkPlane, f64); 3] {
+    let forward = camera.orientation().z_axis;
+    let facing = |plane: WorkPlane| {
+        let alignment = forward.dot(plane.normal().direction()).abs();
+        (1.0 - camera.perspectivity()) * smoothstep((alignment - 0.6) / 0.39)
+    };
+    let (front, side) = (facing(WorkPlane::XZ), facing(WorkPlane::YZ));
+    [
+        (WorkPlane::XY, 1.0 - front.max(side)),
+        (WorkPlane::XZ, front),
+        (WorkPlane::YZ, side),
+    ]
+}
+
+fn grid_plane(
+    camera: &Camera,
+    clip_from_world: DMat4,
+    volume: BuildVolume,
+    plane: WorkPlane,
+    opacity: f64,
+) -> GridPlane {
+    let normal = plane.normal().direction();
+    let [u, v] = plane.axes().map(Axis::direction);
+    let in_plane = |point: DVec3| DVec2::new(point.dot(u), point.dot(v));
+    // Beneath the eye, where lines are closest and need the most precision.
+    let center = camera.eye() - normal * camera.eye().dot(normal);
+    let coordinates = in_plane(center);
+    let from_underneath = plane == WorkPlane::XY && camera.is_beneath_floor();
+    let (tint, fill) = if from_underneath {
+        (UNDERSIDE_COLOR, UNDERSIDE_FILL)
+    } else {
+        (plane.normal().color(), TOP_FILL)
+    };
+    let world_from_plane = DMat4::from_cols(
+        u.extend(0.0),
+        v.extend(0.0),
+        normal.extend(0.0),
+        center.extend(1.0),
+    );
+    let nearest_multiple = (coordinates / COARSEST_SPACING).round() * COARSEST_SPACING;
+    GridPlane {
+        clip_from_plane: (clip_from_world * world_from_plane).as_mat4(),
+        tint: linear(tint),
+        opacity: opacity as f32,
+        footprint_min: (in_plane(volume.min()) - coordinates).as_vec2(),
+        footprint_max: (in_plane(volume.max()) - coordinates).as_vec2(),
+        origin: (coordinates - nearest_multiple).as_vec2(),
+        radius: fade_radius(camera) as f32,
+        fill,
+    }
+}
+
+/// How far guides reach, growing with the view so that zooming out never empties it.
+fn fade_radius(camera: &Camera) -> f64 {
+    let height = camera.eye().z.abs();
+    (camera.distance().max(height) * FADE_DISTANCES).max(MIN_FADE_RADIUS)
+}
+
+/// Both halves of each axis, fading out from the origin. The negative half is dimmer.
+fn axis_lines(camera: &Camera, pen: &Pen) -> impl Iterator<Item = Option<Line>> {
+    let reach = camera.eye().length() + fade_radius(camera);
+    Axis::ALL
+        .into_iter()
+        .flat_map(|axis| [(axis, 1.0, 1.0), (axis, -1.0, NEGATIVE_AXIS_OPACITY)])
+        .map(move |(axis, sign, opacity)| {
+            let color = linear(axis.color());
+            pen.line(
+                [DVec3::ZERO, axis.direction() * sign * reach],
+                color,
+                [opacity, 0.0],
+                AXIS_HALF_WIDTH,
+            )
+        })
+}
+
+fn volume_lines(volume: BuildVolume, pen: &Pen) -> impl Iterator<Item = Option<Line>> {
+    let color = linear(VOLUME_COLOR);
+    let corners = [volume.min(), volume.max()];
+    let corner = move |bits: usize| {
+        DVec3::new(
+            corners[bits & 1].x,
+            corners[bits >> 1 & 1].y,
+            corners[bits >> 2 & 1].z,
+        )
+    };
+    // Each edge joins two corners that differ in a single coordinate.
+    (0..8)
+        .flat_map(|from| [1, 2, 4].map(|step| (from, from | step)))
+        .filter(|(from, to)| from != to)
+        .map(move |(from, to)| {
+            pen.line(
+                [corner(from), corner(to)],
+                color,
+                [VOLUME_OPACITY; 2],
+                VOLUME_HALF_WIDTH,
+            )
+        })
+}
+
+/// The outline of where a body meets the floor, joined to its lowest points across any gap.
+fn contact_lines(contact: &FloorContact, pen: &Pen) -> impl Iterator<Item = Option<Line>> {
+    let color = linear(contact.standing.color());
+    let outline = contact.outline.iter().map(move |edge| {
+        let edge = edge.map(|end| end.extend(0.0));
+        pen.line(edge, color, [1.0; 2], CONTACT_HALF_WIDTH)
+    });
+    let is_apart = contact.standing != Standing::Touching;
+    let corners = contact.corners.iter().filter(move |_| is_apart);
+    outline.chain(corners.map(move |corner| {
+        let ends = [*corner, corner.with_z(0.0)];
+        pen.line(ends, color, [1.0; 2], GAP_HALF_WIDTH)
+    }))
+}
+
+/// Turns world-space lines into what the GPU draws.
+struct Pen {
+    clip_from_world: DMat4,
+    pixel: Vec2,
+}
+
+impl Pen {
+    /// Returns `None` for a line entirely behind the camera.
+    fn line(
+        &self,
+        ends: [DVec3; 2],
+        color: Vec3,
+        opacities: [f32; 2],
+        half_width: f32,
+    ) -> Option<Line> {
+        let [start, end] = ends.map(|end| self.clip_from_world * end.extend(1.0));
+        let (from, to) = span_in_front(start, end)?;
+        let point = |t: f64| start.lerp(end, t).as_vec4();
+        let opacity = |t: f64| opacities[0].lerp(opacities[1], t as f32);
+        Some(Line {
+            start: point(from),
+            end: point(to),
+            color,
+            start_opacity: opacity(from),
+            end_opacity: opacity(to),
+            half_width,
+            pixel: self.pixel,
+        })
+    }
+}
+
+/// The part of a line, from 0 to 1, that lies beyond the near plane.
+///
+/// Widening a line needs both ends on screen coordinates, which do not exist behind the camera.
+fn span_in_front(start: DVec4, end: DVec4) -> Option<(f64, f64)> {
+    let depth = |point: DVec4| point.w - point.z;
+    let (from, to) = (depth(start), depth(end));
+    let crossing = from / (from - to);
+    match (from >= 0.0, to >= 0.0) {
+        (true, true) => Some((0.0, 1.0)),
+        (true, false) => Some((0.0, crossing)),
+        (false, true) => Some((crossing, 1.0)),
+        (false, false) => None,
+    }
+}
+
+/// An sRGB colour as the linear light that shaders blend in.
+fn linear(color: [u8; 3]) -> Vec3 {
+    Vec3::from(color.map(egui::ecolor::linear_f32_from_gamma_u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::super::camera::StandardView::*;
+    use super::super::mesh::Mesh;
+    use super::super::renderer::test_support::{Image, render};
+    use super::*;
+
+    const VIEWPORT: DVec2 = DVec2::new(512.0, 320.0);
+    /// How far a pixel must stand out from the background to count as drawn on.
+    const VISIBLE: i32 = 8;
+
+    fn draw(camera: &Camera, bodies: &[Mesh]) -> Image {
+        let guides = Guides::new(camera, VIEWPORT, BuildVolume::default(), &[]);
+        render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
+    }
+
+    fn view(view: StandardView, distance: f64) -> Camera {
+        let mut camera = Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -distance, 0.0));
+        camera.show(view);
+        camera.advance(Duration::from_secs(1));
+        assert!(!camera.is_moving());
+        camera
+    }
+
+    fn pixel_of(camera: &Camera, point: DVec3) -> DVec2 {
+        let ndc = camera.clip_from_world(VIEWPORT).project_point3(point);
+        DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * VIEWPORT
+    }
+
+    /// The most distinct pixel within one of where a point is drawn.
+    fn at(image: &Image, camera: &Camera, point: DVec3) -> [i32; 3] {
+        let center = pixel_of(camera, point).floor().as_ivec2();
+        (-1..=1)
+            .flat_map(|y| (-1..=1).map(move |x| (x, y)))
+            .map(|(x, y)| image.rgb(center.x + x, center.y + y))
+            .max_by_key(|&rgb| image.contrast(rgb))
+            .unwrap()
+    }
+
+    fn body(min: [f32; 3], max: [f32; 3]) -> Mesh {
+        let mut mesh = Mesh::default();
+        mesh.push_box(min.into(), max.into(), Vec3::splat(0.5));
+        mesh
+    }
+
+    fn draw_contacts(camera: &Camera, bodies: &[Mesh]) -> Image {
+        let contacts: Vec<_> = bodies.iter().filter_map(FloorContact::of).collect();
+        let guides = Guides::new(camera, VIEWPORT, BuildVolume::default(), &contacts);
+        render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
+    }
+
+    /// Whether a point is drawn in a colour, give or take blending at its edges.
+    fn shows(image: &Image, camera: &Camera, point: DVec3, color: [u8; 3]) -> bool {
+        let center = pixel_of(camera, point).floor().as_ivec2();
+        (-2..=2)
+            .flat_map(|y| (-2..=2).map(move |x| image.rgb(center.x + x, center.y + y)))
+            .any(|rgb| (0..3).all(|c| (rgb[c] - i32::from(color[c])).abs() < 40))
+    }
+
+    #[test]
+    fn floor_contact_is_outlined_in_its_own_colour_from_every_side() {
+        let views = [
+            Camera::looking_at(DVec3::ZERO, DVec3::new(60.0, -90.0, 70.0)),
+            Camera::looking_at(DVec3::ZERO, DVec3::new(60.0, -90.0, -70.0)),
+            view(Front, 120.0),
+            view(Top, 120.0),
+        ];
+        for bottom in [0.0, 0.02, 9.0, -0.5] {
+            let bodies = [body([-15.0, -15.0, bottom], [15.0, 15.0, 25.0])];
+            let color = FloorContact::of(&bodies[0]).unwrap().standing.color();
+            for (index, camera) in views.iter().enumerate() {
+                let image = draw_contacts(camera, &bodies);
+                let near_edge = DVec3::new(7.0, -15.0, 0.0);
+                assert!(
+                    shows(&image, camera, near_edge, color),
+                    "bottom at {bottom}, view {index}"
+                );
+                let nearby = DVec3::new(7.0, -28.0, 0.0);
+                assert!(index == 2 || !shows(&image, camera, nearby, color));
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_is_bridged_by_lines_down_to_the_floor() {
+        let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(60.0, -90.0, 50.0));
+        let bodies = [body([-15.0, -15.0, 20.0], [15.0, 15.0, 30.0])];
+        let image = draw_contacts(&camera, &bodies);
+        let color = FloorContact::of(&bodies[0]).unwrap().standing.color();
+        for (x, y) in [(-15.0, -15.0), (15.0, -15.0), (15.0, 15.0)] {
+            assert!(
+                shows(&image, &camera, DVec3::new(x, y, 10.0), color),
+                "({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn any_number_of_bodies_can_be_outlined() {
+        let camera = view(Top, 300.0);
+        let bodies: Vec<_> = (0..60)
+            .map(|i| {
+                let (x, y) = ((i % 10) as f32 * 14.0 - 70.0, (i / 10) as f32 * 14.0 - 42.0);
+                body([x, y, 0.0], [x + 8.0, y + 8.0, 5.0])
+            })
+            .collect();
+        let image = draw_contacts(&camera, &bodies);
+        let color = FloorContact::of(&bodies[59]).unwrap().standing.color();
+        for corner in [DVec3::new(-66.0, -42.0, 0.0), DVec3::new(60.0, 28.0, 0.0)] {
+            assert!(shows(&image, &camera, corner, color), "{corner}");
+        }
+    }
+
+    #[test]
+    fn grid_lines_are_drawn_where_their_coordinates_say() {
+        let camera = view(Top, 120.0); // about 3 pixels per mm
+        let image = draw(&camera, &[]);
+        for (x, y) in [(20.0, 33.0), (-40.0, 13.0), (33.0, -30.0)] {
+            let line = at(&image, &camera, DVec3::new(x, y, 0.0));
+            let gap = image.at(pixel_of(&camera, DVec3::new(x + 2.5, y + 2.5, 0.0)));
+            let (line, gap) = (image.contrast(line), image.contrast(gap));
+            assert!(line > gap + 15, "({x}, {y}): line {line}, gap {gap}");
+        }
+    }
+
+    #[test]
+    fn stated_spacing_is_the_smallest_square_that_is_easy_to_see() {
+        for distance in [1.0, 30.0, 120.0, 188.0, 600.0, 4_000.0, 30_000.0, 100_000.0] {
+            for camera in [
+                view(Top, distance),
+                Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -0.6, 0.8) * distance),
+            ] {
+                let spacing = visible_spacing(&camera, VIEWPORT);
+                let gap = |size: f64| {
+                    pixel_of(&camera, DVec3::X * size / 2.0)
+                        .distance(pixel_of(&camera, DVec3::X * size / -2.0))
+                };
+                let position = SPACINGS.iter().position(|&s| s == spacing).expect("listed");
+                assert!(
+                    gap(spacing) >= 12.0,
+                    "{distance}: {spacing} mm is {} px",
+                    gap(spacing)
+                );
+                if position > 0 {
+                    let finer = SPACINGS[position - 1];
+                    assert!(gap(finer) < 12.5, "{distance}: {finer} mm shows too");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stated_spacing_follows_the_floor_while_flying() {
+        let mut camera = Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -60.0, 80.0));
+        let before = visible_spacing(&camera, VIEWPORT);
+        for _ in 0..100 {
+            camera.fly(DVec3::Z, true, Duration::from_millis(100));
+        }
+        assert!(visible_spacing(&camera, VIEWPORT) > before);
+    }
+
+    #[test]
+    fn coarser_lines_stand_out_more() {
+        let camera = view(Top, 120.0);
+        let image = draw(&camera, &[]);
+        let strength = |x| image.contrast(at(&image, &camera, DVec3::new(x, 33.0, 0.0)));
+        assert!(strength(50.0) > strength(40.0) + 5);
+        assert!(strength(40.0) > strength(35.0) + 5);
+    }
+
+    #[test]
+    fn grid_stays_readable_from_one_millimetre_to_a_hundred_metres() {
+        for distance in [1.5, 5.0, 40.0, 300.0, 2_000.0, 15_000.0, 90_000.0] {
+            for camera in [
+                view(Top, distance),
+                Camera::looking_at(
+                    DVec3::ZERO,
+                    DVec3::new(0.3, -0.6, 0.74).normalize() * distance,
+                ),
+            ] {
+                let image = draw(&camera, &[]);
+                let drawn = image.share_where(|contrast| contrast > VISIBLE);
+                let strong = image.share_where(|contrast| contrast > 60);
+                assert!(drawn > 0.02, "{distance} mm: only {drawn} drawn on");
+                assert!(strong < 0.5, "{distance} mm: {strong} is a solid mass");
+            }
+        }
+    }
+
+    #[test]
+    fn grazing_view_is_sharp_nearby_and_smooth_far_away() {
+        let camera = Camera::looking_at(DVec3::new(0.0, 0.0, 15.0), DVec3::new(0.0, -300.0, 30.0));
+        let image = draw(&camera, &[]);
+        let roughness = |y: i32| {
+            let step =
+                |x| (image.contrast(image.rgb(x, y)) - image.contrast(image.rgb(x + 1, y))).abs();
+            (20..490).map(step).max().unwrap()
+        };
+        let horizon = pixel_of(&camera, DVec3::new(0.0, 1e6, 0.0)).y as i32;
+        let near = (300..318).map(roughness).max().unwrap();
+        assert!(near > 25, "nearby lines are blurred: {near}");
+        // Clear of the axes and the build volume, the last rows must not shimmer.
+        let far = (horizon + 1..horizon + 4)
+            .flat_map(|y| (20..80).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                (image.contrast(image.rgb(x, y)) - image.contrast(image.rgb(x + 1, y))).abs()
+            })
+            .max()
+            .unwrap();
+        assert!(far < 12, "the horizon shimmers: {far}");
+    }
+
+    #[test]
+    fn each_plane_is_tinted_with_the_colour_of_its_normal() {
+        for (side, plane, channel) in [
+            (Top, WorkPlane::XY, 2),
+            (Front, WorkPlane::XZ, 1),
+            (Back, WorkPlane::XZ, 1),
+            (Left, WorkPlane::YZ, 0),
+            (Right, WorkPlane::YZ, 0),
+        ] {
+            let camera = view(side, 120.0);
+            assert_eq!(visible_plane(&camera), plane);
+            let [u, v] = plane.axes().map(Axis::direction);
+            let image = draw(&camera, &[]);
+            let line = at(&image, &camera, u * 20.0 + v * 33.0);
+            let others = (0..3).filter(|&c| c != channel).map(|c| line[c]).max();
+            assert!(line[channel] > others.unwrap() + 8, "{side:?}: {line:?}");
+        }
+    }
+
+    #[test]
+    fn floor_grid_returns_as_soon_as_the_view_is_free() {
+        let mut camera = view(Front, 120.0);
+        camera.orbit(DVec3::ZERO, DVec2::new(10.0, 20.0), VIEWPORT);
+        assert_eq!(visible_plane(&camera), WorkPlane::XY);
+        camera.advance(Duration::from_secs(1));
+        let guides = Guides::new(&camera, VIEWPORT, BuildVolume::default(), &[]);
+        assert_eq!(guides.planes.len(), 1);
+        assert_eq!(guides.planes[0].opacity, 1.0);
+    }
+
+    #[test]
+    fn planes_cross_fade_while_the_view_turns() {
+        let mut camera = view(Top, 120.0);
+        camera.show(Front);
+        let mut previous = [1.0, 0.0];
+        while camera.is_moving() {
+            camera.advance(Duration::from_millis(10));
+            let guides = Guides::new(&camera, VIEWPORT, BuildVolume::default(), &[]);
+            let opacity = |normal: Axis| {
+                let tint = guides.planes.iter().find(|p| {
+                    let strongest = p.tint.to_array().into_iter().fold(0.0, f32::max);
+                    p.tint.to_array()[normal as usize] == strongest
+                });
+                tint.map_or(0.0, |plane| plane.opacity)
+            };
+            let current = [opacity(Axis::Z), opacity(Axis::Y)];
+            for (now, before) in current.into_iter().zip(previous) {
+                assert!((now - before).abs() < 0.35, "{previous:?} to {current:?}");
+            }
+            previous = current;
+        }
+        assert_eq!(previous, [0.0, 1.0]);
+    }
+
+    #[test]
+    fn floor_looks_different_from_below() {
+        let angled = |z| Camera::looking_at(DVec3::ZERO, DVec3::new(60.0, -90.0, z));
+        let point = DVec3::new(20.0, 33.0, 0.0);
+        let (above, below) = (angled(90.0), angled(-90.0));
+        let from_above = at(&draw(&above, &[]), &above, point);
+        let from_below = at(&draw(&below, &[]), &below, point);
+        assert!(from_above[2] > from_above[0] + 8, "above: {from_above:?}");
+        assert!(from_below[0] > from_below[2] + 8, "below: {from_below:?}");
+    }
+
+    #[test]
+    fn axes_have_their_own_colours_and_all_show_in_a_free_view() {
+        let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(90.0, -120.0, 80.0));
+        let image = draw(&camera, &[]);
+        for axis in Axis::ALL {
+            let shown = at(&image, &camera, axis.direction() * 37.0);
+            let channel = axis as usize;
+            for other in (0..3).filter(|&c| c != channel) {
+                assert!(shown[channel] > shown[other] + 40, "{axis:?}: {shown:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn negative_half_of_an_axis_is_dimmer() {
+        let camera = view(Top, 120.0);
+        let image = draw(&camera, &[]);
+        let strength = |x| image.contrast(at(&image, &camera, DVec3::new(x, 0.0, 0.0)));
+        assert!(strength(37.0) > strength(-37.0) + 20);
+    }
+
+    #[test]
+    fn build_volume_is_outlined_on_every_edge() {
+        let camera = Camera::framing(BuildVolume::default().min(), BuildVolume::default().max());
+        let image = draw(&camera, &[]);
+        let (min, max) = (BuildVolume::default().min(), BuildVolume::default().max());
+        for (a, b) in [
+            (
+                DVec3::new(min.x, min.y, max.z),
+                DVec3::new(max.x, min.y, max.z),
+            ),
+            (
+                DVec3::new(max.x, min.y, 0.0),
+                DVec3::new(max.x, min.y, max.z),
+            ),
+            (DVec3::new(min.x, max.y, max.z), max),
+        ] {
+            let edge = image.contrast(at(&image, &camera, a.lerp(b, 0.43)));
+            assert!(edge > 25, "{a} to {b}: {edge}");
+        }
+    }
+
+    #[test]
+    fn bodies_hide_the_grid_behind_them() {
+        let camera = view(Top, 120.0);
+        let image = draw(&camera, &[body([-30.0, -30.0, 0.0], [30.0, 30.0, 20.0])]);
+        let face = image.at(pixel_of(&camera, DVec3::new(2.0, 2.0, 20.0)));
+        for x in -25..25 {
+            let point = DVec3::new(f64::from(x), 10.0, 20.0);
+            assert_eq!(image.at(pixel_of(&camera, point)), face, "at {point}");
+        }
+    }
+
+    #[test]
+    fn a_body_standing_on_the_grid_does_not_flicker_from_below() {
+        for distance in [80.0, 400.0, 3_000.0] {
+            let size = distance as f32 * 0.2;
+            let camera = Camera::looking_at(
+                DVec3::ZERO,
+                DVec3::new(0.35, -0.5, -0.79).normalize() * distance,
+            );
+            let draw_grid_only = |bodies: &[Mesh]| {
+                let mut guides = Guides::new(&camera, VIEWPORT, BuildVolume::default(), &[]);
+                guides.lines.clear();
+                render(camera.view_projection(VIEWPORT), VIEWPORT, bodies, &guides)
+            };
+            let solid = draw_grid_only(&[body([-size, -size, 0.0], [size, size, 5.0])]);
+            // The body's own colour is uniform, so the grid over it must match the grid over a
+            // body that is clearly behind the floor.
+            let behind =
+                draw_grid_only(&[body([-size, -size, 0.02 * size], [size, size, 5.0 + size])]);
+            let half = f64::from(size) * 0.8;
+            let mut wrong = 0;
+            for i in 0..400 {
+                let point = DVec3::new(
+                    half * (f64::from(i % 20) / 10.0 - 1.0),
+                    half * (f64::from(i / 20) / 10.0 - 1.0),
+                    0.0,
+                );
+                let pixel = pixel_of(&camera, point);
+                let (a, b) = (solid.at(pixel), behind.at(pixel));
+                wrong += usize::from((0..3).any(|c| (a[c] - b[c]).abs() > 12));
+            }
+            assert!(wrong == 0, "{distance} mm: {wrong} of 400 samples speckled");
+        }
+    }
+
+    #[test]
+    fn standing_inside_the_volume_draws_no_streaks() {
+        // Edges and axes pass behind the camera here.
+        let camera =
+            Camera::looking_at(DVec3::new(60.0, 60.0, 120.0), DVec3::new(-20.0, 5.0, 125.0));
+        let guides = Guides::new(&camera, VIEWPORT, BuildVolume::default(), &[]);
+        assert!(guides.lines.len() < 18, "nothing was clipped away");
+        for line in &guides.lines {
+            for point in [line.start, line.end] {
+                assert!(point.is_finite() && point.w > 0.0 && point.z <= point.w * 1.001);
+            }
+        }
+        let upwards = draw(&camera, &[]);
+        let strong = upwards.share_where(|contrast| contrast > 25);
+        assert!(strong < 0.12, "{strong} of the picture is covered");
+    }
+
+    #[test]
+    fn end_on_lines_leave_no_invalid_pixels() {
+        for side in [Top, Bottom, Front, Back, Left, Right] {
+            let image = draw(&view(side, 400.0), &[]);
+            let strong = image.share_where(|contrast| contrast > 60);
+            assert!((0.001..0.3).contains(&strong), "{side:?}: {strong}");
+        }
+    }
+}

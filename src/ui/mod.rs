@@ -1,5 +1,7 @@
 //! Immediate-mode panels drawn over the viewport.
 
+pub mod compass;
+pub mod floor_tags;
 pub mod painter;
 pub mod view_panel;
 

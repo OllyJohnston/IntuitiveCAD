@@ -1,14 +1,20 @@
 //! Corner panel for how the scene is viewed: the floor lock and an opt-in frame-time readout.
 
 use crate::frame_stats::FrameSummary;
+use crate::viewport::axes::UNDERSIDE_COLOR;
 
-const WARNING: egui::Color32 = egui::Color32::from_rgb(255, 150, 60);
+const UNDERSIDE: egui::Color32 =
+    egui::Color32::from_rgb(UNDERSIDE_COLOR[0], UNDERSIDE_COLOR[1], UNDERSIDE_COLOR[2]);
 
 /// How the camera stands relative to the floor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FloorView {
     pub locked: bool,
     pub beneath: bool,
+}
+
+pub fn view_panel_id() -> egui::Id {
+    egui::Id::unique("view panel")
 }
 
 #[derive(Default)]
@@ -27,6 +33,7 @@ impl ViewPanel {
     ) -> bool {
         let mut locked = floor.locked;
         egui::Window::new("IntuitiveCAD")
+            .id(view_panel_id())
             .anchor(egui::Align2::LEFT_TOP, egui::vec2(12.0, 12.0))
             .resizable(false)
             .collapsible(false)
@@ -34,7 +41,7 @@ impl ViewPanel {
                 ui.checkbox(&mut locked, "Stay above floor (G)");
                 // Always one line, so the panel never shifts under the pointer.
                 if floor.beneath {
-                    ui.colored_label(WARNING, "Below the floor");
+                    ui.colored_label(UNDERSIDE, "Below the floor");
                 } else {
                     ui.weak("Above the floor");
                 }
@@ -91,7 +98,7 @@ mod tests {
             egui::FontId::monospace(14.0),
         ] {
             assert!(
-                ctx.fonts_mut(|fonts| fonts.has_glyphs(&font, "Measuring… 0123456789 FPS ms Δ")),
+                ctx.fonts_mut(|fonts| fonts.has_glyphs(&font, "Measuring… 0123456789 FPS ms Δ·×")),
                 "{font:?} would draw empty boxes"
             );
         }

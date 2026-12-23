@@ -24,6 +24,7 @@ const RISE_RATE: f64 = 12.0;
 const RISE_SNAP: f64 = 0.01;
 /// Less than this is rounding error, not a camera that still has to move.
 const HEIGHT_TOLERANCE: f64 = 1e-6;
+const FRAMING_DIRECTION: DVec3 = DVec3::new(95.0, -125.0, 75.0);
 const TRANSITION: Duration = Duration::from_millis(350);
 /// Fly speed, in pivot distances per second.
 const FLY_RATE: f64 = 0.6;
@@ -43,6 +44,26 @@ pub enum StandardView {
 }
 
 impl StandardView {
+    pub const ALL: [Self; 6] = [
+        Self::Top,
+        Self::Bottom,
+        Self::Front,
+        Self::Back,
+        Self::Left,
+        Self::Right,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Top => "Top",
+            Self::Bottom => "Bottom",
+            Self::Front => "Front",
+            Self::Back => "Back",
+            Self::Left => "Left",
+            Self::Right => "Right",
+        }
+    }
+
     fn heading(self) -> Heading {
         let (yaw, pitch) = match self {
             Self::Top => (0.0, -FRAC_PI_2),
@@ -60,6 +81,15 @@ impl StandardView {
 pub enum Projection {
     Perspective,
     Orthographic,
+}
+
+impl Projection {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Perspective => "Perspective",
+            Self::Orthographic => "Orthographic",
+        }
+    }
 }
 
 /// Where the camera points. Yaw turns left about +Z; pitch looks up, to ±90° inclusive.
@@ -141,13 +171,6 @@ pub struct Camera {
     allowed_beneath: bool,
 }
 
-impl Default for Camera {
-    /// The opening view: down onto the origin from the front right.
-    fn default() -> Self {
-        Self::looking_at(DVec3::new(0.0, 0.0, 20.0), DVec3::new(95.0, -125.0, 95.0))
-    }
-}
-
 impl Camera {
     pub fn looking_at(target: DVec3, eye: DVec3) -> Self {
         let offset = target - eye;
@@ -167,11 +190,18 @@ impl Camera {
         }
     }
 
+    /// Looks down from the front right, far enough back to see the whole box.
+    pub fn framing(min: DVec3, max: DVec3) -> Self {
+        let radius = (max - min).length() / 2.0;
+        let distance = radius / (VERTICAL_FOV / 2.0).sin();
+        let center = (min + max) / 2.0;
+        Self::looking_at(center, center + FRAMING_DIRECTION.normalize() * distance)
+    }
+
     pub fn eye(&self) -> DVec3 {
         self.pivot - self.forward() * self.distance
     }
 
-    #[cfg(test)]
     pub fn projection(&self) -> Projection {
         self.projection
     }
@@ -180,7 +210,7 @@ impl Camera {
     ///
     /// Both projections agree at the pivot, so blending their depth rows gives a true
     /// perspective whose viewpoint recedes to infinity as it becomes orthographic.
-    pub fn view_projection(&self, viewport: DVec2) -> Mat4 {
+    pub fn clip_from_world(&self, viewport: DVec2) -> DMat4 {
         let perspective = self.perspectivity();
         let orthographic = (1.0 - perspective) * self.distance;
         let depth_range = 2.0 * self.orthographic_reach();
@@ -199,7 +229,20 @@ impl Camera {
         let basis = self.heading.basis();
         let to_view = DMat3::from_cols(basis.x_axis, basis.y_axis, -basis.z_axis).transpose();
         let view = DMat4::from_mat3(to_view) * DMat4::from_translation(-self.eye());
-        (projection * view).as_mat4()
+        projection * view
+    }
+
+    /// Where a point appears, in pixels from the top left, unless it is behind the camera.
+    pub fn pixel_of(&self, point: DVec3, viewport: DVec2) -> Option<DVec2> {
+        let clip = self.clip_from_world(viewport) * point.extend(1.0);
+        let ndc = clip.truncate() / clip.w;
+        (clip.w > 0.0 && ndc.z <= 1.0)
+            .then(|| DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * viewport)
+    }
+
+    /// The same transform in the single precision the GPU uses.
+    pub fn view_projection(&self, viewport: DVec2) -> Mat4 {
+        self.clip_from_world(viewport).as_mat4()
     }
 
     /// The line of sight through a cursor position in pixels from the top left.
@@ -273,7 +316,7 @@ impl Camera {
         let lowest = self.lowest_eye_height();
         let depth = (anchor - self.eye()).dot(self.forward());
         let effective_depth = self.distance.lerp(depth, self.perspectivity());
-        let millimetres = drag * 2.0 * half_extent_at_unit_depth(viewport) / viewport;
+        let millimetres = drag * millimetres_per_pixel_at_unit_depth(viewport);
         let basis = self.heading.basis();
         self.pivot +=
             (basis.y_axis * millimetres.y - basis.x_axis * millimetres.x) * effective_depth;
@@ -310,11 +353,24 @@ impl Camera {
     pub fn fly(&mut self, direction: DVec3, sprint: bool, elapsed: Duration) {
         self.navigate_freely();
         let lowest = self.lowest_eye_height();
-        let speed = (self.distance * FLY_RATE).max(MIN_FLY_SPEED)
-            * if sprint { SPRINT_FACTOR } else { 1.0 };
         let to_world = DMat3::from_rotation_z(self.heading.yaw);
-        self.pivot += to_world * direction.normalize_or_zero() * speed * elapsed.as_secs_f64();
+        self.pivot += to_world * direction.normalize_or_zero() * self.stride(sprint, elapsed);
         self.finish_move(lowest);
+    }
+
+    /// Moves across the screen, keeping the projection and any turn in progress. Ahead (y) and
+    /// up (z) both go up the screen, as moving into a flat view would change nothing.
+    pub fn slide(&mut self, direction: DVec3, sprint: bool, elapsed: Duration) {
+        let lowest = self.lowest_eye_height();
+        let across = DVec2::new(direction.x, direction.y + direction.z).normalize_or_zero();
+        self.pivot += self.heading.basis() * across.extend(0.0) * self.stride(sprint, elapsed);
+        self.finish_move(lowest);
+    }
+
+    /// How far to fly in the time given, in millimetres.
+    fn stride(&self, sprint: bool, elapsed: Duration) -> f64 {
+        let speed = (self.distance * FLY_RATE).max(MIN_FLY_SPEED);
+        speed * if sprint { SPRINT_FACTOR } else { 1.0 } * elapsed.as_secs_f64()
     }
 
     /// Turns to a standard orthographic view, or toggles projection if already there.
@@ -407,11 +463,30 @@ impl Camera {
         };
     }
 
+    /// The camera's right, up and forward directions.
+    pub fn orientation(&self) -> DMat3 {
+        self.heading.basis()
+    }
+
+    /// How far away the point being looked at is.
+    pub fn distance(&self) -> f64 {
+        self.distance
+    }
+
+    /// The standard view being shown or turned to, if any.
+    pub fn standard_view(&self) -> Option<StandardView> {
+        let heading = self.turn.map_or(self.heading, |turn| turn.to);
+        StandardView::ALL
+            .into_iter()
+            .find(|view| heading.matches(view.heading()))
+    }
+
     fn forward(&self) -> DVec3 {
         self.heading.basis().z_axis
     }
 
-    fn perspectivity(&self) -> f64 {
+    /// 0 when orthographic, 1 when in perspective, and between while changing.
+    pub fn perspectivity(&self) -> f64 {
         smoothstep(self.projection_progress)
     }
 
@@ -484,8 +559,23 @@ fn half_extent_at_unit_depth(viewport: DVec2) -> DVec2 {
     DVec2::new(half_height * viewport.x / viewport.y, half_height)
 }
 
-fn smoothstep(t: f64) -> f64 {
+/// How much of the world one pixel covers at one millimetre from a perspective viewpoint.
+pub fn millimetres_per_pixel_at_unit_depth(viewport: DVec2) -> f64 {
+    2.0 * half_extent_at_unit_depth(viewport).y / viewport.y
+}
+
+/// Eases from 0 to 1 as `t` does, starting and ending gently.
+pub fn smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+impl Camera {
+    /// A close view of a small body standing on the origin.
+    pub fn close_up() -> Self {
+        Self::looking_at(DVec3::new(0.0, 0.0, 20.0), DVec3::new(95.0, -125.0, 95.0))
+    }
 }
 
 #[cfg(test)]
@@ -496,7 +586,6 @@ mod tests {
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const CENTER: DVec2 = DVec2::new(640.0, 400.0);
     const FRAME: Duration = Duration::from_millis(16);
-    const ALL_VIEWS: [StandardView; 6] = [Top, Bottom, Front, Back, Left, Right];
 
     /// Runs any transition to its end, checking `each_frame` along the way.
     fn settle(camera: &mut Camera, mut each_frame: impl FnMut(&Camera)) {
@@ -511,13 +600,13 @@ mod tests {
     }
 
     fn locked() -> Camera {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         camera.lock_floor(true);
         camera
     }
 
     fn showing(view: StandardView) -> Camera {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         camera.show(view);
         settle(&mut camera, |_| {});
         camera
@@ -545,7 +634,7 @@ mod tests {
 
     #[test]
     fn starts_where_it_is_told_looking_at_its_target() {
-        let camera = Camera::default();
+        let camera = Camera::close_up();
         assert!(
             camera
                 .eye()
@@ -582,7 +671,7 @@ mod tests {
 
     #[test]
     fn nearer_points_have_greater_depth_in_every_view_and_projection() {
-        for view in ALL_VIEWS {
+        for view in StandardView::ALL {
             let mut camera = showing(view);
             for projection in [Projection::Orthographic, Projection::Perspective] {
                 assert_eq!(camera.projection(), projection);
@@ -672,7 +761,7 @@ mod tests {
     #[test]
     fn focusing_does_not_change_the_picture() {
         let point = DVec3::new(10.0, -25.0, 30.0);
-        for mut camera in [Camera::default(), showing(Top), showing(Left)] {
+        for mut camera in [Camera::close_up(), showing(Top), showing(Left)] {
             let before = [DVec3::ZERO, point, DVec3::splat(40.0)].map(|p| pixel(&camera, p));
             camera.focus_on(point);
             let after = [DVec3::ZERO, point, DVec3::splat(40.0)].map(|p| pixel(&camera, p));
@@ -687,7 +776,7 @@ mod tests {
     #[test]
     fn zoom_and_orbit_keep_the_anchor_under_the_cursor() {
         let anchor = DVec3::new(10.0, -40.0, 50.0);
-        for mut camera in [Camera::default(), showing(Top), showing(Front)] {
+        for mut camera in [Camera::close_up(), showing(Top), showing(Front)] {
             camera.focus_on(anchor);
             let start = pixel(&camera, anchor);
             let distance = camera.distance;
@@ -704,7 +793,7 @@ mod tests {
     fn panning_moves_the_anchor_with_the_cursor() {
         let anchor = DVec3::new(10.0, -40.0, 50.0);
         let drag = DVec2::new(60.0, -35.0);
-        for mut camera in [Camera::default(), showing(Top), showing(Right)] {
+        for mut camera in [Camera::close_up(), showing(Top), showing(Right)] {
             let start = pixel(&camera, anchor);
             camera.pan(anchor, drag, VIEWPORT);
             assert_same_pixel(pixel(&camera, anchor), start + drag);
@@ -714,7 +803,7 @@ mod tests {
     #[test]
     fn zoom_stops_at_its_limits_without_drifting() {
         let anchor = DVec3::new(0.0, 0.0, 50.0);
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         camera.focus_on(anchor);
         let start = pixel(&camera, anchor);
         for (scale, limit) in [(0.5, DISTANCE_LIMITS.0), (2.0, DISTANCE_LIMITS.1)] {
@@ -728,7 +817,7 @@ mod tests {
 
     #[test]
     fn dollying_through_empty_space_never_stalls() {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         camera.look(DVec2::new(0.0, 1.5)); // up at the sky
         let start = camera.eye();
         let mut last_step = f64::MAX;
@@ -752,7 +841,7 @@ mod tests {
 
     #[test]
     fn looking_around_does_not_move_the_eye_and_stops_at_vertical() {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         let eye = camera.eye();
         for turn in [DVec2::new(3.0, 9.0), DVec2::new(-1.0, -20.0)] {
             camera.look(turn);
@@ -763,7 +852,7 @@ mod tests {
 
     #[test]
     fn flying_forward_stays_level_even_when_looking_down() {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         camera.look(DVec2::new(0.0, -9.0));
         let before = camera.eye();
         camera.fly(DVec3::Y, false, FRAME);
@@ -774,7 +863,7 @@ mod tests {
     #[test]
     fn fly_speed_is_independent_of_frame_rate_and_direction() {
         let travelled = |direction: DVec3, sprint, frames: u32| {
-            let mut camera = Camera::default();
+            let mut camera = Camera::close_up();
             let before = camera.eye();
             for _ in 0..frames {
                 camera.fly(direction, sprint, Duration::from_secs(1) / frames);
@@ -807,7 +896,7 @@ mod tests {
 
     #[test]
     fn navigating_cancels_a_turn_in_progress() {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         camera.show(Top);
         camera.advance(FRAME * 5);
         camera.look(DVec2::new(0.0, 0.1));
@@ -853,7 +942,7 @@ mod tests {
     #[test]
     fn only_the_bottom_view_goes_beneath_the_floor() {
         for view in [Top, Front, Back, Left, Right] {
-            let mut camera = Camera::default();
+            let mut camera = Camera::close_up();
             camera.focus_on(DVec3::ZERO);
             camera.show(view);
             settle(&mut camera, |camera| {
@@ -900,15 +989,15 @@ mod tests {
 
     /// Orbited well below the floor, which starts unlocked.
     fn from_below() -> Camera {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         camera.orbit(DVec3::ZERO, DVec2::new(0.0, -300.0), VIEWPORT);
         camera
     }
 
     #[test]
     fn unlocked_camera_passes_freely_below_the_floor_and_back() {
-        assert!(!Camera::default().is_floor_locked());
-        assert!(!Camera::default().is_beneath_floor());
+        assert!(!Camera::close_up().is_floor_locked());
+        assert!(!Camera::close_up().is_beneath_floor());
         let mut camera = from_below();
         assert!(camera.eye().z < -50.0, "{}", camera.eye().z);
         assert!(camera.is_beneath_floor());
@@ -936,7 +1025,7 @@ mod tests {
 
     #[test]
     fn locking_from_above_changes_nothing_you_can_see() {
-        let mut camera = Camera::default();
+        let mut camera = Camera::close_up();
         let eye = camera.eye();
         camera.lock_floor(true);
         assert!(camera.is_floor_locked());

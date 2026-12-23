@@ -7,7 +7,7 @@ use glam::{DVec2, DVec3};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 
-use super::camera::{Camera, StandardView};
+use super::camera::{Camera, Projection, StandardView};
 use super::mesh::{Mesh, center_of};
 use super::picking::{body_under, surface_under};
 
@@ -72,6 +72,12 @@ impl Navigator {
         self.cursor
     }
 
+    /// Turns to a standard view of the model, or toggles its projection if already there.
+    pub fn show(&mut self, view: StandardView, bodies: &[Mesh]) {
+        self.camera.center_on(self.view_center(bodies));
+        self.camera.show(view);
+    }
+
     /// Keeps the camera above the floor, or lets it pass through.
     pub fn lock_floor(&mut self, locked: bool, bodies: &[Mesh]) {
         // Coming up from below turns about the model rather than wherever the pivot was left.
@@ -94,7 +100,11 @@ impl Navigator {
 
     /// Whether the view is changing by itself, so frames are needed without further input.
     pub fn is_moving(&self) -> bool {
-        self.camera.is_moving() || (self.is_looking() && self.fly_direction() != DVec3::ZERO)
+        self.camera.is_moving() || self.is_flying()
+    }
+
+    fn is_flying(&self) -> bool {
+        self.fly_direction() != DVec3::ZERO
     }
 
     /// Handles one event, returning whether the view needs redrawing.
@@ -164,14 +174,23 @@ impl Navigator {
             let elapsed = self.last_advance.map_or(Duration::ZERO, |last| {
                 now.duration_since(last).min(LONGEST_STEP)
             });
-            if self.is_looking() && self.fly_direction() != DVec3::ZERO {
-                let sprint = self.modifiers.shift_key();
-                self.camera.fly(self.fly_direction(), sprint, elapsed);
+            if self.is_flying() {
+                self.fly(elapsed);
             }
             self.camera.advance(elapsed);
         }
         // Time spent still must not count towards the next movement.
         self.last_advance = self.is_moving().then_some(now);
+    }
+
+    fn fly(&mut self, elapsed: Duration) {
+        let (direction, sprint) = (self.fly_direction(), self.modifiers.shift_key());
+        // Moving about must not cost the user a flat view they chose.
+        if self.camera.projection() == Projection::Orthographic && !self.is_looking() {
+            self.camera.slide(direction, sprint, elapsed);
+        } else {
+            self.camera.fly(direction, sprint, elapsed);
+        }
     }
 
     fn press(&mut self, button: MouseButton, bodies: &[Mesh]) {
@@ -249,15 +268,20 @@ impl Navigator {
         if self.modifiers.intersects(shortcut) {
             return false;
         }
+        let was_flying = self.is_flying();
         self.held_keys.insert(key);
+        if self.is_flying() && !was_flying && self.drag.is_none() {
+            // Flying speed follows the distance to whatever is ahead.
+            self.camera
+                .focus_on(self.anchor(self.viewport / 2.0, bodies));
+        }
         if key == FLOOR_LOCK_KEY {
             self.lock_floor(!self.camera.is_floor_locked(), bodies);
             return true;
         }
         match standard_view(key) {
             Some(view) if self.drag.is_none() => {
-                self.camera.center_on(self.view_center(bodies));
-                self.camera.show(view);
+                self.show(view, bodies);
                 true
             }
             _ => self.is_moving(),
@@ -328,7 +352,6 @@ mod tests {
     use winit::dpi::PhysicalPosition;
     use winit::event::{DeviceId, TouchPhase};
 
-    use super::super::camera::Projection;
     use super::*;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
@@ -352,7 +375,7 @@ mod tests {
                 Vec3::ONE,
             );
             Self {
-                navigator: Navigator::new(Camera::default(), VIEWPORT),
+                navigator: Navigator::new(Camera::close_up(), VIEWPORT),
                 bodies: vec![body],
                 now: Instant::now(),
             }
@@ -446,7 +469,6 @@ mod tests {
         let eye = rig.eye();
         rig.move_to(300.0, 300.0);
         rig.navigator.mouse_motion(DVec2::splat(50.0));
-        rig.key(KeyCode::KeyW);
         rig.frames(5);
         assert_eq!(rig.eye(), eye);
         assert!(!rig.navigator.is_moving());
@@ -480,25 +502,97 @@ mod tests {
     }
 
     #[test]
-    fn movement_keys_fly_only_while_looking() {
+    fn movement_keys_fly_whether_or_not_a_button_is_held() {
+        for button in [None, Some(MouseButton::Right), Some(MouseButton::Left)] {
+            let mut rig = Rig::new();
+            if let Some(button) = button {
+                rig.press(button);
+            }
+            let start = rig.eye();
+            assert!(rig.key(KeyCode::KeyE), "asks for the first frame");
+            rig.frames(5);
+            assert!(rig.eye().z > start.z + 1.0, "{button:?}");
+
+            rig.navigator.key_released(KeyCode::KeyE);
+            assert!(!rig.navigator.is_moving(), "{button:?} never comes to rest");
+            let stopped = rig.eye();
+            rig.frames(5);
+            assert_eq!(rig.eye(), stopped);
+        }
+    }
+
+    #[test]
+    fn movement_keys_slide_a_flat_view_without_leaving_it() {
+        for view in [KeyCode::Digit1, KeyCode::Digit3, KeyCode::Digit6] {
+            for (key, scene_moves) in [
+                (KeyCode::KeyW, DVec2::Y), // the view goes up, so the scene goes down
+                (KeyCode::KeyS, DVec2::NEG_Y),
+                (KeyCode::KeyD, DVec2::NEG_X),
+                (KeyCode::KeyA, DVec2::X),
+            ] {
+                let mut rig = Rig::new();
+                rig.show(view);
+                let shown = rig.navigator.camera.standard_view();
+                let before = rig.pixel(BODY_CENTER);
+                rig.key(key);
+                rig.frames(10);
+                let moved = rig.pixel(BODY_CENTER) - before;
+                assert!(
+                    moved.normalize().dot(scene_moves) > 0.999,
+                    "{key:?}: {moved}"
+                );
+                assert!(rig.is_orthographic());
+                assert_eq!(rig.navigator.camera.standard_view(), shown);
+            }
+        }
+    }
+
+    #[test]
+    fn a_view_key_is_obeyed_while_flying() {
         let mut rig = Rig::new();
-        rig.key(KeyCode::KeyE); // held before the button goes down
-        let start = rig.eye();
+        rig.key(KeyCode::KeyW);
         rig.frames(5);
-        assert_eq!(rig.eye(), start);
+        rig.show(KeyCode::Digit3);
+        assert!(rig.is_orthographic());
+        assert_eq!(
+            rig.navigator.camera.standard_view(),
+            Some(StandardView::Front)
+        );
+        assert!(
+            rig.navigator
+                .camera
+                .orientation()
+                .z_axis
+                .abs_diff_eq(DVec3::Y, 1e-9)
+        );
+    }
 
-        rig.press(MouseButton::Right);
-        assert!(rig.navigator.is_moving());
-        rig.frames(5);
-        let risen = rig.eye();
-        assert!(risen.z > start.z + 1.0, "{start} to {risen}");
+    #[test]
+    fn flying_speed_follows_the_distance_to_what_is_ahead() {
+        let first_steps = |held: Option<MouseButton>| {
+            let mut rig = Rig::new();
+            rig.navigator.camera = Camera::looking_at(
+                DVec3::new(0.0, 0.0, -4000.0), // far beyond the body
+                DVec3::new(0.0, -100.0, 130.0),
+            );
+            if let Some(button) = held {
+                rig.press(button);
+            }
+            let start = rig.eye();
+            rig.key(KeyCode::KeyD);
+            rig.frames(5);
+            rig.eye().distance(start)
+        };
+        let (free, looking) = (first_steps(None), first_steps(Some(MouseButton::Right)));
+        assert!((free - looking).abs() < 1e-6, "{free} and {looking}");
+    }
 
-        rig.navigator.key_released(KeyCode::KeyE);
+    #[test]
+    fn shortcuts_that_share_a_movement_key_do_not_fly() {
+        let mut rig = Rig::new();
+        rig.hold(ModifiersState::CONTROL);
+        assert!(!rig.key(KeyCode::KeyS));
         assert!(!rig.navigator.is_moving());
-        rig.key(KeyCode::KeyD);
-        rig.release(MouseButton::Right);
-        rig.frames(5);
-        assert_eq!(rig.eye(), risen);
     }
 
     #[test]
