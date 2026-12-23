@@ -13,6 +13,7 @@ pub enum Choice {
     /// The face that was right-clicked.
     SelectFace(u32),
     SnapToFloor,
+    ChangeSize,
     Move,
     Delete,
 }
@@ -79,6 +80,7 @@ fn rows(ui: &mut Ui, whole: Option<Standing>, face: Option<u32>) -> Option<Choic
         row(Some(Choice::SelectWhole), "Select whole object", "");
     }
     row(Some(Choice::Move), "Move", "");
+    row(Some(Choice::ChangeSize), "Change size", "");
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
 }
@@ -129,6 +131,7 @@ mod tests {
         for (words, choice) in [
             ("Select whole object", Choice::SelectWhole),
             ("Move", Choice::Move),
+            ("Change size", Choice::ChangeSize),
             ("Delete object", Choice::Delete),
         ] {
             let mut rig = Rig::opened_at(AT);

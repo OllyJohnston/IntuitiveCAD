@@ -8,7 +8,7 @@ use glam::DVec3;
 
 use super::{BACKDROP, MARGIN, PANEL_GAP, to_color};
 use crate::kernel::protocol::{BodyId, Boolean, KernelCommand, Past, Row, RowState, StepId, Turn};
-use crate::units::LengthUnit;
+use crate::units::{LengthUnit, percentage};
 use crate::viewport::axes::Axis;
 use crate::viewport::guides::OVERHANG_COLOR;
 
@@ -271,7 +271,16 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let by = unit.describe_change(*distance);
             [format!("Extrude a face of {name}"), by]
         }
-        KernelCommand::ResizeBody { size, .. } => [format!("Resize {name}"), sides(*size)],
+        KernelCommand::ResizeBody { size, length, .. } => {
+            let length = unit.describe(*length);
+            [
+                format!("Resize {name}"),
+                format!("{} {length}", size.name()),
+            ]
+        }
+        KernelCommand::ScaleBody { factor, .. } => {
+            [format!("Scale {name}"), format!("{}%", percentage(*factor))]
+        }
         KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
         KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
         KernelCommand::FilletEdges { radius, .. } => {
@@ -322,6 +331,7 @@ mod tests {
 
     use super::*;
     use crate::ui::test_support::Screen;
+    use crate::viewport::changes::{End, Size};
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const ROOM: Rect = Rect::from_min_max(pos2(12.0, 12.0), pos2(400.0, 500.0));
@@ -448,6 +458,21 @@ mod tests {
         let both = slide(DVec3::new(1e-9, -3.0, 12.5));
         assert_eq!(millimetre(both), "Move box 1 | Y -3 mm, height +12.5 mm");
         let body = BodyId(6);
+        for (size, expected) in [
+            (Size::Along(Axis::X, End::Max), "Resize box 1 | Width 45 mm"),
+            (
+                Size::Along(Axis::Z, End::Min),
+                "Resize box 1 | Height 45 mm",
+            ),
+            (Size::Diameter(Axis::Z), "Resize box 1 | Diameter 45 mm"),
+        ] {
+            let length = 45.0;
+            let resize = KernelCommand::ResizeBody { body, size, length };
+            assert_eq!(millimetre(resize), expected);
+        }
+        let factor = 1.255;
+        let scale = KernelCommand::ScaleBody { body, factor };
+        assert_eq!(millimetre(scale), "Scale box 1 | 125.5%");
         let snap = KernelCommand::SnapToFloor { body };
         assert_eq!(millimetre(snap), "Snap box 1 to floor | ");
         assert_eq!(

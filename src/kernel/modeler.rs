@@ -198,8 +198,10 @@ mod tests {
 
     use glam::{DVec3, Vec3};
 
-    use super::super::protocol::{Anchor, Boolean, RowState};
+    use super::super::protocol::{Boolean, RowState};
     use super::*;
+    use crate::viewport::axes::Axis;
+    use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::mesh::Mesh;
 
@@ -396,8 +398,8 @@ mod tests {
         let mut modeler = modeler();
         let resized = modeler.execute(KernelCommand::ResizeBody {
             body: BLOCK,
-            size: DVec3::new(20.0, 20.0, 35.0),
-            anchors: [Anchor::Min; 3],
+            size: Size::Along(Axis::Z, End::Max),
+            length: 35.0,
         });
         let (_, mesh, _) = updated(resized);
         assert_eq!(highest(&mesh), 35.0);
@@ -531,6 +533,46 @@ mod tests {
     }
 
     #[test]
+    fn each_new_size_and_scale_stands_without_the_edits_before_it() {
+        let resize = |axis, length| KernelCommand::ResizeBody {
+            body: BLOCK,
+            size: Size::Along(axis, End::Max),
+            length,
+        };
+        let double = KernelCommand::ScaleBody {
+            body: BLOCK,
+            factor: 2.0,
+        };
+        let mut modeler = modeler();
+        for command in [
+            resize(Axis::Z, 50.0),
+            resize(Axis::X, 35.0),
+            slide(DVec3::X * 100.0),
+            double,
+        ] {
+            updated(modeler.execute(command));
+        }
+        let bounds = |modeler: &Modeler| modeler.bodies[&BLOCK].contact.bounds;
+        let after = |modeler: &mut Modeler, row: usize| {
+            switch(modeler, row, false);
+            let bounds = bounds(modeler);
+            switch(modeler, row, true);
+            bounds
+        };
+        let corner = DVec3::X * 100.0;
+        let all = [corner, corner + DVec3::new(70.0, 40.0, 100.0)];
+        assert_eq!(bounds(&modeler), all);
+        // Only the height goes back.
+        let low = [corner, corner + DVec3::new(70.0, 40.0, 40.0)];
+        assert_eq!(after(&mut modeler, 2), low);
+        // It is as big as before, where it was before it moved.
+        assert_eq!(after(&mut modeler, 4), all.map(|point| point - corner));
+        let small = [corner, corner + DVec3::new(35.0, 20.0, 50.0)];
+        assert_eq!(after(&mut modeler, 5), small);
+        assert_eq!(bounds(&modeler), all);
+    }
+
+    #[test]
     fn switching_an_edit_off_keeps_the_later_ones_and_on_again_brings_it_back() {
         let mut modeler = edited();
         let before = model(&modeler);
@@ -611,12 +653,11 @@ mod tests {
     #[test]
     fn an_edit_that_is_no_longer_possible_says_why_and_the_rest_still_works() {
         let mut modeler = modeler();
-        let tall = KernelCommand::ResizeBody {
+        let bigger = KernelCommand::ScaleBody {
             body: BLOCK,
-            size: DVec3::splat(60.0),
-            anchors: [Anchor::Min; 3],
+            factor: 3.0,
         };
-        updated(modeler.execute(tall));
+        updated(modeler.execute(bigger));
         let edge = modeler.bodies[&BLOCK].mesh.outline[0].edge;
         let round = KernelCommand::FilletEdges {
             body: BLOCK,

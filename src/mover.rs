@@ -1,49 +1,30 @@
-//! Moving bodies by dragging or typing, and the wait for the kernel to follow.
+//! Changing bodies by dragging or typing, and the wait for the kernel to follow.
 
 use glam::DVec3;
 
 use crate::kernel::protocol::{BodyId, KernelCommand, KernelResult};
+use crate::shape_maker::SIZE_LIMITS;
 use crate::snap::Snap;
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
-use crate::viewport::floor_contact::FloorContact;
-use crate::viewport::mesh::Mesh;
+use crate::viewport::changes::{Change, Size};
 use crate::viewport::picking::{MIN_SLOPE, Ray, plane_under};
+use crate::viewport::sizes::{Pull, Side, Sizes, corner_of};
 
 /// How far from the origin, in millimetres, a body can be moved.
 pub const REACH: f64 = 100_000.0;
+/// How finely dragging scales a body while snapping is on.
+const SCALE_STEP: f64 = 0.01;
 
-/// Where a body is said to be: its lowest corner along X, Y and Z, except that anything round is
-/// placed by its middle. Its height is always that of its lowest point.
-pub fn position_of(mesh: &Mesh, contact: &FloorContact) -> DVec3 {
-    let [min, max] = contact.bounds;
-    let is_whole = |bounds: [DVec3; 2]| {
-        bounds[0].abs_diff_eq(min, ROUNDING) && bounds[1].abs_diff_eq(max, ROUNDING)
-    };
-    let round = mesh.rounds.iter().find(|round| is_whole(round.bounds()));
-    let Some(round) = round else {
-        return min;
-    };
-    let along = round.ends[1] - round.ends[0];
-    let middle = min.midpoint(max);
-    let across = |axis: usize| along[axis].abs() < ROUNDING;
-    DVec3::new(
-        if across(0) { middle.x } else { min.x },
-        if across(1) { middle.y } else { min.y },
-        min.z,
-    )
-}
-
-/// How many millimetres apart two sums of the same lengths may come out.
-const ROUNDING: f64 = 1e-6;
-
-/// What the pointer has hold of, which decides the ways that a body can go.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the pointer has hold of, which decides how a body can change.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Grip {
     /// An arrow.
     Arrow(Axis),
     /// The body itself, which slides level with a work plane.
     Body(WorkPlane),
+    /// Something on the body that changes its size.
+    Size(Pull),
 }
 
 impl Grip {
@@ -51,84 +32,182 @@ impl Grip {
         match self {
             Self::Arrow(own) => own == axis,
             Self::Body(plane) => plane.axes().contains(&axis),
+            Self::Size(_) => false,
         }
-    }
-
-    /// Which point the ray is aimed at, out of all those that `from` could be moved to. There is
-    /// none when it is aimed too nearly along the way to go, or past the horizon.
-    fn aimed_at(self, from: DVec3, ray: Ray) -> Option<DVec3> {
-        let origin = ray.origin - from;
-        match self {
-            Self::Body(plane) => plane_under(Ray { origin, ..ray }, plane),
-            Self::Arrow(axis) => {
-                let along = axis.direction();
-                let slant = along.dot(ray.direction);
-                let spread = 1.0 - slant * slant;
-                let ahead = -origin.dot(ray.direction);
-                let distance = (slant * ahead + origin.dot(along)) / spread;
-                let is_ahead = ahead + distance * slant > 0.0;
-                (spread >= MIN_SLOPE * MIN_SLOPE && is_ahead).then(|| along * distance)
-            }
-        }
-        .map(|by| from + by)
     }
 }
 
+/// The point on a line that a ray passes nearest to. There is none when it is aimed too nearly
+/// along the line, or when that point is behind it.
+fn nearest_on_line(from: DVec3, along: DVec3, ray: Ray) -> Option<DVec3> {
+    let origin = ray.origin - from;
+    let slant = along.dot(ray.direction);
+    let spread = 1.0 - slant * slant;
+    let ahead = -origin.dot(ray.direction);
+    let distance = (slant * ahead + origin.dot(along)) / spread;
+    let is_ahead = ahead + distance * slant > 0.0;
+    (spread >= MIN_SLOPE * MIN_SLOPE && is_ahead).then(|| from + along * distance)
+}
+
+/// A body in hand.
 #[derive(Clone, Copy, Debug)]
-struct Carried {
-    body: BodyId,
-    grip: Grip,
-    /// Where the body was.
-    from: DVec3,
+pub struct Carried {
+    pub body: BodyId,
+    pub grip: Grip,
+    /// The box around the body, and where it was, when it was taken hold of.
+    pub bounds: [DVec3; 2],
+    pub from: DVec3,
     /// The point that stays under the pointer.
     held: DVec3,
-    by: DVec3,
+    /// What has come of it so far.
+    pub change: Option<Change>,
+}
+
+impl Carried {
+    /// Which point the ray is aimed at, out of all those that `from` could be brought to.
+    fn aimed_at(&self, from: DVec3, ray: Ray) -> Option<DVec3> {
+        let along = match self.grip {
+            Grip::Body(plane) => {
+                let origin = ray.origin - from;
+                return plane_under(Ray { origin, ..ray }, plane).map(|by| from + by);
+            }
+            Grip::Arrow(axis) => axis.direction(),
+            Grip::Size(Pull::Side(side)) => side.end.outwards(side.axis),
+            Grip::Size(Pull::Corner(ends)) => {
+                (corner_of(self.bounds, ends) - self.from).try_normalize()?
+            }
+        };
+        nearest_on_line(from, along, ray)
+    }
+
+    /// What to do to the body so that the point held comes to `aimed_at`.
+    fn change_for(&self, aimed_at: DVec3, snap: Snap, unit: LengthUnit) -> Option<Change> {
+        let by = aimed_at - self.held;
+        match self.grip {
+            Grip::Arrow(_) | Grip::Body(_) => {
+                let wanted = self.from + by;
+                let mut to = self.from;
+                for axis in Axis::ALL
+                    .into_iter()
+                    .filter(|&axis| self.grip.moves_along(axis))
+                {
+                    let axis = axis as usize;
+                    to[axis] = snap.round(wanted[axis], unit).clamp(-REACH, REACH);
+                }
+                let by = to - self.from;
+                (by != DVec3::ZERO).then_some(Change::Move(by))
+            }
+            Grip::Size(Pull::Side(side)) => {
+                let length = self.length_for(side, by, snap, unit);
+                let size = side.size;
+                (length != size.within(self.bounds)).then_some(Change::Resize { size, length })
+            }
+            Grip::Size(Pull::Corner(ends)) => {
+                let reach = corner_of(self.bounds, ends) - self.from;
+                let factor = 1.0 + by.dot(reach) / reach.length_squared();
+                let factor = if snap.is_on {
+                    (factor / SCALE_STEP).round() * SCALE_STEP
+                } else {
+                    factor
+                };
+                let [least, most] = scale_limits(self.bounds);
+                let factor = factor.clamp(least, most);
+                (factor != 1.0).then_some(Change::Scale(factor))
+            }
+        }
+    }
+
+    /// How long to make a size by pulling a side this far. Flat sides come to rest on whole steps
+    /// from the origin, and diameters are whole steps themselves.
+    fn length_for(&self, side: Side, by: DVec3, snap: Snap, unit: LengthUnit) -> f64 {
+        let outwards = side.end.outwards(side.axis);
+        let before = side.size.within(self.bounds);
+        let length = match side.size {
+            Size::Along(axis, end) => {
+                let axis = axis as usize;
+                let wanted = self.bounds[end as usize][axis] + by[axis];
+                let opposite = self.bounds[1 - end as usize][axis];
+                (snap.round(wanted, unit) - opposite) * outwards[axis]
+            }
+            Size::Diameter(_) => {
+                // One that lies on something only grows upwards, by all of the diameter.
+                let share = if side.axis == Axis::Z { 1.0 } else { 2.0 };
+                snap.round(before + by.dot(outwards) * share, unit)
+            }
+        };
+        let least = side.least.max(SIZE_LIMITS.0);
+        length.clamp(least, SIZE_LIMITS.1.max(least))
+    }
+}
+
+/// The least and the most times as big that a body can be made.
+fn scale_limits([min, max]: [DVec3; 2]) -> [f64; 2] {
+    let size = max - min;
+    let least = SIZE_LIMITS.0 / size.min_element();
+    let most = SIZE_LIMITS.1 / size.max_element();
+    // A body already past a limit can stay as it is.
+    [least.min(1.0), most.max(1.0)]
+}
+
+/// Why a body cannot be changed that way, in words for the user.
+fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> {
+    let (least, most) = SIZE_LIMITS;
+    let is_within = match change {
+        Change::Move(_) => true,
+        Change::Resize { size, length } => {
+            let side = sizes.sides.iter().find(|side| side.size == size);
+            if length >= least && side.is_some_and(|side| length < side.least) {
+                return Some("Another part of the object is in the way.".into());
+            }
+            (least..=most).contains(&length)
+        }
+        Change::Scale(factor) => {
+            let [least, most] = scale_limits(sizes.bounds);
+            (least..=most).contains(&factor)
+        }
+    };
+    let [least, most] = [least, most].map(|limit| unit.describe(limit));
+    (!is_within).then(|| format!("Sizes can be from {least} to {most}."))
 }
 
 #[derive(Debug, Default)]
 pub struct Mover {
     carried: Option<Carried>,
-    /// The moves that the kernel has yet to answer, in the order they were asked for.
-    asked: Vec<(BodyId, DVec3)>,
-    /// Why the last move was not possible, in words for the user.
-    failure: Option<String>,
+    /// The changes that the kernel has yet to answer, in the order they were asked for.
+    asked: Vec<(BodyId, Change)>,
+    /// The body that the last change was not possible for, and why, in words for the user.
+    failure: Option<(BodyId, String)>,
 }
 
 impl Mover {
-    /// Takes hold of a body that is at `position`, near a point on it or on its arrow.
-    pub fn grab(&mut self, body: BodyId, grip: Grip, position: DVec3, near: DVec3, ray: Ray) {
-        self.carried = Some(Carried {
+    /// Takes hold of a body with these sizes, near a point on it or on what it is dragged by.
+    pub fn grab(&mut self, body: BodyId, grip: Grip, sizes: &Sizes, near: DVec3, ray: Ray) {
+        let mut carried = Carried {
             body,
             grip,
-            from: position,
-            held: grip.aimed_at(near, ray).unwrap_or(near),
-            by: DVec3::ZERO,
-        });
+            bounds: sizes.bounds,
+            from: sizes.position,
+            held: near,
+            change: None,
+        };
+        carried.held = carried.aimed_at(near, ray).unwrap_or(near);
+        self.carried = Some(carried);
     }
 
     /// Follows the pointer in whole steps from the origin, so that a body comes to rest exactly on
-    /// the floor. Where the pointer aims at nothing, the body stays where it was.
+    /// the floor. Where the pointer aims at nothing, the body stays as it was.
     pub fn carry(&mut self, ray: Ray, snap: Snap, unit: LengthUnit) {
-        let Some(carried) = &mut self.carried else {
-            return;
-        };
-        let Some(aimed_at) = carried.grip.aimed_at(carried.held, ray) else {
-            return;
-        };
-        let wanted = carried.from + aimed_at - carried.held;
-        for axis in Axis::ALL {
-            if carried.grip.moves_along(axis) {
-                let axis = axis as usize;
-                let to = snap.round(wanted[axis], unit).clamp(-REACH, REACH);
-                carried.by[axis] = to - carried.from[axis];
-            }
+        if let Some(carried) = &mut self.carried
+            && let Some(aimed_at) = carried.aimed_at(carried.held, ray)
+        {
+            carried.change = carried.change_for(aimed_at, snap, unit);
         }
     }
 
-    /// Lets go of a body where it is, and works out what to ask of the kernel.
+    /// Lets go of a body as it is, and works out what to ask of the kernel.
     pub fn release(&mut self) -> Option<KernelCommand> {
         let carried = self.carried.take()?;
-        self.move_by(carried.body, carried.by)
+        Some(self.expect(carried.body, carried.change?))
     }
 
     /// Puts back what was being carried.
@@ -136,49 +215,53 @@ impl Mover {
         self.carried = None;
     }
 
-    /// Works out what to ask of the kernel to move a body, unless it is there already.
-    pub fn move_by(&mut self, body: BodyId, by: DVec3) -> Option<KernelCommand> {
-        if by == DVec3::ZERO {
-            return None;
-        }
-        self.expect(body, by);
-        Some(KernelCommand::MoveBody { body, by })
+    /// Works out what to ask of the kernel to change a body with these sizes, if it is possible.
+    pub fn ask(
+        &mut self,
+        body: BodyId,
+        change: Change,
+        sizes: &Sizes,
+        unit: LengthUnit,
+    ) -> Option<KernelCommand> {
+        self.failure = objection(change, sizes, unit).map(|reason| (body, reason));
+        self.failure.is_none().then(|| self.expect(body, change))
     }
 
     /// Works out what to ask of the kernel to put a body on the floor, which is this far away.
     pub fn snap_to_floor(&mut self, body: BodyId, to_floor: DVec3) -> KernelCommand {
-        self.expect(body, to_floor);
+        self.expect(body, Change::Move(to_floor));
         KernelCommand::SnapToFloor { body }
     }
 
-    /// Takes note of a move that the kernel is about to be asked for.
-    fn expect(&mut self, body: BodyId, by: DVec3) {
+    /// Takes note of a change that the kernel is about to be asked for.
+    fn expect(&mut self, body: BodyId, change: Change) -> KernelCommand {
         self.failure = None;
         if let Some(carried) = self.carried.as_mut().filter(|carried| carried.body == body) {
-            carried.from += by;
+            carried.bounds = change.bounds(carried.bounds, carried.from);
+            if let Change::Move(by) = change {
+                carried.from += by;
+            }
         }
-        self.asked.push((body, by));
+        self.asked.push((body, change));
+        change.command(body)
     }
 
-    /// What is being carried, and how far it has come.
-    pub fn carried(&self) -> Option<(BodyId, Grip, DVec3)> {
-        self.carried
-            .map(|carried| (carried.body, carried.grip, carried.by))
+    pub fn carried(&self) -> Option<&Carried> {
+        self.carried.as_ref()
     }
 
-    /// How far a body is from where the kernel last said it was.
-    pub fn offset(&self, body: BodyId) -> DVec3 {
+    /// How a body differs from what the kernel last said of it, in the order that it came about.
+    pub fn pending(&self, body: BodyId) -> Vec<Change> {
         let asked = self.asked.iter().copied();
-        let carried = self.carried.map(|carried| (carried.body, carried.by));
-        asked
-            .chain(carried)
-            .filter(|(moved, _)| *moved == body)
-            .map(|(_, by)| by)
-            .sum()
+        let carried = self.carried.and_then(|it| Some((it.body, it.change?)));
+        let own = asked.chain(carried).filter(|(changed, _)| *changed == body);
+        own.map(|(_, change)| change).collect()
     }
 
-    pub fn failure(&self) -> Option<&str> {
-        self.failure.as_deref()
+    /// Why the last change to a body was not possible.
+    pub fn failure(&self, body: BodyId) -> Option<&str> {
+        let (failed, reason) = self.failure.as_ref()?;
+        (*failed == body).then_some(reason)
     }
 
     pub fn forget_failure(&mut self) {
@@ -197,7 +280,7 @@ impl Mover {
                 ..
             } => {
                 if self.answer(*body) {
-                    self.failure = Some(message.clone());
+                    self.failure = Some((*body, message.clone()));
                 }
             }
             KernelResult::BodyDeleted { body } => self.forget(*body),
@@ -213,13 +296,13 @@ impl Mover {
 
     /// Lets go of a body that is no longer there.
     fn forget(&mut self, body: BodyId) {
-        self.asked.retain(|(moved, _)| *moved != body);
+        self.asked.retain(|(changed, _)| *changed != body);
         self.carried.take_if(|carried| carried.body == body);
     }
 
-    /// Crosses off the first move of a body, and reports whether there was one.
+    /// Crosses off the first change to a body, and reports whether there was one.
     fn answer(&mut self, body: BodyId) -> bool {
-        let first = self.asked.iter().position(|(moved, _)| *moved == body);
+        let first = self.asked.iter().position(|(changed, _)| *changed == body);
         first.map(|index| self.asked.remove(index)).is_some()
     }
 }
@@ -232,6 +315,9 @@ mod tests {
     use crate::kernel::protocol::Updated;
     use crate::snap::Step;
     use crate::viewport::camera::Camera;
+    use crate::viewport::changes::End;
+    use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::mesh::Mesh;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const BODY: BodyId = BodyId(4);
@@ -256,13 +342,36 @@ mod tests {
     fn carried(grip: Grip, from: DVec3, to: DVec3, snap: Snap) -> Mover {
         let camera = Camera::close_up();
         let mut mover = Mover::default();
-        mover.grab(BODY, grip, from, HELD, towards(&camera, HELD));
+        mover.grab(BODY, grip, &block(from), HELD, towards(&camera, HELD));
         mover.carry(towards(&camera, to), snap, UNIT);
         mover
     }
 
+    /// The sizes of a box of 30 by 20 by 10 mm.
+    fn block(at: DVec3) -> Sizes {
+        Sizes::of_box([at, at + DVec3::new(30.0, 20.0, 10.0)])
+    }
+
     fn by(mover: &Mover) -> DVec3 {
-        mover.carried().expect("held").2
+        match mover.carried().expect("held").change {
+            Some(Change::Move(by)) => by,
+            None => DVec3::ZERO,
+            change => panic!("{change:?}"),
+        }
+    }
+
+    fn shove(mover: &mut Mover, body: BodyId, by: DVec3) {
+        let command = mover.ask(body, Change::Move(by), &block(DVec3::ZERO), UNIT);
+        assert_eq!(command, Some(KernelCommand::MoveBody { body, by }));
+    }
+
+    /// How far a body is from where the kernel last said it was.
+    fn offset(mover: &Mover, body: BodyId) -> DVec3 {
+        let by = |change| match change {
+            Change::Move(by) => by,
+            _ => panic!("{change:?}"),
+        };
+        mover.pending(body).into_iter().map(by).sum()
     }
 
     fn answer(body: BodyId) -> KernelResult {
@@ -337,7 +446,13 @@ mod tests {
         let mut camera = Camera::close_up();
         let mut mover = Mover::default();
         let grip = Grip::Body(WorkPlane::XY);
-        mover.grab(BODY, grip, DVec3::ZERO, HELD, towards(&camera, HELD));
+        mover.grab(
+            BODY,
+            grip,
+            &block(DVec3::ZERO),
+            HELD,
+            towards(&camera, HELD),
+        );
         let pointer = DVec2::new(700.0, 300.0);
         for _ in 0..5 {
             camera.zoom(DVec3::new(30.0, 10.0, 0.0), 0.9);
@@ -376,11 +491,15 @@ mod tests {
             Some(KernelCommand::MoveBody { body: BODY, by }) if by == DVec3::X * 8.0
         ));
         assert!(mover.release().is_none());
-        assert_eq!(mover.offset(BODY), DVec3::X * 8.0, "it must not jump back");
+        assert_eq!(
+            offset(&mover, BODY),
+            DVec3::X * 8.0,
+            "it must not jump back"
+        );
 
         let mut mover = carried(Grip::Arrow(Axis::X), DVec3::ZERO, to, whole());
         mover.cancel();
-        assert_eq!(mover.offset(BODY), DVec3::ZERO);
+        assert_eq!(offset(&mover, BODY), DVec3::ZERO);
         assert!(mover.release().is_none());
 
         let mut mover = carried(Grip::Arrow(Axis::X), DVec3::ZERO, HELD, whole());
@@ -390,40 +509,41 @@ mod tests {
     #[test]
     fn moves_add_up_until_each_is_answered() {
         let mut mover = Mover::default();
-        assert!(mover.move_by(BODY, DVec3::X).is_some());
-        assert!(mover.move_by(BODY, DVec3::Y * 2.0).is_some());
-        assert!(mover.move_by(OTHER, DVec3::Z).is_some());
-        assert_eq!(mover.offset(BODY), DVec3::new(1.0, 2.0, 0.0));
+        shove(&mut mover, BODY, DVec3::X);
+        shove(&mut mover, BODY, DVec3::Y * 2.0);
+        shove(&mut mover, OTHER, DVec3::Z);
+        assert_eq!(offset(&mover, BODY), DVec3::new(1.0, 2.0, 0.0));
         mover.hear(&answer(BODY));
-        assert_eq!(mover.offset(BODY), DVec3::Y * 2.0);
-        assert_eq!(mover.offset(OTHER), DVec3::Z);
+        assert_eq!(offset(&mover, BODY), DVec3::Y * 2.0);
+        assert_eq!(offset(&mover, OTHER), DVec3::Z);
         mover.hear(&answer(BODY));
-        assert_eq!(mover.offset(BODY), DVec3::ZERO);
+        assert_eq!(offset(&mover, BODY), DVec3::ZERO);
         // Something else about the body changed.
         mover.hear(&answer(BODY));
-        assert_eq!(mover.offset(OTHER), DVec3::Z);
+        assert_eq!(offset(&mover, OTHER), DVec3::Z);
     }
 
     #[test]
     fn a_move_typed_just_before_a_drag_counts_towards_where_the_drag_ends() {
         let mut mover = carried(Grip::Arrow(Axis::X), DVec3::ZERO, HELD, whole());
-        mover.move_by(BODY, DVec3::X * 0.25);
+        shove(&mut mover, BODY, DVec3::X * 0.25);
         let camera = Camera::close_up();
         mover.carry(towards(&camera, HELD + DVec3::X * 3.0), whole(), UNIT);
-        assert_eq!(mover.offset(BODY), DVec3::X * 3.0);
+        assert_eq!(offset(&mover, BODY), DVec3::X * 3.0);
     }
 
     #[test]
     fn a_refused_move_goes_back_and_says_why() {
         let mut mover = Mover::default();
         mover.hear(&refusal(BODY));
-        assert_eq!(mover.failure(), None, "that was about something else");
-        mover.move_by(BODY, DVec3::X);
+        assert_eq!(mover.failure(BODY), None, "that was about something else");
+        shove(&mut mover, BODY, DVec3::X);
         mover.hear(&refusal(BODY));
-        assert_eq!(mover.offset(BODY), DVec3::ZERO);
-        assert_eq!(mover.failure(), Some("Too far."));
-        mover.move_by(BODY, DVec3::Y);
-        assert_eq!(mover.failure(), None);
+        assert_eq!(offset(&mover, BODY), DVec3::ZERO);
+        assert_eq!(mover.failure(BODY), Some("Too far."));
+        assert_eq!(mover.failure(OTHER), None, "it has nothing to do with that");
+        shove(&mut mover, BODY, DVec3::Y);
+        assert_eq!(mover.failure(BODY), None);
     }
 
     fn rebuilt(updated: &[BodyId], removed: &[BodyId]) -> KernelResult {
@@ -446,14 +566,14 @@ mod tests {
     #[test]
     fn undoing_something_does_not_answer_a_move_made_since() {
         let mut mover = Mover::default();
-        mover.move_by(BODY, DVec3::X);
+        shove(&mut mover, BODY, DVec3::X);
         mover.hear(&rebuilt(&[BODY], &[]));
-        assert_eq!(mover.offset(BODY), DVec3::X);
+        assert_eq!(offset(&mover, BODY), DVec3::X);
         mover.hear(&answer(BODY));
-        assert_eq!(mover.offset(BODY), DVec3::ZERO);
-        mover.move_by(BODY, DVec3::X);
+        assert_eq!(offset(&mover, BODY), DVec3::ZERO);
+        shove(&mut mover, BODY, DVec3::X);
         mover.hear(&rebuilt(&[], &[BODY]));
-        assert_eq!(mover.offset(BODY), DVec3::ZERO, "it is not there to move");
+        assert_eq!(offset(&mover, BODY), DVec3::ZERO, "it is not there to move");
     }
 
     #[test]
@@ -473,48 +593,175 @@ mod tests {
     #[test]
     fn a_body_is_shown_on_the_floor_before_the_kernel_has_put_it_there() {
         let mut mover = Mover::default();
-        mover.move_by(BODY, DVec3::X);
+        shove(&mut mover, BODY, DVec3::X);
         let command = mover.snap_to_floor(BODY, DVec3::Z * -7.5);
         assert_eq!(command, KernelCommand::SnapToFloor { body: BODY });
-        mover.move_by(BODY, DVec3::Y);
-        assert_eq!(mover.offset(BODY), DVec3::new(1.0, 1.0, -7.5));
+        shove(&mut mover, BODY, DVec3::Y);
+        assert_eq!(offset(&mover, BODY), DVec3::new(1.0, 1.0, -7.5));
         // Each answer is for one of them, in turn.
         mover.hear(&answer(BODY));
-        assert_eq!(mover.offset(BODY), DVec3::new(0.0, 1.0, -7.5));
+        assert_eq!(offset(&mover, BODY), DVec3::new(0.0, 1.0, -7.5));
         mover.hear(&answer(BODY));
-        assert_eq!(mover.offset(BODY), DVec3::Y);
+        assert_eq!(offset(&mover, BODY), DVec3::Y);
     }
 
     #[test]
     fn a_deleted_body_is_let_go_of() {
         let mut mover = carried(Grip::Arrow(Axis::X), DVec3::ZERO, HELD, whole());
-        mover.move_by(BODY, DVec3::X);
+        shove(&mut mover, BODY, DVec3::X);
         mover.hear(&KernelResult::BodyDeleted { body: BODY });
-        assert_eq!(mover.offset(BODY), DVec3::ZERO);
+        assert_eq!(offset(&mover, BODY), DVec3::ZERO);
         assert!(mover.carried().is_none());
     }
 
-    #[test]
-    fn a_box_is_placed_by_its_lowest_corner_and_a_cylinder_by_its_middle() {
-        let place = |mesh: &Mesh| position_of(mesh, &FloorContact::of(mesh).expect("not empty"));
-        let mut block = Mesh::default();
-        // Across the axes, where the corner nearest the origin would keep changing.
-        block.push_box(
-            Vec3::new(-20.0, 5.0, 2.0),
-            Vec3::new(10.0, 9.0, 8.0),
-            Vec3::ONE,
-        );
-        assert_eq!(place(&block), DVec3::new(-20.0, 5.0, 2.0));
+    fn side(axis: Axis, end: End) -> Grip {
+        let sizes = block(DVec3::ZERO);
+        let side = sizes.sides.into_iter();
+        let mut side = side.filter(|side| side.axis == axis && side.end == end);
+        Grip::Size(Pull::Side(side.next().expect("a flat side")))
+    }
 
-        let rod = |from: DVec3, along: DVec3| Mesh::rod([from, from + along], 4.0, Vec3::ONE);
-        let base = DVec3::new(30.0, -12.0, 7.0);
-        for (along, expected) in [
-            (DVec3::Z * 25.0, base),
-            (DVec3::X * 25.0, DVec3::new(30.0, -12.0, 3.0)),
-            (DVec3::Y * -25.0, DVec3::new(30.0, -37.0, 3.0)),
-        ] {
-            let place = place(&rod(base, along));
-            assert!(place.abs_diff_eq(expected, 1e-9), "{along}: {place}");
+    fn change(mover: &Mover) -> Option<Change> {
+        mover.carried().expect("held").change
+    }
+
+    fn resize(axis: Axis, end: End, length: f64) -> Option<Change> {
+        let size = Size::Along(axis, end);
+        Some(Change::Resize { size, length })
+    }
+
+    #[test]
+    fn a_side_follows_the_pointer_and_stops_on_whole_steps() {
+        for axis in Axis::ALL {
+            for end in End::ALL {
+                let before = Size::Along(axis, end).within(block(DVec3::ZERO).bounds);
+                let to = HELD + end.outwards(axis) * 4.3;
+                let pulled = carried(side(axis, end), DVec3::ZERO, to, whole());
+                assert_eq!(change(&pulled), resize(axis, end, before + 4.0));
+                let pulled = carried(side(axis, end), DVec3::ZERO, to, FREE);
+                let Some(Change::Resize { length, .. }) = change(&pulled) else {
+                    panic!("{:?}", change(&pulled));
+                };
+                assert!((length - before - 4.3).abs() < 1e-9);
+            }
         }
+        // The side itself comes to rest on a step, wherever the opposite one is.
+        let hovering = DVec3::Z * 0.25;
+        let to = HELD + DVec3::Z * 5.0;
+        let pulled = carried(side(Axis::Z, End::Max), hovering, to, whole());
+        assert_eq!(change(&pulled), resize(Axis::Z, End::Max, 14.75));
+        let to = HELD - DVec3::Z * 0.2;
+        let pulled = carried(side(Axis::Z, End::Min), hovering, to, whole());
+        assert_eq!(change(&pulled), resize(Axis::Z, End::Min, 10.25));
+        let back = carried(side(Axis::X, End::Max), DVec3::ZERO, HELD, whole());
+        assert_eq!(change(&back), None, "it is as it was");
+    }
+
+    #[test]
+    fn a_side_is_not_pushed_through_the_opposite_one_or_into_another_part() {
+        let to = HELD - DVec3::X * 200.0;
+        let pushed = carried(side(Axis::X, End::Max), DVec3::ZERO, to, whole());
+        assert_eq!(change(&pushed), resize(Axis::X, End::Max, SIZE_LIMITS.0));
+        let Grip::Size(Pull::Side(mut part)) = side(Axis::X, End::Max) else {
+            unreachable!();
+        };
+        part.least = 17.5;
+        let pushed = carried(Grip::Size(Pull::Side(part)), DVec3::ZERO, to, whole());
+        assert_eq!(change(&pushed), resize(Axis::X, End::Max, 17.5));
+    }
+
+    #[test]
+    fn the_side_of_a_cylinder_changes_all_of_its_diameter() {
+        // Upright it grows both ways, but lying down only up from what it lies on.
+        for (about, axis, share) in [
+            (Axis::Z, Axis::X, 2.0),
+            (Axis::X, Axis::Y, 2.0),
+            (Axis::X, Axis::Z, 1.0),
+        ] {
+            let Grip::Size(Pull::Side(mut part)) = side(axis, End::Max) else {
+                unreachable!();
+            };
+            part.size = Size::Diameter(about);
+            let before = part.size.within(block(DVec3::ZERO).bounds);
+            let to = HELD + axis.direction() * 3.1;
+            let pulled = carried(Grip::Size(Pull::Side(part)), DVec3::ZERO, to, whole());
+            let expected = Change::Resize {
+                size: part.size,
+                length: before + f64::round(3.1 * share),
+            };
+            assert_eq!(change(&pulled), Some(expected));
+        }
+    }
+
+    #[test]
+    fn a_corner_scales_the_whole_body_by_whole_percentages() {
+        let camera = Camera::close_up();
+        let sizes = block(DVec3::ZERO);
+        let ends = [End::Max, End::Min, End::Max];
+        let corner = corner_of(sizes.bounds, ends);
+        assert_eq!(corner, DVec3::new(30.0, 0.0, 10.0));
+        let pull = |factor: f64, snap: Snap| {
+            let mut mover = Mover::default();
+            let ray = towards(&camera, corner);
+            mover.grab(BODY, Grip::Size(Pull::Corner(ends)), &sizes, corner, ray);
+            mover.carry(towards(&camera, corner * factor), snap, UNIT);
+            change(&mover)
+        };
+        for (factor, expected) in [(1.504, 1.5), (0.497, 0.5)] {
+            let Some(Change::Scale(scaled)) = pull(factor, whole()) else {
+                panic!("not scaled");
+            };
+            assert!((scaled - expected).abs() < 1e-12, "{scaled}");
+            let Some(Change::Scale(scaled)) = pull(factor, FREE) else {
+                panic!("not scaled");
+            };
+            assert!((scaled - factor).abs() < 1e-9, "{scaled}");
+        }
+        assert_eq!(pull(1.0, whole()), None);
+        // Past the point that stays in place.
+        assert_eq!(
+            pull(-0.5, whole()),
+            Some(Change::Scale(SIZE_LIMITS.0 / 10.0))
+        );
+    }
+
+    #[test]
+    fn a_size_typed_just_before_a_drag_counts_towards_where_the_drag_ends() {
+        let camera = Camera::close_up();
+        let mut mover = carried(side(Axis::X, End::Max), DVec3::ZERO, HELD, whole());
+        let typed = resize(Axis::X, End::Max, 45.0).expect("a change");
+        mover.ask(BODY, typed, &block(DVec3::ZERO), UNIT);
+        assert_eq!(mover.pending(BODY), [typed]);
+        mover.carry(towards(&camera, HELD + DVec3::X * 3.0), whole(), UNIT);
+        let dragged = resize(Axis::X, End::Max, 48.0).expect("a change");
+        assert_eq!(mover.pending(BODY), [typed, dragged]);
+        assert!(mover.release().is_some());
+        mover.hear(&answer(BODY));
+        assert_eq!(mover.pending(BODY), [dragged]);
+    }
+
+    #[test]
+    fn sizes_that_cannot_be_are_turned_down_in_the_unit_in_use() {
+        let mut sizes = block(DVec3::ZERO);
+        let refused = |change: Change, sizes: &Sizes| {
+            let mut mover = Mover::default();
+            let command = mover.ask(BODY, change, sizes, LengthUnit::Centimetre);
+            assert_eq!(command, None, "{change:?}");
+            assert_eq!(mover.pending(BODY), [], "it never shows");
+            mover.failure(BODY).expect("a reason").to_owned()
+        };
+        let size = Size::Along(Axis::Y, End::Max);
+        for length in [0.0, -5.0, 1e9] {
+            let reason = refused(Change::Resize { size, length }, &sizes);
+            assert_eq!(reason, "Sizes can be from 0.001 cm to 10000 cm.");
+        }
+        for factor in [0.0, -1.0, 1e-4, 1e6] {
+            assert!(refused(Change::Scale(factor), &sizes).starts_with("Sizes can be"));
+        }
+        for side in &mut sizes.sides {
+            side.least = 15.0;
+        }
+        let reason = refused(Change::Resize { size, length: 14.0 }, &sizes);
+        assert_eq!(reason, "Another part of the object is in the way.");
     }
 }

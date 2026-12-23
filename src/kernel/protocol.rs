@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use glam::{DVec3, Vec3};
 
+use crate::viewport::changes::{Change, Size};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 
@@ -51,11 +52,16 @@ pub enum KernelCommand {
         face: u32,
         distance: f64,
     },
-    /// Gives a body new overall sizes along X, Y and Z, keeping the anchored side of each in place.
+    /// Gives a body one new size, and leaves its others as they are.
     ResizeBody {
         body: BodyId,
-        size: DVec3,
-        anchors: [Anchor; 3],
+        size: Size,
+        length: f64,
+    },
+    /// Makes all of a body this many times as big, keeping the point it is placed by.
+    ScaleBody {
+        body: BodyId,
+        factor: f64,
     },
     /// Shifts a body without changing anything else about it.
     MoveBody {
@@ -99,6 +105,17 @@ pub enum KernelCommand {
     },
 }
 
+impl Change {
+    /// What to ask of the kernel to change a body this way.
+    pub fn command(self, body: BodyId) -> KernelCommand {
+        match self {
+            Self::Move(by) => KernelCommand::MoveBody { body, by },
+            Self::Resize { size, length } => KernelCommand::ResizeBody { body, size, length },
+            Self::Scale(factor) => KernelCommand::ScaleBody { body, factor },
+        }
+    }
+}
+
 impl KernelCommand {
     pub fn saves_a_file(&self) -> bool {
         matches!(self, Self::ExportStep { .. } | Self::ExportStl { .. })
@@ -112,6 +129,7 @@ impl KernelCommand {
             | Self::CreatePrism { body, .. }
             | Self::ExtrudeFace { body, .. }
             | Self::ResizeBody { body, .. }
+            | Self::ScaleBody { body, .. }
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
@@ -152,6 +170,7 @@ impl KernelCommand {
             Self::CreatePrism { .. } => "CreatePrism",
             Self::ExtrudeFace { .. } => "ExtrudeFace",
             Self::ResizeBody { .. } => "ResizeBody",
+            Self::ScaleBody { .. } => "ScaleBody",
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",
@@ -165,21 +184,6 @@ impl KernelCommand {
             Self::ExportStl { .. } => "ExportStl",
         }
     }
-}
-
-/// The part of a body that stays where it is along one axis while its size changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "chosen in the object catalog, which comes with chunk 5.1"
-    )
-)]
-pub enum Anchor {
-    Min,
-    Center,
-    Max,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

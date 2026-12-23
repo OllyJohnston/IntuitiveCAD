@@ -4,17 +4,20 @@ use std::ops::RangeInclusive;
 
 use egui::{CursorIcon, DragValue, Response, Stroke, Ui, Vec2};
 
-use crate::units::LengthUnit;
+use crate::units::{self, LengthUnit};
 
 /// How much of its own length a number changes by for each point dragged.
 const DRAG_RATE: f64 = 0.01;
 /// Around the words of each row.
 const ROW_PADDING: Vec2 = Vec2::new(8.0, 3.0);
 
+/// More times as big than anything can be made.
+const MOST_TIMES: f64 = 1e9;
+
 /// What was entered in the box.
 #[derive(Clone, Copy, Debug)]
 pub struct Entered {
-    /// In millimetres.
+    /// In millimetres, unless it is something other than a length.
     pub length: f64,
     /// The number shown is rounded, so seeing it again does not mean a new length.
     pub is_new: bool,
@@ -32,7 +35,7 @@ pub fn live(
     limits: (f64, f64),
     unit: LengthUnit,
 ) -> (Response, Option<f64>) {
-    let (number, entered) = number(ui, shown, 0.0..=limits.1, unit, Edit::Live);
+    let (number, entered) = number(ui, shown, 0.0..=limits.1, &In(unit), Edit::Live);
     // Typing 0.5 starts with 0, which is no length at all.
     let is_usable = |entered: &Entered| entered.is_new && entered.length >= limits.0;
     (
@@ -44,7 +47,22 @@ pub fn live(
 /// A number to type, up to `reach` either way, that takes effect once it is finished. Returns the
 /// new length in millimetres.
 pub fn finished(ui: &mut Ui, shown: f64, reach: f64, unit: LengthUnit) -> (Response, Option<f64>) {
-    let (number, entered) = number(ui, shown, -reach..=reach, unit, Edit::Typed);
+    typed(ui, shown, -reach..=reach, &In(unit))
+}
+
+/// How many times as big to make something, typed as a percentage. It always starts from 100%, and
+/// takes effect once it is finished.
+pub fn percentage(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
+    typed(ui, shown, -MOST_TIMES..=MOST_TIMES, &Percentage)
+}
+
+fn typed(
+    ui: &mut Ui,
+    shown: f64,
+    range: RangeInclusive<f64>,
+    kind: &impl Kind,
+) -> (Response, Option<f64>) {
+    let (number, entered) = number(ui, shown, range, kind, Edit::Typed);
     if number.hovered() {
         ui.set_cursor_icon(CursorIcon::Text);
     }
@@ -60,7 +78,7 @@ pub fn show(ui: &mut Ui, shown: f64, most: f64, unit: LengthUnit) -> Option<Ente
         let name = ui.label("Your own");
         outline_boxes(ui);
         // Until it is finished, 0.5 is still 0.
-        let (number, entered) = number(ui, shown, 0.0..=most, unit, Edit::Dragged);
+        let (number, entered) = number(ui, shown, 0.0..=most, &In(unit), Edit::Dragged);
         if number.labelled_by(name.id).lost_focus() {
             ui.close();
         }
@@ -86,19 +104,61 @@ enum Edit {
     Typed,
 }
 
+/// What a number stands for, and how to write it.
+trait Kind {
+    /// What a 1 in the box stands for.
+    fn one(&self) -> f64;
+    /// The number as shown in the box.
+    fn figure(&self, value: f64) -> String;
+    fn suffix(&self) -> String;
+}
+
+/// A length in some unit.
+struct In(LengthUnit);
+
+impl Kind for In {
+    fn one(&self) -> f64 {
+        self.0.millimetres()
+    }
+
+    fn figure(&self, length: f64) -> String {
+        self.0.figure(length)
+    }
+
+    fn suffix(&self) -> String {
+        format!(" {}", self.0.symbol())
+    }
+}
+
+struct Percentage;
+
+impl Kind for Percentage {
+    fn one(&self) -> f64 {
+        0.01
+    }
+
+    fn figure(&self, factor: f64) -> String {
+        units::percentage(factor)
+    }
+
+    fn suffix(&self) -> String {
+        "%".into()
+    }
+}
+
 fn number(
     ui: &mut Ui,
     shown: f64,
     range: RangeInclusive<f64>,
-    unit: LengthUnit,
+    kind: &impl Kind,
     edit: Edit,
 ) -> (Response, Option<Entered>) {
-    let scale = unit.millimetres();
+    let scale = kind.one();
     let drag_rate = if edit == Edit::Typed { 0.0 } else { DRAG_RATE };
     let mut entered = None;
     let number = DragValue::from_get_set(|number| {
         if let Some(length) = number.map(|number| number * scale) {
-            let is_new = unit.figure(length) != unit.figure(shown);
+            let is_new = kind.figure(length) != kind.figure(shown);
             entered = Some(Entered { length, is_new });
         }
         // The number box enters its text again on the next frame if it is still given what this
@@ -109,8 +169,8 @@ fn number(
     .speed(shown / scale * drag_rate)
     .range(range.start() / scale..=range.end() / scale)
     .clamp_existing_to_range(false)
-    .custom_formatter(|value, _| unit.figure(value * scale))
-    .suffix(format!(" {}", unit.symbol()))
+    .custom_formatter(|value, _| kind.figure(value * scale))
+    .suffix(kind.suffix())
     .update_while_editing(edit == Edit::Live);
     let response = ui.add(number);
     (response, entered)

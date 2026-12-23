@@ -2,6 +2,7 @@
 
 pub mod body_menu;
 pub mod compass;
+mod drag_label;
 pub mod edge_numbers;
 pub mod floor_tags;
 pub mod history_list;
@@ -12,6 +13,7 @@ pub mod move_arrows;
 pub mod move_strip;
 pub mod painter;
 pub mod shape_strip;
+pub mod size_handles;
 pub mod size_labels;
 pub mod stats_readout;
 mod strip;
@@ -34,6 +36,12 @@ const BACKDROP: egui::Color32 = egui::Color32::from_black_alpha(225);
 
 fn to_color([r, g, b]: [u8; 3]) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
+}
+
+/// Where a pixel is in points, of which each is `scale` pixels wide.
+fn to_point(pixel: DVec2, scale: f32) -> egui::Pos2 {
+    let [x, y] = pixel.as_vec2().to_array();
+    egui::Pos2::new(x, y) / scale
 }
 
 /// The move that brings a label just inside some room.
@@ -282,17 +290,28 @@ mod tests {
                 };
                 compass::show(ctx, status, &mut workspace.grid);
                 let room = ctx.content_rect();
-                let sizes =
-                    size_labels::SizeLabels::place(ctx, &camera, viewport, &bodies, 0, unit, room);
+                let sizes = size_labels::SizeLabels::place(
+                    ctx,
+                    &camera,
+                    viewport,
+                    &bodies,
+                    0,
+                    unit,
+                    &floor_tags::Space::all_of(room),
+                );
                 let taken = sizes.taken.clone();
                 edge_numbers::show(ctx, &camera, viewport, sheet, &contacts, room, &taken);
                 let space = floor_tags::Space { room, taken };
                 floor_tags::show(
                     ctx, &camera, viewport, &bodies, &contacts, &workspace, space,
                 );
-                sizes.draw(ctx);
-                size_labels::SizeLabels::place(ctx, &camera, viewport, &rod, 0, unit, room)
-                    .draw(ctx);
+                let space = floor_tags::Space::all_of(room);
+                let of_rod =
+                    size_labels::SizeLabels::place(ctx, &camera, viewport, &rod, 0, unit, &space);
+                for sizes in [sizes, of_rod] {
+                    sizes.draw_lines(ctx);
+                    sizes.draw_labels(ctx);
+                }
             });
             let across = format!("Ø {}", lengths[0]);
             for expected in lengths.into_iter().chain(others).chain([&*across]) {

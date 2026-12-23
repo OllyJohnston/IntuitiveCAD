@@ -128,6 +128,11 @@ impl LengthUnit {
 
 const MILLIMETRES_PER_INCH: f64 = 25.4;
 
+/// How many times as big something is, as a percentage with no more decimals than it needs.
+pub fn percentage(factor: f64) -> String {
+    format!("{}", (factor * 10_000.0).round() / 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::LengthUnit::*;

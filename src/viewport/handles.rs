@@ -1,9 +1,12 @@
-//! The three arrows beside a selected body, one along each axis, to drag it by.
+//! What to drag a selected body by: an arrow along each axis to move it, a square on each side to
+//! resize it, and a ring on one corner to scale it.
 
 use glam::{DVec2, DVec3};
 
 use super::axes::Axis;
 use super::camera::{Camera, millimetres_per_pixel_at_unit_depth};
+use super::changes::End;
+use super::sizes::{Pull, Side, Sizes};
 
 /// How long an arrow is when seen from the side, and how far from the body it starts, in points.
 const LENGTH: f64 = 64.0;
@@ -11,7 +14,7 @@ const GAP: f64 = 16.0;
 /// An arrow seen so nearly end-on that it looks shorter than this, in points, is left out, as
 /// nobody could tell which way to drag it.
 const SHORTEST: f64 = 22.0;
-/// How near an arrow the pointer must be to take hold of it, in points.
+/// How near one of these the pointer must be to take hold of it, in points.
 const GRIP: f64 = 9.0;
 
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +65,85 @@ pub fn handle_under(handles: &[Handle], cursor: DVec2, scale: f64) -> Option<Han
         .copied()
         .min_by(|a, b| distance(a).total_cmp(&distance(b)))
         .filter(|nearest| distance(nearest) <= GRIP * scale)
+}
+
+/// Bodies that look smaller than this from corner to corner, in points, have no room for squares
+/// between which to take hold of the body itself.
+const LEAST_ROOM: f64 = 60.0;
+/// How far a side may face away, as the cosine of the angle, and still have its square. Seen from
+/// straight above, upright sides are the edges of the body.
+const FACING_AWAY: f64 = 0.25;
+
+/// A square or the ring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SizeHandle {
+    pub pull: Pull,
+    pub place: DVec3,
+    /// In pixels.
+    pub at: DVec2,
+}
+
+impl SizeHandle {
+    pub fn new(camera: &Camera, viewport: DVec2, sizes: &Sizes, pull: Pull) -> Option<Self> {
+        let place = pull.place(sizes)?;
+        let at = camera.pixel_of(place, viewport)?;
+        Some(Self { pull, place, at })
+    }
+}
+
+/// The squares on the sides that can be seen, and the ring.
+pub fn size_handles(
+    camera: &Camera,
+    viewport: DVec2,
+    sizes: &Sizes,
+    scale: f64,
+) -> Vec<SizeHandle> {
+    let handle = |pull| SizeHandle::new(camera, viewport, sizes, pull);
+    let corners = End::ALL.map(|z| End::ALL.map(|y| End::ALL.map(|x| [x, y, z])));
+    let corners = corners.into_iter().flatten().flatten();
+    let corners: Vec<_> = corners.map(Pull::Corner).filter_map(handle).collect();
+    let places = || corners.iter().map(|corner| corner.at);
+    let [least, most] = [DVec2::min, DVec2::max].map(|furthest| places().reduce(furthest));
+    let looks = least.zip(most).map(|(least, most)| least.distance(most));
+    if looks.is_none_or(|looks| looks < LEAST_ROOM * scale) {
+        return Vec::new();
+    }
+    let can_be_pulled = |side: &&Side| {
+        let sight = camera.sight_to(side.middle).normalize();
+        let away = side.end.outwards(side.axis).dot(sight);
+        let end_on = (1.0 - (SHORTEST / LENGTH).powi(2)).sqrt();
+        (-end_on..FACING_AWAY).contains(&away)
+    };
+    let sides = sizes.sides.iter().filter(can_be_pulled);
+    let squares = sides.filter_map(|&side| handle(Pull::Side(side)));
+    squares
+        .chain(ring(camera, viewport, sizes, &corners, scale))
+        .collect()
+}
+
+/// The upper corner that looks furthest from the point that stays where it is, as the closer they
+/// are, the more a small movement of the pointer does.
+fn ring(
+    camera: &Camera,
+    viewport: DVec2,
+    sizes: &Sizes,
+    corners: &[SizeHandle],
+    scale: f64,
+) -> Option<SizeHandle> {
+    let stays = camera.pixel_of(sizes.position, viewport)?;
+    let distance = |corner: &SizeHandle| corner.at.distance(stays);
+    let upper = corners.iter().copied();
+    let upper = upper.filter(|corner| matches!(corner.pull, Pull::Corner([.., End::Max])));
+    let furthest = upper.max_by(|a, b| distance(a).total_cmp(&distance(b)));
+    furthest.filter(|corner| distance(corner) >= SHORTEST * scale)
+}
+
+/// The square or ring that the pointer is on.
+pub fn size_handle_under(handles: &[SizeHandle], cursor: DVec2, scale: f64) -> Option<SizeHandle> {
+    let distance = |handle: &SizeHandle| handle.at.distance(cursor);
+    let nearest = handles.iter().copied();
+    let nearest = nearest.min_by(|a, b| distance(a).total_cmp(&distance(b)));
+    nearest.filter(|nearest| distance(nearest) <= GRIP * scale)
 }
 
 #[cfg(test)]
@@ -138,5 +220,92 @@ mod tests {
             assert_eq!(under(tip + (tip - tail).normalize() * 12.0), None);
         }
         assert!(handle_under(&[], DVec2::ZERO, 1.0).is_none());
+    }
+
+    fn boxed(size: DVec3) -> Sizes {
+        Sizes::of_box([DVec3::ZERO, size])
+    }
+
+    fn pulls(camera: &Camera, sizes: &Sizes) -> Vec<Pull> {
+        let handles = size_handles(camera, VIEWPORT, sizes, 1.0);
+        handles.into_iter().map(|handle| handle.pull).collect()
+    }
+
+    fn sides(pulls: &[Pull]) -> Vec<(Axis, End)> {
+        let side = |pull: &Pull| match pull {
+            Pull::Side(side) => Some((side.axis, side.end)),
+            Pull::Corner(_) => None,
+        };
+        pulls.iter().filter_map(side).collect()
+    }
+
+    #[test]
+    fn every_side_in_sight_has_a_square_that_can_be_pulled_along() {
+        use End::{Max, Min};
+        let sizes = boxed(DVec3::new(30.0, 20.0, 10.0));
+        let across = |a, b| vec![(a, Min), (a, Max), (b, Min), (b, Max)];
+        for (view, expected) in [
+            (StandardView::Top, across(Axis::X, Axis::Y)),
+            (StandardView::Front, across(Axis::X, Axis::Z)),
+            (StandardView::Right, across(Axis::Y, Axis::Z)),
+        ] {
+            assert_eq!(sides(&pulls(&seen_from(view), &sizes)), expected);
+        }
+        let camera = Camera::close_up();
+        let seen = sides(&pulls(&camera, &sizes));
+        assert_eq!(seen.len(), 3);
+        for (axis, end) in seen {
+            assert!(camera.sight_to(DVec3::ZERO).dot(end.outwards(axis)) < 0.0);
+        }
+    }
+
+    #[test]
+    fn the_ring_is_on_an_upper_corner_well_away_from_the_point_that_stays() {
+        let sizes = boxed(DVec3::new(30.0, 20.0, 10.0));
+        for camera in [
+            Camera::close_up(),
+            seen_from(StandardView::Top),
+            seen_from(StandardView::Front),
+            seen_from(StandardView::Left),
+        ] {
+            let handles = size_handles(&camera, VIEWPORT, &sizes, 1.0);
+            let rings: Vec<_> = handles
+                .iter()
+                .filter(|handle| matches!(handle.pull, Pull::Corner(_)))
+                .collect();
+            let [ring] = rings[..] else {
+                panic!("{rings:?}");
+            };
+            assert_eq!(ring.place.z, 10.0);
+            let stays = camera.pixel_of(DVec3::ZERO, VIEWPORT).expect("in front");
+            assert!(ring.at.distance(stays) > 60.0);
+        }
+    }
+
+    #[test]
+    fn a_body_that_looks_small_keeps_room_to_be_dragged_itself() {
+        let camera = seen_from(StandardView::Front);
+        assert!(!pulls(&camera, &boxed(DVec3::splat(30.0))).is_empty());
+        // A box this size when everything on the sheet is in view.
+        let looks = |size: f64| {
+            let ends = [DVec3::ZERO, DVec3::new(size, 0.0, size)];
+            let [from, to] = ends.map(|end| camera.pixel_of(end, VIEWPORT).expect("in front"));
+            from.distance(to)
+        };
+        let size = 70.0 / looks(1.0);
+        assert!(!pulls(&camera, &boxed(DVec3::splat(size))).is_empty());
+        assert!(pulls(&camera, &boxed(DVec3::splat(0.5))).is_empty());
+    }
+
+    #[test]
+    fn a_square_is_taken_hold_of_only_when_the_pointer_is_on_it() {
+        let sizes = boxed(DVec3::splat(30.0));
+        let handles = size_handles(&Camera::close_up(), VIEWPORT, &sizes, 1.0);
+        assert!(!handles.is_empty());
+        for handle in &handles {
+            let under = |by| size_handle_under(&handles, handle.at + by, 1.0);
+            assert_eq!(under(DVec2::X * 6.0), Some(*handle));
+            assert_eq!(under(DVec2::X * 12.0), None);
+        }
     }
 }

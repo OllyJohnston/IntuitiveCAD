@@ -87,15 +87,20 @@ impl Screen {
         self.words.iter().any(|(shown, _)| shown == words)
     }
 
-    /// Where some words are, counting from the top if they appear more than once.
+    /// The middle of some words, counting from the top if they appear more than once.
     pub fn find(&self, words: &str, index: usize) -> Pos2 {
+        self.space_of(words, index).center()
+    }
+
+    /// The space that some words take up, counting from the top if they appear more than once.
+    pub fn space_of(&self, words: &str, index: usize) -> Rect {
         let mut found: Vec<_> = self
             .words
             .iter()
             .filter(|(shown, _)| shown == words)
-            .map(|(_, rect)| rect.center())
+            .map(|(_, rect)| *rect)
             .collect();
-        found.sort_by(|a, b| a.y.total_cmp(&b.y));
+        found.sort_by(|a, b| a.center().y.total_cmp(&b.center().y));
         *found
             .get(index)
             .unwrap_or_else(|| panic!("no {words:?} in {:?}", self.words))

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use egui::{Color32, FontId, Galley, LayerId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use glam::{DVec2, DVec3};
 
+use super::floor_tags::Space;
 use super::floor_tags::description;
 use super::{BACKDROP, is_under_panel, to_color};
 use crate::units::LengthUnit;
@@ -36,6 +37,8 @@ const TICK_HALF_LENGTH: f32 = 5.0;
 const LINE_SHOWING: f32 = 8.0;
 /// Between a line too short to hold its label and the label.
 const GAP: f32 = 5.0;
+/// The same where something else is on the middle of the line, such as a square to drag.
+const WIDE_GAP: f32 = 14.0;
 /// Where along a line its label may go, best first.
 const PLACES: [f32; 7] = [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9];
 /// How much an edge must run across the view, rather than along it, to be worth measuring.
@@ -50,7 +53,7 @@ const LEAST_IN_SIGHT: f64 = 0.25;
 const FINENESS: f64 = 1e-3;
 
 /// Where everything goes, worked out before other labels are placed so that they can keep clear,
-/// but drawn after them so that nothing of theirs crosses a size.
+/// but labelled after them so that nothing of theirs crosses a size.
 #[derive(Default)]
 pub struct SizeLabels {
     sizes: Vec<Size>,
@@ -81,7 +84,7 @@ struct Measure {
 }
 
 impl SizeLabels {
-    /// Finds room inside `room` for the sizes of the edges in sight of one body, the one at index
+    /// Finds room in the space that is left for the sizes of the edges in sight of one body, the one at index
     /// `measured`. `viewport` is in pixels.
     pub fn place(
         ctx: &egui::Context,
@@ -90,11 +93,11 @@ impl SizeLabels {
         bodies: &[Mesh],
         measured: usize,
         unit: LengthUnit,
-        room: Rect,
+        space: &Space,
     ) -> Self {
         let gaps = gaps(camera, viewport, bodies, measured, unit);
         let sizes = measures(camera, viewport, bodies, measured, unit);
-        let placed = Self::fit(ctx, sizes.iter().chain(&gaps), room);
+        let placed = Self::fit(ctx, sizes.iter().chain(&gaps), space);
         let has_room = |gap: &Measure| {
             let mut texts = placed.sizes.iter().map(|size| size.text.text());
             texts.any(|text| text == gap.text)
@@ -103,14 +106,14 @@ impl SizeLabels {
             return placed;
         }
         // Rather a size less than a gap that nothing tells of.
-        Self::fit(ctx, gaps.iter().chain(&sizes), room)
+        Self::fit(ctx, gaps.iter().chain(&sizes), space)
     }
 
     /// Finds room for as many as possible, those that come first having the first choice.
     fn fit<'a>(
         ctx: &egui::Context,
         measures: impl Iterator<Item = &'a Measure>,
-        room: Rect,
+        space: &Space,
     ) -> Self {
         let painter = ctx.layer_painter(LayerId::background());
         let mut placed = Self::default();
@@ -119,8 +122,9 @@ impl SizeLabels {
             let text = painter.layout_no_wrap(measure.text.clone(), font, TEXT_COLOR);
             let size = text.size() + 2.0 * PADDING;
             let is_free = |label: &Rect| {
-                room.contains_rect(*label)
-                    && !placed.taken.iter().any(|other| other.intersects(*label))
+                space.room.contains_rect(*label)
+                    && !(placed.taken.iter().chain(&space.taken))
+                        .any(|other| other.intersects(*label))
                     && !is_under_panel(ctx, *label)
             };
             let color = measure.color;
@@ -159,14 +163,19 @@ impl SizeLabels {
         placed
     }
 
-    /// Draws every size over whatever has been drawn on the viewport so far.
-    pub fn draw(self, ctx: &egui::Context) {
+    /// Draws the line that each size measures, beneath whatever a body is resized by.
+    pub fn draw_lines(&self, ctx: &egui::Context) {
         // Beneath the panels, and out of the way of the pointer.
         let painter = ctx.layer_painter(LayerId::background());
         for size in &self.sizes {
             size.line.draw(&painter, size.color);
         }
-        // After every line, so that none crosses a label.
+    }
+
+    /// Draws every label over whatever has been drawn on the viewport so far, so that no line
+    /// crosses one.
+    pub fn draw_labels(self, ctx: &egui::Context) {
+        let painter = ctx.layer_painter(LayerId::background());
         for size in self.sizes {
             let border = Stroke::new(1.0, size.color);
             painter.rect(size.label, 4, BACKDROP, border, StrokeKind::Inside);
@@ -449,7 +458,8 @@ impl Line {
         self.ends.map(|end| end + self.away * OFFSET)
     }
 
-    /// Where a label of the given size could go, best first: on the line, or beside a short one.
+    /// Where a label of the given size could go, best first: on the line, or beside one that is short or
+    /// has no room left.
     fn places(&self, size: Vec2) -> impl Iterator<Item = Rect> + use<> {
         let [from, to] = self.measure();
         let length = from.distance(to);
@@ -466,9 +476,11 @@ impl Line {
         } else {
             [self.away; 2]
         };
-        let beside = sides.map(|side| from.lerp(to, 0.5) + side * (GAP + reach(side)));
+        let beside =
+            move |gap: f32| sides.map(|side| from.lerp(to, 0.5) + side * (gap + reach(side)));
         on_line
-            .chain(beside.into_iter().filter(move |_| !fits))
+            .chain(beside(GAP).into_iter().filter(move |_| !fits))
+            .chain(beside(WIDE_GAP))
             .map(move |center| Rect::from_center_size(center, size))
     }
 
@@ -513,14 +525,18 @@ impl Line {
 
 #[cfg(test)]
 mod tests {
+    use std::slice;
     use std::time::Duration;
 
     use egui::{Pos2, RawInput, Shape, vec2};
     use glam::{DVec3, Vec3};
 
     use super::*;
-    use crate::ui::owns_pointer;
+    use crate::ui::{owns_pointer, size_handles};
     use crate::viewport::camera::StandardView;
+    use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::handles::size_handles;
+    use crate::viewport::sizes::Sizes;
     use crate::viewport::test_scene;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
@@ -578,11 +594,20 @@ mod tests {
                 ..Default::default()
             };
             let mut output = ctx.run_pass(input, |ctx| {
-                let labels = SizeLabels::place(ctx, camera, VIEWPORT, bodies, 0, unit, room(ctx));
+                let labels = SizeLabels::place(
+                    ctx,
+                    camera,
+                    VIEWPORT,
+                    bodies,
+                    0,
+                    unit,
+                    &Space::all_of(room(ctx)),
+                );
                 shown.taken.clone_from(&labels.taken);
                 let line = |size: &Size| (size.text.text().to_owned(), size.line.measure());
                 shown.lines = labels.sizes.iter().map(line).collect();
-                labels.draw(ctx);
+                labels.draw_lines(ctx);
+                labels.draw_labels(ctx);
             });
             output.textures_delta.clear();
             shown.labels = output
@@ -710,6 +735,41 @@ mod tests {
     }
 
     #[test]
+    fn sizes_leave_what_the_body_is_resized_by_in_sight() {
+        let rod = rod(DVec3::Z);
+        let contact = FloorContact::of(&rod).expect("not empty");
+        let sizes = Sizes::of(&rod, &contact);
+        let middle = sizes.bounds[0].midpoint(sizes.bounds[1]);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let input = || RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        for bearing in 0..12 {
+            let camera = around(middle, f64::from(bearing) * 30.0, 30.0, 150.0);
+            let handles = size_handles(&camera, VIEWPORT, &sizes, 1.0);
+            let spaces = size_handles::spaces(&handles, 1.0);
+            assert!(spaces.len() > 3);
+            let space = Space {
+                room: screen,
+                taken: spaces.clone(),
+            };
+            let mut output = ctx.run_pass(input(), |ctx| {
+                let bodies = slice::from_ref(&rod);
+                let unit = LengthUnit::Millimetre;
+                let labels = SizeLabels::place(ctx, &camera, VIEWPORT, bodies, 0, unit, &space);
+                assert_eq!(labels.sizes.len(), 2, "how wide and how long");
+                for label in labels.sizes.iter().map(|size| size.label) {
+                    let is_over = |space: &Rect| space.intersects(label);
+                    assert!(!spaces.iter().any(is_over), "{label} from {bearing}");
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn a_round_body_seen_exactly_from_above_or_the_side_is_measured_across() {
         let bodies = [rod(DVec3::Z)];
         for (view, expected) in [
@@ -769,7 +829,7 @@ mod tests {
                 };
                 let mut output = ctx.run_pass(input, |ctx| {
                     let sizes = measures(camera, VIEWPORT, bodies, 0, LengthUnit::Millimetre);
-                    let sizes = SizeLabels::fit(ctx, sizes.iter(), room(ctx)).sizes;
+                    let sizes = SizeLabels::fit(ctx, sizes.iter(), &Space::all_of(room(ctx))).sizes;
                     words = sizes
                         .iter()
                         .map(|size| size.text.text().to_owned())

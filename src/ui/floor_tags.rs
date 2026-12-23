@@ -31,6 +31,15 @@ pub struct Space {
     pub taken: Vec<Rect>,
 }
 
+#[cfg(test)]
+impl Space {
+    /// Room with nothing in it yet.
+    pub fn all_of(room: Rect) -> Self {
+        let taken = Vec::new();
+        Self { room, taken }
+    }
+}
+
 /// Draws a tag for every body in view, except where it would seem to belong to another one.
 /// `contacts` has one for each of the `bodies`, in the same order, and `viewport` is in pixels.
 /// Returns the space taken so far.
@@ -396,7 +405,16 @@ mod tests {
                 };
                 let mut output = ctx.run_pass(input, |ctx| {
                     let (unit, room) = (LengthUnit::Millimetre, room(ctx));
-                    taken = SizeLabels::place(ctx, &camera, VIEWPORT, &bodies, 0, unit, room).taken;
+                    taken = SizeLabels::place(
+                        ctx,
+                        &camera,
+                        VIEWPORT,
+                        &bodies,
+                        0,
+                        unit,
+                        &Space::all_of(room),
+                    )
+                    .taken;
                     let sheet = Workspace::default();
                     let taken = taken.clone();
                     let space = Space { room, taken };

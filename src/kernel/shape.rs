@@ -6,13 +6,17 @@ use std::slice;
 use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind, Tessellation};
 use glam::{DVec3, Vec3};
 
-use super::protocol::{Anchor, Boolean};
+use super::protocol::Boolean;
+use crate::viewport::axes::Axis;
+use crate::viewport::changes::{End, Size};
 
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
 const LENGTHS: std::ops::RangeInclusive<f64> = 1e-3..=1e7;
 
 /// Lengths closer together than this many millimetres are the same.
 const PRECISION: f64 = 1e-6;
+
+const IN_THE_WAY: &str = "Another part of the object is in the way.";
 
 /// Why an operation could not be done, in words for the user.
 pub type Outcome<T> = Result<T, String>;
@@ -77,7 +81,9 @@ impl Shape {
             return Err("Only a flat face can be extruded.".into());
         }
         let (_, outwards) = face.project(face.center());
-        if let Some(moved) = self.moved(face, outwards, distance) {
+        if self.runs_straight_out(&[face], outwards)
+            && let Some(moved) = self.moved(&[face], outwards, distance)
+        {
             return Ok(self.becomes(moved));
         }
         let mut added = swept(outline_of(face), outwards * distance)?;
@@ -92,28 +98,39 @@ impl Shape {
         self.becomes(joined.build().map_err(explain)?).seamless()
     }
 
-    /// The body with a flat face moved to where extruding would put it, if that comes to the same.
-    /// Unlike adding or cutting away a part, this leaves every face its number.
-    fn moved(&self, face: &Face, outwards: DVec3, distance: f64) -> Option<Solid> {
+    /// Whether everything beside these flat faces runs the way that they look.
+    fn runs_straight_out(&self, faces: &[&Face], outwards: DVec3) -> bool {
         let beside = self.faces_beside_edges();
-        let runs_straight_out = face.iter_edge().all(|edge| {
+        let mut edges = faces.iter().flat_map(|face| face.iter_edge());
+        edges.all(|edge| {
             beside[&edge.id()]
                 .iter()
-                .filter(|other| other.id() != face.id())
+                .filter(|other| faces.iter().all(|face| face.id() != other.id()))
                 .all(|other| {
                     let (_, normal) = other.project(edge.start_point());
                     normal.dot(outwards).abs() < 1e-9
                 })
-        });
-        if !runs_straight_out {
-            return None;
-        }
-        let moved = self.solid.offset(distance, [face]).ok()?;
-        // It comes out differently when the face runs into another part of the body on its way.
+        })
+    }
+
+    /// The body with flat faces that run straight out moved to where extruding would put them, if
+    /// that comes to the same. Unlike adding or cutting away a part, this leaves every face its
+    /// number.
+    fn moved(&self, faces: &[&Face], outwards: DVec3, distance: f64) -> Option<Solid> {
+        let looks_out = |face: &&Face| face.project(face.center()).1.dot(outwards) > 0.0;
+        debug_assert!(faces.iter().all(looks_out));
+        let area: f64 = faces.iter().map(|face| face.area()).sum();
+        self.with_faces_offset(faces, distance, area * distance)
+    }
+
+    /// The body with some faces moved outwards, if it gains just as much as it should. It comes out
+    /// differently when they run into another part of it on their way.
+    fn with_faces_offset(&self, faces: &[&Face], distance: f64, gain: f64) -> Option<Solid> {
+        let moved = self.solid.offset(distance, faces.iter().copied()).ok()?;
         let gained = moved.volume() - self.solid.volume();
-        let expected = face.area() * distance;
-        let is_same = (gained - expected).abs() < 1e-9 * self.solid.volume();
-        (is_same && moved.volume() > PRECISION).then_some(moved)
+        let largest = moved.volume().max(self.solid.volume());
+        let is_same = (gained - gain).abs() < 1e-9 * largest;
+        (is_same && moved.volume() > 0.0).then_some(moved)
     }
 
     /// The faces on either side of each edge, by the identity of the edge.
@@ -132,38 +149,84 @@ impl Shape {
         Ok(self.becomes(self.solid.clean().map_err(explain)?))
     }
 
-    pub fn resize(&self, size: DVec3, anchors: [Anchor; 3]) -> Outcome<Self> {
-        size.to_array().into_iter().try_for_each(check_length)?;
-        let fixed = self.anchored_at(anchors)?;
-        let mut resized = self.becomes(self.solid.shallow());
-        for axis in 0..3 {
-            let extent = resized.extent(axis)?;
-            let change = size[axis] - extent.length();
-            if change.abs() > PRECISION {
-                let moved = resized
-                    .solid
-                    .offset(change / extent.growth, extent.movable.iter().copied())
-                    .map_err(explain)?;
-                resized = resized.becomes(moved);
-            }
+    /// Gives a body that just fits inside `bounds` one new size.
+    pub fn resize(&self, bounds: [DVec3; 2], size: Size, length: f64) -> Outcome<Self> {
+        check_length(length)?;
+        match size {
+            Size::Along(axis, end) => self.with_side_moved(bounds, axis, end, length),
+            Size::Diameter(axis) => self.with_diameter(bounds, axis, length),
         }
-        // Changing one width of a round body changes the other as well.
-        for axis in 0..3 {
-            if (resized.extent(axis)?.length() - size[axis]).abs() > PRECISION {
-                return Err("A round body has to stay round, so both widths must match.".into());
-            }
-        }
-        let shift = fixed - resized.anchored_at(anchors)?;
-        Ok(resized.becomes(resized.solid.shallow().translate(shift)))
     }
 
-    /// The point of the body that its anchors hold in place.
-    fn anchored_at(&self, anchors: [Anchor; 3]) -> Outcome<DVec3> {
-        let mut point = DVec3::ZERO;
-        for (axis, anchor) in anchors.into_iter().enumerate() {
-            point[axis] = self.extent(axis)?.at(anchor);
+    fn with_side_moved(
+        &self,
+        bounds: [DVec3; 2],
+        axis: Axis,
+        end: End,
+        length: f64,
+    ) -> Outcome<Self> {
+        let (outwards, side) = (end.outwards(axis), bounds[end as usize]);
+        let is_on_side = |face: &&Face| {
+            matches!(face.surface(), Some(surface)
+                if surface.kind == SurfaceKind::Plane
+                    && is_along(surface.axis_z, axis)
+                    && is_same(surface.origin[axis as usize], side[axis as usize]))
+        };
+        let faces: Vec<_> = self.solid.iter_face().filter(is_on_side).collect();
+        if faces.is_empty() || !self.runs_straight_out(&faces, outwards) {
+            return Err("A side that slopes cannot be moved.".into());
         }
-        Ok(point)
+        let by = length - Size::Along(axis, end).within(bounds);
+        let moved = self.moved(&faces, outwards, by);
+        Ok(self.becomes(moved.ok_or(IN_THE_WAY)?))
+    }
+
+    fn with_diameter(&self, bounds: [DVec3; 2], axis: Axis, diameter: f64) -> Outcome<Self> {
+        let radius = Size::Diameter(axis).within(bounds) / 2.0;
+        let middle = bounds[0].midpoint(bounds[1]);
+        let is_outside = |face: &&Face| {
+            matches!(face.surface(), Some(surface)
+                if matches!(surface.kind, SurfaceKind::Cylinder { radius: own } if is_same(own, radius))
+                    && is_along(surface.axis_z, axis)
+                    && is_same((surface.origin - middle).cross(axis.direction()).length(), 0.0))
+        };
+        let faces: Vec<_> = self.solid.iter_face().filter(is_outside).collect();
+        if faces.is_empty() {
+            return Err("Only a round object has a diameter.".into());
+        }
+        let area: f64 = faces.iter().map(|face| face.area()).sum();
+        let grown = diameter / 2.0 - radius;
+        let gain = area * grown * (1.0 + grown / (2.0 * radius));
+        let resized = self.with_faces_offset(&faces, grown, gain);
+        let resized = self.becomes(resized.ok_or(IN_THE_WAY)?);
+        if axis == Axis::Z {
+            return Ok(resized);
+        }
+        // Lying down, it stays on whatever is under it.
+        resized.moved_by(DVec3::Z * grown)
+    }
+
+    /// Makes a body that just fits inside `bounds` this many times as big, seen from `about`.
+    pub fn scaled(&self, bounds: [DVec3; 2], about: DVec3, factor: f64) -> Outcome<Self> {
+        let to = bounds.map(|corner| about + (corner - about) * factor);
+        // Checked first, as the library stops the whole program if it cannot do this.
+        to.into_iter().try_for_each(check_point)?;
+        (to[1] - to[0])
+            .to_array()
+            .into_iter()
+            .try_for_each(check_length)?;
+        let solid = self.solid.scale(about, factor);
+        // The library does not say what became of each part, but it keeps them in order.
+        let faces = solid.iter_face().zip(self.solid.iter_face());
+        let faces = faces.map(|(new, old)| (new.id(), self.names.faces[&old.id()]));
+        let edges = solid.iter_edge().zip(self.solid.iter_edge());
+        let edges = edges.map(|(new, old)| (new.id(), self.names.edges[&old.id()]));
+        let names = Names {
+            next: self.names.next,
+            faces: faces.collect(),
+            edges: edges.collect(),
+        };
+        Ok(Self { solid, names })
     }
 
     pub fn moved_by(&self, by: DVec3) -> Outcome<Self> {
@@ -206,71 +269,6 @@ impl Shape {
             .iter_edge()
             .find(|edge| self.names.edges.get(&edge.id()) == Some(&number))
             .ok_or_else(|| "That edge is no longer there.".into())
-    }
-
-    /// Where the body starts and ends along an axis, if it has flat or round sides there.
-    fn extent(&self, axis: usize) -> Outcome<Extent<'_>> {
-        let [min, max] = self.solid.bounding_box().map(|corner| corner[axis]);
-        // The library leaves some room around the box.
-        let is_at = |place: f64, side: f64| (place - side).abs() < 1e-5;
-        let (mut low, mut high, mut tops) = (None, None, Vec::new());
-        for face in self.solid.iter_face() {
-            let Some(surface) = face.surface() else {
-                continue;
-            };
-            let along = surface.axis_z[axis].abs();
-            match surface.kind {
-                SurfaceKind::Plane if along > 1.0 - 1e-12 => {
-                    let place = surface.origin[axis];
-                    if is_at(place, min) {
-                        low = Some(place);
-                    } else if is_at(place, max) {
-                        high = Some(place);
-                        tops.push(face);
-                    }
-                }
-                SurfaceKind::Cylinder { radius } if along < 1e-12 => {
-                    let reach = [-radius, radius].map(|side| surface.origin[axis] + side);
-                    if is_at(reach[0], min) && is_at(reach[1], max) {
-                        return Ok(Extent {
-                            reach,
-                            movable: vec![face],
-                            growth: 2.0,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-        let reach = low.zip(high).map(|(low, high)| [low, high]);
-        Ok(Extent {
-            reach: reach.ok_or("This body has no flat or round side to move.")?,
-            movable: tops,
-            growth: 1.0,
-        })
-    }
-}
-
-/// How far a body reaches along one axis, and the faces to move to change that.
-struct Extent<'a> {
-    reach: [f64; 2],
-    movable: Vec<&'a Face>,
-    /// How much longer the reach gets for each millimetre that the faces move out.
-    growth: f64,
-}
-
-impl Extent<'_> {
-    fn length(&self) -> f64 {
-        self.reach[1] - self.reach[0]
-    }
-
-    fn at(&self, anchor: Anchor) -> f64 {
-        let [low, high] = self.reach;
-        match anchor {
-            Anchor::Min => low,
-            Anchor::Center => f64::midpoint(low, high),
-            Anchor::Max => high,
-        }
     }
 }
 
@@ -378,6 +376,15 @@ fn to_paint(color: Vec3) -> Color {
     Color { r, g, b }
 }
 
+/// Whether two places or lengths are the same, however far from nothing they are.
+fn is_same(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-5_f64.max(1e-9 * b.abs())
+}
+
+fn is_along(direction: DVec3, axis: Axis) -> bool {
+    direction.cross(axis.direction()).length() < 1e-9
+}
+
 /// The library stops the whole program when given an impossible size, so none may reach it.
 fn check_length(length: f64) -> Outcome<()> {
     if LENGTHS.contains(&length) {
@@ -412,7 +419,9 @@ pub fn explain(error: Error) -> String {
 
 #[cfg(test)]
 pub mod test_support {
+    use super::super::tessellator::mesh_of;
     use super::*;
+    use crate::viewport::floor_contact::FloorContact;
 
     pub const GREY: Vec3 = Vec3::splat(0.4);
 
@@ -421,10 +430,10 @@ pub mod test_support {
     }
 
     impl Shape {
-        /// The exact lowest and highest points along each axis.
+        /// The box that just encloses the body.
         pub fn reach(&self) -> [DVec3; 2] {
-            let ends = [0, 1, 2].map(|axis| self.extent(axis).expect("has sides").reach);
-            [0, 1].map(|end| DVec3::from_array(ends.map(|reach| reach[end])))
+            let mesh = mesh_of(self).expect("can be drawn");
+            FloorContact::of(&mesh).expect("not empty").bounds
         }
 
         pub fn face_towards(&self, direction: DVec3) -> u32 {
@@ -526,7 +535,11 @@ mod tests {
             let size = DVec3::new(10.0, bad, 10.0);
             assert!(Shape::cuboid(DVec3::ZERO, size, GREY).is_err(), "{bad}");
             assert!(Shape::cylinder(DVec3::ZERO, DVec3::Z, bad, GREY).is_err());
-            assert!(cube(50.0).resize(size, [Anchor::Min; 3]).is_err());
+            let size = Size::Along(Axis::Y, End::Max);
+            assert!(resized(&cube(50.0), size, bad).is_err());
+            assert!(resized(&rod(5.0, 20.0), Size::Diameter(Axis::Z), bad).is_err());
+            let scaled = cube(50.0).scaled(cube(50.0).reach(), DVec3::ZERO, bad);
+            assert!(scaled.is_err(), "{bad}");
             assert!(cube(50.0).fillet(&[], bad).is_err());
         }
         for bad in [0.0, f64::NAN, f64::INFINITY, 1e-9, 1e12] {
@@ -641,42 +654,145 @@ mod tests {
         assert!(cube.extrude(cube.face_towards(DVec3::Z), -50.0).is_err());
     }
 
-    #[test]
-    fn a_resized_body_keeps_its_anchored_sides_in_place() {
-        let min = DVec3::splat(10.0);
-        let shape = Shape::cuboid(min, DVec3::splat(20.0), GREY).expect("a good box");
-        let size = DVec3::new(30.0, 40.0, 15.0);
-        let resized = shape
-            .resize(size, [Anchor::Min, Anchor::Center, Anchor::Max])
-            .expect("a good size");
-        let expected = DVec3::new(10.0, 0.0, 15.0);
-        assert_reach(&resized, expected, expected + size);
-        assert_volume(&resized, 18_000.0);
+    /// A wide block with a longer and higher one across it.
+    fn joined() -> Shape {
+        let block = |min, size| Shape::cuboid(min, size, GREY).expect("a good box");
+        let low = block(DVec3::new(-25.0, -25.0, 0.0), DVec3::new(50.0, 50.0, 30.0));
+        let high = block(DVec3::new(-10.0, -40.0, 10.0), DVec3::new(20.0, 80.0, 40.0));
+        low.combine(&high, Boolean::Union).expect("they overlap")
+    }
+
+    const JOINED: f64 = 119_000.0;
+
+    fn resized(shape: &Shape, size: Size, length: f64) -> Outcome<Shape> {
+        shape.resize(shape.reach(), size, length)
     }
 
     #[test]
-    fn bodies_of_several_parts_can_be_resized_too() {
-        let tower = Shape::cuboid(DVec3::splat(10.0), DVec3::new(10.0, 10.0, 60.0), GREY);
-        let joined = cube(50.0).combine(&tower.expect("a good box"), Boolean::Union);
-        let taller = joined
-            .expect("they overlap")
-            .resize(DVec3::new(50.0, 50.0, 90.0), [Anchor::Min; 3])
-            .expect("a good size");
-        assert_reach(&taller, DVec3::ZERO, DVec3::new(50.0, 50.0, 90.0));
-        assert_volume(&taller, 125_000.0 + 100.0 * 40.0);
+    fn pulling_a_side_leaves_the_opposite_one_and_every_other_part_in_place() {
+        let joined = joined();
+        let [min, max] = joined.reach();
+        for (axis, area) in [
+            (Axis::X, 50.0 * 30.0),
+            (Axis::Y, 20.0 * 40.0),
+            (Axis::Z, 20.0 * 80.0),
+        ] {
+            let before = Size::Along(axis, End::Max).within([min, max]);
+            // The underside is that of the lower block alone.
+            let below = if axis == Axis::Z { 2500.0 } else { area };
+            for (end, area) in [(End::Max, area), (End::Min, below)] {
+                for by in [20.0, -8.0] {
+                    let size = Size::Along(axis, end);
+                    let pulled = resized(&joined, size, before + by).expect("a good size");
+                    assert_volume(&pulled, JOINED + area * by);
+                    let mut expected = [min, max];
+                    expected[end as usize] += end.outwards(axis) * by;
+                    assert_reach(&pulled, expected[0], expected[1]);
+                }
+            }
+        }
     }
 
     #[test]
-    fn a_cylinder_stays_round_when_resized() {
-        let wider = rod(5.0, 20.0)
-            .resize(DVec3::new(30.0, 30.0, 25.0), [Anchor::Min; 3])
-            .expect("equal both ways");
-        assert_volume(&wider, PI * 225.0 * 25.0);
-        let corner = DVec3::new(-5.0, -5.0, 0.0);
-        assert_reach(&wider, corner, corner + DVec3::new(30.0, 30.0, 25.0));
+    fn a_side_is_never_pushed_into_another_part() {
+        let joined = joined();
+        let width = |length| resized(&joined, Size::Along(Axis::X, End::Max), length);
+        assert_volume(&width(35.0).expect("level with it"), JOINED - 1500.0 * 15.0);
+        // The library makes something quite different of some of these, and says nothing.
+        for length in [34.0, 22.0, 20.0, 15.0, 5.0] {
+            let reason = width(length).err().expect("in the way");
+            assert_eq!(reason, "Another part of the object is in the way.");
+        }
+        for length in [29.0, 20.0, 5.0] {
+            assert!(resized(&joined, Size::Along(Axis::Z, End::Max), length).is_err());
+        }
+    }
 
-        let oval = rod(5.0, 20.0).resize(DVec3::new(30.0, 20.0, 20.0), [Anchor::Min; 3]);
-        assert!(oval.is_err());
+    #[test]
+    fn a_ramp_can_be_made_wider_but_its_slope_stays() {
+        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
+        let ramp = Shape::prism(&outline, DVec3::X * 20.0, GREY).expect("a good ramp");
+        let wider = resized(&ramp, Size::Along(Axis::X, End::Min), 50.0).expect("a good size");
+        assert_volume(&wider, 600.0 * 50.0);
+        assert_reach(
+            &wider,
+            DVec3::new(-30.0, 0.0, 0.0),
+            DVec3::new(20.0, 40.0, 30.0),
+        );
+        for size in [
+            Size::Along(Axis::Y, End::Max),
+            Size::Along(Axis::Y, End::Min),
+            Size::Along(Axis::Z, End::Max),
+            Size::Diameter(Axis::Z),
+        ] {
+            assert!(resized(&ramp, size, 45.0).is_err(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn a_cylinder_grows_about_its_middle_and_stays_on_what_it_lies_on() {
+        for axis in Axis::ALL {
+            let base = DVec3::new(3.0, 4.0, 5.0);
+            let rod = Shape::cylinder(base, axis.direction() * 20.0, 5.0, GREY);
+            let rod = rod.expect("a good rod");
+            for diameter in [30.0, 6.0] {
+                let wider = resized(&rod, Size::Diameter(axis), diameter).expect("a good size");
+                let radius: f64 = diameter / 2.0;
+                assert_volume(&wider, PI * radius * radius * 20.0);
+                let across = DVec3::ONE - axis.direction();
+                let rise = DVec3::Z * (radius - 5.0) * across.z;
+                let [from, to] = [base + rise, base + rise + axis.direction() * 20.0];
+                assert_reach(&wider, from - across * radius, to + across * radius);
+            }
+            let longer = resized(&rod, Size::Along(axis, End::Max), 45.0).expect("a good size");
+            assert_volume(&longer, PI * 25.0 * 45.0);
+        }
+    }
+
+    #[test]
+    fn scaling_keeps_one_point_and_every_number() {
+        let joined = joined();
+        let about = DVec3::new(-25.0, -40.0, 0.0);
+        let to = |point: DVec3| about + (point - about) * 1.5;
+        let scaled = joined.scaled(joined.reach(), about, 1.5).expect("not big");
+        assert_volume(&scaled, JOINED * 3.375);
+        assert_reach(&scaled, about, to(DVec3::new(25.0, 40.0, 50.0)));
+        for face in joined.solid.iter_face() {
+            let number = joined.names.faces[&face.id()];
+            let same = scaled.face(number).expect("it has the same number");
+            assert!(same.center().abs_diff_eq(to(face.center()), EXACT));
+        }
+        for edge in joined.solid.iter_edge() {
+            let number = joined.names.edges[&edge.id()];
+            let same = scaled.edge(number).expect("it has the same number");
+            let ends = |edge: &Edge| [edge.start_point(), edge.end_point()];
+            let [from, end] = ends(edge).map(to);
+            let found = ends(same);
+            assert!(found[0].abs_diff_eq(from, EXACT) && found[1].abs_diff_eq(end, EXACT));
+        }
+        assert_eq!(scaled.names.next, joined.names.next);
+    }
+
+    #[test]
+    fn a_body_can_still_be_changed_after_it_was_scaled_a_great_deal() {
+        for factor in [200.0, 1500.0, 0.001] {
+            for (shape, size) in [
+                (joined(), Size::Along(Axis::Z, End::Max)),
+                (joined(), Size::Along(Axis::X, End::Min)),
+                (rod(12.5, 25.0), Size::Diameter(Axis::Z)),
+            ] {
+                let scaled = shape.scaled(shape.reach(), DVec3::ZERO, factor);
+                let scaled = scaled.expect("within limits");
+                let length = 1.2 * size.within(scaled.reach());
+                let resized = resized(&scaled, size, length);
+                let resized = resized.unwrap_or_else(|why| panic!("{factor} {size:?}: {why}"));
+                let reached = size.within(resized.reach());
+                assert!(
+                    (reached - length).abs() < 1e-6 * length,
+                    "{reached} {length}"
+                );
+            }
+        }
     }
 
     #[test]

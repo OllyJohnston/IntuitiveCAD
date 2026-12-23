@@ -19,6 +19,13 @@ pub struct Selected {
     pub part: Part,
 }
 
+/// What is being done to the body selected, which decides what there is on it to drag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Edit {
+    Move,
+    Size,
+}
+
 /// What the last click did, which decides what a second one just after it means.
 #[derive(Clone, Copy, Debug)]
 enum Did {
@@ -29,6 +36,7 @@ enum Did {
 #[derive(Debug, Default)]
 pub struct Selection {
     selected: Option<Selected>,
+    edit: Option<Edit>,
     last: Option<(Instant, DVec2, Did)>,
 }
 
@@ -44,8 +52,30 @@ impl Selection {
             .map(|selected| selected.body)
     }
 
+    /// What was chosen to do to the body selected as a whole. Selecting it is not enough.
+    pub fn edit(&self) -> Option<Edit> {
+        self.edit
+    }
+
+    pub fn start_edit(&mut self, body: BodyId, edit: Edit) {
+        self.select_body(body);
+        self.edit = Some(edit);
+    }
+
+    /// Goes back to the body just being selected, and reports whether there was anything to end.
+    pub fn end_edit(&mut self) -> bool {
+        self.edit.take().is_some()
+    }
+
     pub fn select(&mut self, on: Selected) {
-        self.selected = Some(on);
+        self.change_to(Some(on));
+    }
+
+    fn change_to(&mut self, on: Option<Selected>) {
+        if self.selected != on {
+            self.edit = None;
+        }
+        self.selected = on;
     }
 
     pub fn select_body(&mut self, body: BodyId) {
@@ -54,7 +84,7 @@ impl Selection {
     }
 
     pub fn clear(&mut self) {
-        self.selected = None;
+        self.change_to(None);
     }
 
     /// Selects what was clicked on, or the whole of its body for a double-click.
@@ -70,7 +100,7 @@ impl Selection {
             (Some((_, _, Did::Select(last))), Some(body)) if last == Some(body) => {
                 self.select_body(body);
             }
-            _ => self.selected = on,
+            _ => self.change_to(on),
         }
         self.last = Some((click.at, click.cursor, Did::Select(body)));
     }
@@ -82,7 +112,7 @@ impl Selection {
 
     /// Lets go of something that is no longer there.
     pub fn keep_if(&mut self, is_there: impl FnOnce(Selected) -> bool) {
-        self.selected = self.selected.filter(|&selected| is_there(selected));
+        self.change_to(self.selected.filter(|&selected| is_there(selected)));
     }
 }
 
@@ -175,6 +205,56 @@ mod tests {
         click_all(&mut selection, &[(0, 0.0, FACE)]);
         selection.select_body(BodyId(1));
         assert_eq!(selection.body(), Some(BodyId(1)));
+    }
+
+    #[test]
+    fn selecting_a_body_does_not_start_to_move_or_resize_it() {
+        let whole = part(1, Part::Whole);
+        for clicks in [
+            &[(0, 0.0, whole)][..],
+            &[(0, 0.0, FACE), (150, 0.0, FACE)],
+            &[(0, 0.0, whole), (900, 0.0, whole)],
+        ] {
+            let mut selection = Selection::default();
+            click_all(&mut selection, clicks);
+            assert_eq!(selection.body(), Some(BodyId(1)));
+            assert_eq!(selection.edit(), None);
+        }
+    }
+
+    #[test]
+    fn moving_or_resizing_lasts_until_it_is_ended_or_something_else_is_selected() {
+        let whole = part(1, Part::Whole);
+        for edit in [Edit::Move, Edit::Size] {
+            let started = || {
+                let mut selection = Selection::default();
+                selection.start_edit(BodyId(1), edit);
+                assert_eq!(selection.body(), Some(BodyId(1)));
+                assert_eq!(selection.edit(), Some(edit));
+                selection
+            };
+            // A click on the same body may only have missed what was to be dragged.
+            let mut selection = started();
+            click_all(&mut selection, &[(0, 0.0, whole)]);
+            assert_eq!(selection.edit(), Some(edit));
+            for on in [None, OTHER, FACE, part(2, Part::Whole)] {
+                let mut selection = started();
+                click_all(&mut selection, &[(0, 0.0, on)]);
+                assert_eq!(selection.edit(), None);
+                // Nor does it start again by itself.
+                click_all(&mut selection, &[(0, 0.0, whole)]);
+                assert_eq!(selection.edit(), None);
+            }
+            let mut selection = started();
+            assert!(selection.end_edit() && !selection.end_edit());
+            assert_eq!(selection.body(), Some(BodyId(1)));
+            let mut selection = started();
+            selection.clear();
+            assert_eq!(selection.edit(), None);
+            let mut selection = started();
+            selection.keep_if(|_| false);
+            assert_eq!(selection.edit(), None);
+        }
     }
 
     #[test]

@@ -1,0 +1,266 @@
+//! The squares and the ring to change the size of a selected body by, and how far that has gone.
+
+use egui::{Align2, Color32, LayerId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
+use glam::DVec2;
+
+use super::{drag_label, to_color, to_point};
+use crate::mover::{Carried, Grip};
+use crate::units::{LengthUnit, percentage};
+use crate::viewport::camera::Camera;
+use crate::viewport::changes::Change;
+use crate::viewport::handles::SizeHandle;
+use crate::viewport::mesh::Mesh;
+use crate::viewport::sizes::{Pull, Side};
+
+const SQUARE: f32 = 11.0;
+const RING_RADIUS: f32 = 6.5;
+const RING_WIDTH: f32 = 3.0;
+/// A bright edge, so that they show up on bodies of any colour, which is thicker on the one in use.
+const EDGE_WIDTH: f32 = 1.5;
+const LIT_EDGE_WIDTH: f32 = 3.0;
+/// How far across the space around each one is.
+const ROOM: f32 = 24.0;
+const DARK: Color32 = Color32::from_black_alpha(200);
+const BEFORE: Color32 = Color32::from_rgba_premultiplied(190, 190, 190, 190);
+const DASH: f32 = 5.0;
+
+/// The space around each one, for labels to keep clear of.
+pub fn spaces(handles: &[SizeHandle], scale: f32) -> Vec<Rect> {
+    let space =
+        |handle: &SizeHandle| Rect::from_center_size(to_point(handle.at, scale), Vec2::splat(ROOM));
+    handles.iter().map(space).collect()
+}
+
+/// Draws them, with the one that is `lit` standing out.
+pub fn show(ctx: &egui::Context, handles: &[SizeHandle], lit: Option<Pull>) {
+    let painter = ctx.layer_painter(LayerId::background());
+    let scale = ctx.pixels_per_point();
+    for handle in handles {
+        let at = to_point(handle.at, scale);
+        let is_lit = lit == Some(handle.pull);
+        let edge_width = if is_lit { LIT_EDGE_WIDTH } else { EDGE_WIDTH };
+        match handle.pull {
+            Pull::Side(side) => {
+                let square = Rect::from_center_size(at, Vec2::splat(SQUARE));
+                let color = to_color(side.axis.color());
+                let edge = Stroke::new(edge_width, Color32::WHITE);
+                painter.rect(square, 1, color, edge, StrokeKind::Outside);
+            }
+            Pull::Corner(_) => {
+                let around = Stroke::new(RING_WIDTH + 2.0 * EDGE_WIDTH, DARK);
+                painter.circle_stroke(at, RING_RADIUS, around);
+                let width = RING_WIDTH + edge_width - EDGE_WIDTH;
+                painter.circle_stroke(at, RING_RADIUS, Stroke::new(width, Color32::WHITE));
+            }
+        }
+    }
+}
+
+/// Says beside the handle what the size has come to, and returns the space that takes up.
+pub fn show_change(
+    ctx: &egui::Context,
+    handle: &SizeHandle,
+    carried: &Carried,
+    unit: LengthUnit,
+    room: Rect,
+) -> Option<Rect> {
+    let color = match handle.pull {
+        Pull::Side(side) => to_color(side.axis.color()),
+        Pull::Corner(_) => Color32::WHITE,
+    };
+    let beside = to_point(handle.at, ctx.pixels_per_point());
+    let text = wording(carried, unit)?;
+    let side = Align2::LEFT_CENTER;
+    Some(drag_label::show(ctx, beside, side, color, text, room))
+}
+
+fn wording(carried: &Carried, unit: LengthUnit) -> Option<String> {
+    match carried.grip {
+        Grip::Size(Pull::Side(Side { size, .. })) => {
+            let before = size.within(carried.bounds);
+            let length = match carried.change {
+                Some(Change::Resize { length, .. }) => length,
+                _ => before,
+            };
+            let by = unit.describe_change(length - before);
+            Some(format!("{} {}   {by}", size.name(), unit.describe(length)))
+        }
+        Grip::Size(Pull::Corner(_)) => {
+            let factor = match carried.change {
+                Some(Change::Scale(factor)) => factor,
+                _ => 1.0,
+            };
+            Some(format!("{}%", percentage(factor)))
+        }
+        Grip::Arrow(_) | Grip::Body(_) => None,
+    }
+}
+
+/// Draws a dashed line where the edges were that have moved since the body was taken hold of.
+/// `before` is the body as it was, and `viewport` is in pixels.
+pub fn show_before(
+    ctx: &egui::Context,
+    camera: &Camera,
+    viewport: DVec2,
+    before: &Mesh,
+    carried: &Carried,
+) {
+    let Some(change) = carried.change else {
+        return;
+    };
+    let painter = ctx.layer_painter(LayerId::background());
+    let scale = ctx.pixels_per_point();
+    for (_, ends) in before.pieces() {
+        let has_moved = |end| change.goes_to(end, carried.bounds, carried.from) != end;
+        if ends.into_iter().all(has_moved)
+            && let [Some(from), Some(to)] = ends.map(|end| camera.pixel_of(end, viewport))
+        {
+            dashed(&painter, [from, to].map(|end| to_point(end, scale)));
+        }
+    }
+}
+
+fn dashed(painter: &Painter, ends: [Pos2; 2]) {
+    let stroke = Stroke::new(1.5, BEFORE);
+    painter.extend(Shape::dashed_line(&ends, stroke, DASH, DASH));
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{pos2, vec2};
+    use glam::{DVec3, Vec3};
+
+    use super::*;
+    use crate::kernel::protocol::BodyId;
+    use crate::mover::Mover;
+    use crate::snap::Snap;
+    use crate::ui::test_support::Screen;
+    use crate::viewport::axes::Axis;
+    use crate::viewport::changes::End;
+    use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::handles::size_handles;
+    use crate::viewport::sizes::Sizes;
+
+    const UNIT: LengthUnit = LengthUnit::Millimetre;
+    const VIEWPORT: DVec2 = DVec2::new(640.0, 400.0);
+    const RING: Pull = Pull::Corner([End::Max; 3]);
+
+    fn block() -> Mesh {
+        let outline = [[0.1, 0.1], [30.1, 0.1], [30.1, 20.1], [0.1, 20.1]];
+        let outline = outline.map(|[x, y]| DVec3::new(x, y, 0.1));
+        Mesh::prism(&outline, DVec3::Z * 10.0, Vec3::ONE)
+    }
+
+    fn sizes() -> Sizes {
+        let mesh = block();
+        Sizes::of(&mesh, &FloorContact::of(&mesh).expect("not empty"))
+    }
+
+    fn side(axis: Axis, end: End) -> Pull {
+        let sizes = sizes();
+        let mut sides = sizes.sides.into_iter();
+        let side = sides.find(|side| (side.axis, side.end) == (axis, end));
+        Pull::Side(side.expect("a flat side"))
+    }
+
+    fn carried(pull: Pull, change: Option<Change>) -> Carried {
+        let mut mover = Mover::default();
+        let camera = Camera::close_up();
+        let ray = camera.ray(VIEWPORT / 2.0, VIEWPORT);
+        let near = pull.place(&sizes()).expect("on the body");
+        mover.grab(BodyId(1), Grip::Size(pull), &sizes(), near, ray);
+        mover.carry(ray, Snap::default(), UNIT);
+        let mut carried = *mover.carried().expect("in hand");
+        carried.change = change;
+        carried
+    }
+
+    #[test]
+    fn the_label_says_the_new_size_and_how_much_that_is_more_or_less() {
+        let said = |pull, change| wording(&carried(pull, change), UNIT);
+        let resize = |size, length| Some(Change::Resize { size, length });
+        for (end, length, expected) in [
+            (End::Max, 45.0, "Width 45 mm   +15 mm"),
+            (End::Min, 12.5, "Width 12.5 mm   -17.5 mm"),
+        ] {
+            let pull = side(Axis::X, end);
+            let Pull::Side(flat) = pull else {
+                unreachable!();
+            };
+            let label = said(pull, resize(flat.size, length));
+            assert_eq!(label.as_deref(), Some(expected));
+            // Before it has gone anywhere, and once it is back.
+            assert_eq!(said(pull, None).as_deref(), Some("Width 30 mm   0 mm"));
+        }
+        let scaled = said(RING, Some(Change::Scale(1.5)));
+        assert_eq!(scaled.as_deref(), Some("150%"));
+        assert_eq!(said(RING, None).as_deref(), Some("100%"));
+    }
+
+    #[test]
+    fn the_label_is_beside_the_square_and_stays_in_the_room() {
+        let mut screen = Screen::new(vec2(640.0, 400.0));
+        let room = Rect::from_min_size(Pos2::ZERO, screen.size).with_max_y(300.0);
+        for at in [DVec2::new(300.0, 100.0), DVec2::new(635.0, 299.0)] {
+            let handle = SizeHandle {
+                pull: RING,
+                place: DVec3::ZERO,
+                at,
+            };
+            let carried = carried(RING, Some(Change::Scale(0.5)));
+            let mut label = None;
+            screen.settle(&mut |ctx| {
+                label = show_change(ctx, &handle, &carried, UNIT, room);
+            });
+            let label = label.expect("shown");
+            assert!(screen.shows("50%") && room.contains_rect(label), "{label}");
+            let at = pos2(at.x as f32, at.y as f32);
+            assert!(label.distance_to_pos(at) <= drag_label::GAP + 0.5);
+        }
+    }
+
+    #[test]
+    fn the_one_in_use_stands_out() {
+        let camera = Camera::close_up();
+        let handles = size_handles(&camera, VIEWPORT, &sizes(), 1.0);
+        assert!(handles.len() > 3, "squares and a ring");
+        let mut screen = Screen::new(vec2(640.0, 400.0));
+        let mut drawn = |lit| {
+            screen.settle(&mut |ctx| {
+                show(ctx, &handles, lit);
+            });
+            screen.shapes.clone()
+        };
+        let plain = drawn(None);
+        for handle in &handles {
+            assert_ne!(drawn(Some(handle.pull)), plain);
+        }
+    }
+
+    #[test]
+    fn a_dashed_line_is_left_where_the_edges_were_that_moved() {
+        let pull = side(Axis::X, End::Max);
+        let Pull::Side(Side { size, .. }) = pull else {
+            unreachable!();
+        };
+        let camera = Camera::close_up();
+        let mut screen = Screen::new(vec2(640.0, 400.0));
+        let mut lines = |pull, change| {
+            let carried = carried(pull, change);
+            screen.settle(&mut |ctx| show_before(ctx, &camera, VIEWPORT, &block(), &carried));
+            let dashes = screen.shapes.iter().map(|shape| match shape {
+                Shape::LineSegment { points, .. } => (points[1] - points[0]).angle(),
+                shape => panic!("{shape:?}"),
+            });
+            let mut dashes: Vec<f32> = dashes.collect();
+            // Each edge gives a run of dashes that all go the same way.
+            dashes.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+            dashes.len()
+        };
+        assert_eq!(lines(pull, None), 0);
+        let length = 45.0;
+        assert_eq!(lines(pull, Some(Change::Resize { size, length })), 4);
+        // All but the three edges that meet at the point that stays.
+        assert_eq!(lines(RING, Some(Change::Scale(1.5))), 9);
+    }
+}

@@ -128,21 +128,34 @@ impl Mesh {
 
     /// The same body somewhere else.
     pub fn moved(&self, by: DVec3) -> Self {
-        let mut moved = self.clone();
-        let shift = |position: &mut Vec3| *position = (position.as_dvec3() + by).as_vec3();
-        for vertex in &mut moved.vertices {
-            shift(&mut vertex.position);
-        }
-        for end in &mut moved.outline {
-            shift(&mut end.position);
-        }
-        let exact = moved.edges.iter_mut().flat_map(|edge| &mut edge.ends);
-        let exact = exact.chain(moved.rounds.iter_mut().flat_map(|round| &mut round.ends));
-        for point in exact.chain(moved.reach.iter_mut().flatten()) {
-            *point += by;
-        }
+        let mut moved = self.with_points(|point| point + by);
         moved.tree.shift(by);
         moved
+    }
+
+    /// The same body with every point somewhere else, and each side still looking the same way.
+    pub fn reshaped(&self, goes_to: impl Fn(DVec3) -> DVec3) -> Self {
+        let mut reshaped = self.with_points(goes_to);
+        if !reshaped.tree.is_empty() {
+            reshaped.sort_triangles();
+        }
+        reshaped
+    }
+
+    /// Moves everything but the order that triangles are found in.
+    fn with_points(&self, goes_to: impl Fn(DVec3) -> DVec3) -> Self {
+        let mut mesh = self.clone();
+        let vertices = mesh.vertices.iter_mut().map(|vertex| &mut vertex.position);
+        let outline = mesh.outline.iter_mut().map(|end| &mut end.position);
+        for position in vertices.chain(outline) {
+            *position = goes_to(position.as_dvec3()).as_vec3();
+        }
+        let edges = mesh.edges.iter_mut().flat_map(|edge| &mut edge.ends);
+        let rounds = mesh.rounds.iter_mut().flat_map(|round| &mut round.ends);
+        for point in edges.chain(rounds).chain(mesh.reach.iter_mut().flatten()) {
+            *point = goes_to(*point);
+        }
+        mesh
     }
 
     /// The short straight pieces of every sharp edge, each with the number of its edge.

@@ -1,6 +1,7 @@
 //! Connects the winit event loop to the viewport renderer and the egui overlay.
 
 use std::borrow::Cow;
+use std::mem;
 use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,10 +18,10 @@ use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{Answer, BodyId, KernelCommand, Past};
 use crate::kernel::worker::Kernel;
-use crate::mover::{Grip, Mover, position_of};
+use crate::mover::{Carried, Grip, Mover};
 use crate::opening_scene;
 use crate::redraw::{NextRedraw, event_needs_redraw};
-use crate::selection::{Selected, Selection};
+use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::ui;
 use crate::ui::body_menu::{BodyMenu, Choice};
@@ -33,20 +34,23 @@ use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    edge_numbers, floor_tags, history_list, move_arrows, move_strip, shape_strip, stats_readout,
-    toolbar,
+    edge_numbers, floor_tags, history_list, move_arrows, move_strip, shape_strip, size_handles,
+    stats_readout, toolbar,
 };
+use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
+use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_squares};
-use crate::viewport::handles::{Handle, handle_under, handles};
+use crate::viewport::handles::{self, SizeHandle, handle_under, size_handle_under};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::{Click, Navigator, Over};
 use crate::viewport::picking::{Aim, Part, Ray, body_under, edge_near, part_under, surface_under};
 use crate::viewport::renderer::{GpuMesh, Scene, SceneRenderer, View};
 use crate::viewport::sheet::{Pointing, Sheet};
+use crate::viewport::sizes::Sizes;
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::workspace::Workspace;
 
@@ -207,6 +211,8 @@ struct Session {
     /// What the kernel last said of the history.
     past: Past,
     menu: BodyMenu,
+    /// Whether to start typing a new size as soon as the strip is there.
+    enter_sizes: bool,
     marker: Marker,
     /// The body being looked at close up, whose sizes are shown.
     focus: Option<BodyId>,
@@ -271,6 +277,7 @@ impl Session {
             mover: Mover::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
+            enter_sizes: false,
             marker: Marker::default(),
             focus: None,
             workspace,
@@ -318,7 +325,7 @@ impl Session {
             self.bodies
                 .apply(result, |mesh| GpuMesh::upload(device, mesh));
             for body in bodies {
-                show_where_it_is(&mut self.bodies, &self.mover, device, body);
+                show_as_it_will_be(&mut self.bodies, &self.mover, device, body);
             }
             any = true;
         }
@@ -368,9 +375,9 @@ impl Session {
             near,
             ray,
         }) = hold
-            && let Some(position) = self.position(body)
+            && let Some(sizes) = self.sizes(body)
         {
-            self.mover.grab(body, grip, position, near, ray);
+            self.mover.grab(body, grip, &sizes, near, ray);
         }
         if was_gripping && !self.navigator.is_gripping() {
             self.let_go(!was_carrying || matches!(event, WindowEvent::Focused(false)));
@@ -412,8 +419,8 @@ impl Session {
         let cursor = self.navigator.cursor();
         let (body, index) = self.movable()?;
         let ray = camera.ray(cursor, viewport);
-        let (near, grip) = match handle_under(&self.handles(), cursor, self.window.scale_factor()) {
-            Some(handle) => (handle.base, Grip::Arrow(handle.axis)),
+        let (near, grip) = match self.handle_at(cursor) {
+            Some((grip, near)) => (near, grip),
             None if self.is_on_movable(cursor) => {
                 let near = surface_under(ray, slice::from_ref(&self.bodies.meshes()[index]))?;
                 let plane = self.tools.locked_plane;
@@ -444,26 +451,38 @@ impl Session {
             let ray = self.navigator.camera().ray(cursor, self.viewport());
             body_under(ray, self.bodies.meshes())
         };
+        // Beside a square, it would be too easy to move the body by mistake.
         self.tools.is_selecting()
+            && self.selection.edit() != Some(Edit::Size)
             && self
                 .movable()
                 .is_some_and(|(_, index)| under() == Some(index))
     }
 
-    fn handles(&self) -> Vec<Handle> {
-        let Some((_, index)) = self.movable() else {
-            return Vec::new();
-        };
-        let bounds = self.bodies.contacts()[index].bounds;
+    /// The arrow, square or ring there to drag the selected body by, and where that is on it.
+    fn handle_at(&self, cursor: DVec2) -> Option<(Grip, DVec3)> {
+        let (_, index) = self.movable()?;
+        let (camera, viewport) = (self.navigator.camera(), self.viewport());
         let scale = self.window.scale_factor();
-        handles(self.navigator.camera(), self.viewport(), bounds, scale)
+        let sizes = sizes_of(&self.bodies, index);
+        match self.selection.edit()? {
+            Edit::Move => {
+                let arrows = handles::handles(camera, viewport, sizes.bounds, scale);
+                let arrow = handle_under(&arrows, cursor, scale)?;
+                Some((Grip::Arrow(arrow.axis), arrow.base))
+            }
+            Edit::Size => {
+                let pulls = handles::size_handles(camera, viewport, &sizes, scale);
+                let handle = size_handle_under(&pulls, cursor, scale)?;
+                Some((Grip::Size(handle.pull), handle.place))
+            }
+        }
     }
 
-    /// Where a body is, as shown.
-    fn position(&self, body: BodyId) -> Option<DVec3> {
+    /// Where a body is and how big, as shown.
+    fn sizes(&self, body: BodyId) -> Option<Sizes> {
         let index = self.bodies.index_of(body)?;
-        let (mesh, contact) = (&self.bodies.meshes()[index], &self.bodies.contacts()[index]);
-        Some(position_of(mesh, contact))
+        Some(sizes_of(&self.bodies, index))
     }
 
     /// In pixels.
@@ -473,7 +492,7 @@ impl Session {
 
     /// Brings the body in hand to where the pointer is.
     fn carry(&mut self) {
-        let Some((body, ..)) = self.mover.carried() else {
+        let Some(&Carried { body, .. }) = self.mover.carried() else {
             return;
         };
         let camera = self.navigator.camera();
@@ -481,13 +500,13 @@ impl Session {
         let mut snap = self.tools.snap;
         snap.is_on &= !self.navigator.modifiers().alt_key();
         self.mover.carry(ray, snap, self.workspace.unit);
-        show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+        show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
     /// Leaves the body in hand where it is, or puts it back.
     fn let_go(&mut self, put_back: bool) {
         self.carry();
-        let Some((body, ..)) = self.mover.carried() else {
+        let Some(&Carried { body, .. }) = self.mover.carried() else {
             return;
         };
         if put_back {
@@ -495,7 +514,7 @@ impl Session {
         } else if let Some(command) = self.mover.release() {
             self.kernel.send(command);
         }
-        show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+        show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
     /// Holds the pointer still while looking around, so it cannot run out of screen.
@@ -564,10 +583,10 @@ impl Session {
         let is_carrying = self.navigator.is_carrying();
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
-            .and_then(|cursor| handle_under(&self.handles(), cursor, self.window.scale_factor()))
-            .map(|handle| handle.axis);
+            .and_then(|cursor| self.handle_at(cursor))
+            .map(|(grip, _)| grip);
         let is_on_movable = cursor.is_some_and(|cursor| self.is_on_movable(cursor));
-        // An arrow is in front of whatever is behind it.
+        // Whatever a body is dragged by is in front of what is behind it.
         let cursor = cursor.filter(|_| hovered.is_none());
         let mut output = ctx.run_pass(input, |ctx| {
             if self.navigator.is_dragging() {
@@ -575,12 +594,12 @@ impl Session {
             }
             // Each press of Escape does the first of these that it can: puts back what is being
             // dragged, ends typing, closes a list, puts a tool away, closes the panel, closes the
-            // history, lets go of what is selected, and stops selecting.
-            if let Some((body, ..)) = self.mover.carried().filter(|_| is_carrying)
+            // history, ends moving or resizing, lets go of what is selected, and stops selecting.
+            if let Some(&Carried { body, .. }) = self.mover.carried().filter(|_| is_carrying)
                 && ui::take_escape(ctx)
             {
                 self.mover.cancel();
-                show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+                show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
             }
             let escape_is_free = !self.was_typing && !egui::Popup::is_any_open(ctx);
             if escape_is_free && self.tools.shape.is_some() && ui::take_escape(ctx) {
@@ -616,31 +635,41 @@ impl Session {
                 self.tools.show_history = false;
             }
             if escape_is_free && ui::take_escape(ctx) {
-                if self.selection.get().is_some() {
-                    self.selection.clear();
-                } else {
+                if self.selection.get().is_none() {
                     self.tools.select = false;
+                } else if !self.selection.end_edit() {
+                    self.selection.clear();
                 }
             }
             let selected = self.selection.body().filter(|_| self.tools.shape.is_none());
             let moving = selected.and_then(|body| Some((body, self.bodies.index_of(body)?)));
-            let position = |bodies: &Bodies<GpuMesh>, index: usize| {
-                position_of(&bodies.meshes()[index], &bodies.contacts()[index])
-            };
             if let Some((body, index)) = moving {
+                let sizes = sizes_of(&self.bodies, index);
+                let change = self.mover.carried().and_then(|carried| carried.change);
                 let place = Place {
-                    position: position(&self.bodies, index),
-                    by: self.mover.carried().map_or(DVec3::ZERO, |(.., by)| by),
+                    position: sizes.position,
+                    by: match change {
+                        Some(Change::Move(by)) => by,
+                        _ => DVec3::ZERO,
+                    },
+                    sizes: sizes.listed(),
+                    scale: match change {
+                        Some(Change::Scale(factor)) => factor,
+                        _ => 1.0,
+                    },
                 };
-                let failure = self.mover.failure();
-                let (space, by) = move_strip::show(ctx, bar, place, unit, failure);
+                let failure = self.mover.failure(body);
+                let enter = &mut self.enter_sizes;
+                let (space, change) = move_strip::show(ctx, bar, place, unit, failure, enter);
                 strip = space;
-                if let Some(command) = self.mover.move_by(body, by) {
+                let command = change.and_then(|change| self.mover.ask(body, change, &sizes, unit));
+                if let Some(command) = command {
                     self.kernel.send(command);
-                    show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+                    show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
                 }
             } else {
                 self.mover.forget_failure();
+                self.enter_sizes = false;
             }
             if self.selection.get().is_some() {
                 let whole = self.selection.body();
@@ -697,6 +726,16 @@ impl Session {
             }
             let focus = self.focus.and_then(|body| self.bodies.index_of(body));
             let sized = focus.filter(|_| self.tools.show_sizes);
+            let seen = Seen { camera, viewport };
+            let carried = self.mover.carried().filter(|_| is_carrying);
+            let pulls = moving.map_or_else(Vec::new, |(_, index)| {
+                let sizes = sizes_of(&self.bodies, index);
+                pulls_shown(seen, &sizes, self.selection.edit(), carried, ctx)
+            });
+            let space = Space {
+                room,
+                taken: size_handles::spaces(&pulls, ctx.pixels_per_point()),
+            };
             let mut sizes = sized.map_or_else(SizeLabels::default, |body| {
                 SizeLabels::place(
                     ctx,
@@ -705,9 +744,10 @@ impl Session {
                     self.bodies.meshes(),
                     body,
                     unit,
-                    room,
+                    &space,
                 )
             });
+            sizes.draw_lines(ctx);
             sizes.taken.extend(list.map(|list| list.area));
             edge_numbers::show(
                 ctx,
@@ -718,24 +758,16 @@ impl Session {
                 screen,
                 &sizes.taken,
             );
-            let mut taken = sizes.taken.clone();
+            let mut taken = [sizes.taken.as_slice(), &space.taken].concat();
             if let Some((_, index)) = moving {
-                let bounds = self.bodies.contacts()[index].bounds;
-                let scale = f64::from(ctx.pixels_per_point());
-                let arrows = handles(camera, viewport, bounds, scale);
-                let carried = self.mover.carried().filter(|_| is_carrying);
-                let held = carried.and_then(|(_, grip, _)| match grip {
-                    Grip::Arrow(axis) => Some(axis),
-                    Grip::Body(_) => None,
-                });
-                let origin = camera.pixel_of(position(&self.bodies, index), viewport);
-                taken.extend(move_arrows::show(ctx, &arrows, held.or(hovered), origin));
-                if let Some((_, grip, by)) = carried {
-                    let moved = (grip, by);
-                    taken.extend(move_arrows::show_distance(
-                        ctx, &arrows, origin, moved, unit, room,
-                    ));
-                }
+                let shown = Handles {
+                    edit: self.selection.edit(),
+                    pulls: &pulls,
+                    carried,
+                    hovered,
+                };
+                let bodies = &self.bodies;
+                taken.extend(show_handles(ctx, seen, bodies, index, shown, unit, room));
                 if carried.is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if hovered.is_some() || is_on_movable {
@@ -762,7 +794,7 @@ impl Session {
                 &self.workspace,
                 Space { room, taken },
             );
-            sizes.draw(ctx);
+            sizes.draw_labels(ctx);
             if let Some((cursor, point)) = cursor.zip(pointing.point()) {
                 self.marker.show(ctx, camera, viewport, cursor, point);
             }
@@ -811,7 +843,7 @@ impl Session {
         self.egui.handle_platform_output_with_event_loop(
             &self.window,
             event_loop,
-            std::mem::take(&mut output.platform_output),
+            mem::take(&mut output.platform_output),
         );
         let ui_delay = output
             .viewport_output
@@ -913,8 +945,12 @@ impl Session {
                 self.tools.select = false;
             }
             Choice::SnapToFloor => self.snap_to_floor(body),
+            Choice::ChangeSize => {
+                self.selection.start_edit(body, Edit::Size);
+                self.enter_sizes = true;
+            }
             Choice::Move => {
-                self.selection.select_body(body);
+                self.selection.start_edit(body, Edit::Move);
                 self.tools.select = true;
             }
             Choice::Delete => self.delete(body),
@@ -928,7 +964,7 @@ impl Session {
         };
         let to_floor = self.bodies.contacts()[index].to_floor();
         self.kernel.send(self.mover.snap_to_floor(body, to_floor));
-        show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+        show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
     fn delete(&mut self, body: BodyId) {
@@ -1041,15 +1077,105 @@ impl Session {
     }
 }
 
-/// Shows a body where it is about to be, before the kernel has caught up.
-fn show_where_it_is(
+/// Shows a body as it is about to be, before the kernel has caught up.
+fn show_as_it_will_be(
     bodies: &mut Bodies<GpuMesh>,
     mover: &Mover,
     device: &wgpu::Device,
     body: BodyId,
 ) {
     let upload = |mesh: &Mesh| GpuMesh::upload(device, mesh);
-    bodies.shift(body, mover.offset(body), upload);
+    bodies.show_changed(body, mover.pending(body), upload);
+}
+
+fn sizes_of(bodies: &Bodies<GpuMesh>, index: usize) -> Sizes {
+    Sizes::of(&bodies.meshes()[index], &bodies.contacts()[index])
+}
+
+/// How the scene is looked at, with the size of the window in pixels.
+#[derive(Clone, Copy)]
+struct Seen<'a> {
+    camera: &'a Camera,
+    viewport: DVec2,
+}
+
+/// What a selected body can be dragged by, which depends on what is being done to it.
+#[derive(Clone, Copy)]
+struct Handles<'a> {
+    edit: Option<Edit>,
+    pulls: &'a [SizeHandle],
+    carried: Option<&'a Carried>,
+    hovered: Option<Grip>,
+}
+
+/// The squares and the ring to show on a body with these sizes while it is being resized, which
+/// while it is `carried` is only the one in use.
+fn pulls_shown(
+    Seen { camera, viewport }: Seen<'_>,
+    sizes: &Sizes,
+    edit: Option<Edit>,
+    carried: Option<&Carried>,
+    ctx: &egui::Context,
+) -> Vec<SizeHandle> {
+    match carried.map(|carried| carried.grip) {
+        None if edit == Some(Edit::Size) => {
+            handles::size_handles(camera, viewport, sizes, ctx.pixels_per_point().into())
+        }
+        Some(Grip::Size(pull)) => {
+            let held = SizeHandle::new(camera, viewport, sizes, pull);
+            held.into_iter().collect()
+        }
+        Some(Grip::Arrow(_) | Grip::Body(_)) | None => Vec::new(),
+    }
+}
+
+/// Draws whatever the body at `index` can be dragged by, along with what has come of that so far.
+/// Returns the space besides the squares and the ring that labels must keep clear of.
+fn show_handles(
+    ctx: &egui::Context,
+    Seen { camera, viewport }: Seen<'_>,
+    bodies: &Bodies<GpuMesh>,
+    index: usize,
+    shown: Handles<'_>,
+    unit: LengthUnit,
+    room: egui::Rect,
+) -> Vec<egui::Rect> {
+    let Handles {
+        edit,
+        pulls,
+        carried,
+        hovered,
+    } = shown;
+    let sizes = sizes_of(bodies, index);
+    let scale = f64::from(ctx.pixels_per_point());
+    // Where its position is measured from.
+    let origin = camera
+        .pixel_of(sizes.position, viewport)
+        .filter(|_| edit.is_some() || carried.is_some());
+    let (lit_arrow, lit_pull) = match carried.map(|carried| carried.grip).or(hovered) {
+        Some(Grip::Arrow(axis)) => (Some(axis), None),
+        Some(Grip::Size(pull)) => (None, Some(pull)),
+        Some(Grip::Body(_)) | None => (None, None),
+    };
+    let resized = carried.filter(|_| lit_pull.is_some());
+    let arrows = match edit {
+        Some(Edit::Move) => handles::handles(camera, viewport, sizes.bounds, scale),
+        Some(Edit::Size) | None => Vec::new(),
+    };
+    let mut taken = move_arrows::show(ctx, &arrows, lit_arrow, origin);
+    if let Some((resized, before)) = resized.zip(bodies.settled(index)) {
+        size_handles::show_before(ctx, camera, viewport, before, resized);
+    }
+    size_handles::show(ctx, pulls, lit_pull);
+    let label = carried.and_then(|carried| {
+        if let Some(held) = pulls.first() {
+            return size_handles::show_change(ctx, held, carried, unit, room);
+        }
+        let moved = (carried.grip, carried.change);
+        move_arrows::show_distance(ctx, &arrows, origin, moved, unit, room)
+    });
+    taken.extend(label);
+    taken
 }
 
 /// How every body stands on the floor, and the shape not yet in place as well.

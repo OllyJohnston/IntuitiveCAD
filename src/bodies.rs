@@ -1,8 +1,7 @@
 //! What the app knows of the kernel's bodies: how to draw them, and how they stand.
 
-use glam::DVec3;
-
 use crate::kernel::protocol::{BodyId, KernelResult, Updated};
+use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 
@@ -13,15 +12,29 @@ pub struct Bodies<G> {
     meshes: Vec<Mesh>,
     contacts: Vec<FloorContact>,
     uploads: Vec<G>,
-    /// What the kernel has, for a body that is shown somewhere else.
+    /// What the kernel has, for a body that is shown some other way.
     settled: Vec<Option<Settled>>,
 }
 
 #[derive(Debug)]
 struct Settled {
     mesh: Mesh,
-    /// How far from there the body is shown.
-    shift: DVec3,
+    contact: FloorContact,
+    /// What the body as shown has had done to it since.
+    changes: Vec<Change>,
+}
+
+impl Settled {
+    /// The body after some changes, unless nothing is left of it.
+    fn after(&self, changes: &[Change]) -> Option<(Mesh, FloorContact)> {
+        let Some((first, rest)) = changes.split_first() else {
+            return Some((self.mesh.clone(), self.contact.clone()));
+        };
+        let changed = first.apply(&self.mesh, &self.contact)?;
+        rest.iter().try_fold(changed, |(mesh, contact), change| {
+            change.apply(&mesh, &contact)
+        })
+    }
 }
 
 impl<G> Default for Bodies<G> {
@@ -49,6 +62,11 @@ impl<G> Bodies<G> {
         &self.uploads
     }
 
+    /// A body as the kernel last said it was, if it is shown some other way.
+    pub fn settled(&self, index: usize) -> Option<&Mesh> {
+        self.settled[index].as_ref().map(|settled| &settled.mesh)
+    }
+
     pub fn id(&self, index: usize) -> Option<BodyId> {
         self.ids.get(index).copied()
     }
@@ -57,27 +75,31 @@ impl<G> Bodies<G> {
         self.ids.iter().position(|&id| id == body)
     }
 
-    /// Shows a body this far from where the kernel has it, until the kernel says something new.
-    pub fn shift(&mut self, body: BodyId, by: DVec3, upload: impl FnOnce(&Mesh) -> G) {
+    /// Shows a body as it will be after these changes, until the kernel says something new.
+    pub fn show_changed(
+        &mut self,
+        body: BodyId,
+        changes: Vec<Change>,
+        upload: impl FnOnce(&Mesh) -> G,
+    ) {
         let Some(index) = self.index_of(body) else {
             return;
         };
-        let shown_at = self.settled[index]
-            .as_ref()
-            .map_or(DVec3::ZERO, |settled| settled.shift);
-        if shown_at == by {
+        let shown = self.settled[index].as_ref();
+        if shown.map_or(&[][..], |settled| &settled.changes) == changes {
             return;
         }
         let settled = self.settled[index].get_or_insert_with(|| Settled {
             mesh: self.meshes[index].clone(),
-            shift: by,
+            contact: self.contacts[index].clone(),
+            changes: Vec::new(),
         });
-        settled.shift = by;
-        let mesh = settled.mesh.moved(by);
-        if let Some(contact) = FloorContact::of(&mesh) {
-            self.contacts[index] = contact;
-        }
+        let Some((mesh, contact)) = settled.after(&changes) else {
+            return;
+        };
+        settled.changes = changes;
         self.uploads[index] = upload(&mesh);
+        self.contacts[index] = contact;
         self.meshes[index] = mesh;
     }
 
@@ -151,7 +173,7 @@ impl<G> Bodies<G> {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
+    use glam::{DVec3, Vec3};
 
     use super::*;
 
@@ -227,12 +249,31 @@ mod tests {
         assert_eq!(listed(&bodies), [(2, 20.0)]);
     }
 
+    fn up(height: f64) -> Vec<Change> {
+        vec![Change::Move(DVec3::Z * height)]
+    }
+
+    #[test]
+    fn changes_not_yet_answered_are_shown_one_on_top_of_the_other() {
+        let mut bodies = bodies([update(1, 10.0, None)]);
+        let mut changes = up(5.0);
+        changes.push(Change::Scale(3.0));
+        changes.extend(up(2.0));
+        bodies.show_changed(BodyId(1), changes, |mesh| mesh.vertices[2].position.z);
+        assert_eq!(listed(&bodies), [(1, 37.0)]);
+        assert_eq!(bodies.contacts()[0].bounds[0].z, 7.0);
+        // One that leaves nothing to draw is not shown.
+        let nothing = vec![Change::Scale(0.0)];
+        bodies.show_changed(BodyId(1), nothing, |_| 37.0);
+        assert_eq!(bodies.meshes()[0].vertices.len(), 24);
+    }
+
     #[test]
     fn a_shifted_body_is_shown_elsewhere_until_the_kernel_answers() {
         let mut bodies = bodies([update(1, 10.0, None), update(2, 20.0, None)]);
         let mut shift = |height: f64| {
-            let by = DVec3::new(0.0, 0.0, height);
-            bodies.shift(BodyId(2), by, |mesh| mesh.vertices[2].position.z);
+            let changes = if height == 0.0 { vec![] } else { up(height) };
+            bodies.show_changed(BodyId(2), changes, |mesh| mesh.vertices[2].position.z);
             listed(&bodies)
         };
         // Each shift counts from where the kernel has it, rather than from the last.
@@ -242,9 +283,9 @@ mod tests {
         shift(9.0);
         bodies.apply(update(2, 30.0, None), |_| 30.0);
         assert_eq!(listed(&bodies), [(1, 10.0), (2, 30.0)]);
-        bodies.shift(BodyId(2), DVec3::Z, |_| 31.0);
+        bodies.show_changed(BodyId(2), up(1.0), |_| 31.0);
         assert_eq!(listed(&bodies), [(1, 10.0), (2, 31.0)]);
-        bodies.shift(BodyId(9), DVec3::Z, |_| unreachable!("no such body"));
+        bodies.show_changed(BodyId(9), up(1.0), |_| unreachable!("no such body"));
     }
 
     #[test]
@@ -254,7 +295,7 @@ mod tests {
             update(2, 20.0, None),
             update(3, 30.0, None),
         ]);
-        bodies.shift(BodyId(3), DVec3::Z, |_| 31.0);
+        bodies.show_changed(BodyId(3), up(1.0), |_| 31.0);
         let updated = [(3, 40.0), (4, 50.0)].map(|(body, size)| {
             let KernelResult::MeshUpdate { mesh, contact, .. } = update(body, size, None) else {
                 unreachable!("a mesh");
@@ -271,7 +312,7 @@ mod tests {
         };
         bodies.apply(rebuilt, |mesh| mesh.vertices[2].position.z);
         assert_eq!(listed(&bodies), [(2, 20.0), (3, 40.0), (4, 50.0)]);
-        bodies.shift(BodyId(3), DVec3::Z, |mesh| mesh.vertices[2].position.z);
+        bodies.show_changed(BodyId(3), up(1.0), |mesh| mesh.vertices[2].position.z);
         assert_eq!(
             listed(&bodies)[1],
             (3, 41.0),
