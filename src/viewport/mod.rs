@@ -7,6 +7,7 @@ pub mod floor_contact;
 pub mod focus;
 pub mod guide_renderer;
 pub mod guides;
+pub mod handles;
 pub mod mesh;
 pub mod navigation;
 pub mod picking;

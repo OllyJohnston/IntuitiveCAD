@@ -1,6 +1,8 @@
 //! The end of a list of lengths, where one that is not listed can be typed or dragged.
 
-use egui::{DragValue, Response, Stroke, Ui, Vec2};
+use std::ops::RangeInclusive;
+
+use egui::{CursorIcon, DragValue, Response, Stroke, Ui, Vec2};
 
 use crate::units::LengthUnit;
 
@@ -30,13 +32,24 @@ pub fn live(
     limits: (f64, f64),
     unit: LengthUnit,
 ) -> (Response, Option<f64>) {
-    let (number, entered) = number(ui, shown, limits.1, unit, true);
+    let (number, entered) = number(ui, shown, 0.0..=limits.1, unit, Edit::Live);
     // Typing 0.5 starts with 0, which is no length at all.
     let is_usable = |entered: &Entered| entered.is_new && entered.length >= limits.0;
     (
         number,
         entered.filter(is_usable).map(|entered| entered.length),
     )
+}
+
+/// A number to type, up to `reach` either way, that takes effect once it is finished. Returns the
+/// new length in millimetres.
+pub fn finished(ui: &mut Ui, shown: f64, reach: f64, unit: LengthUnit) -> (Response, Option<f64>) {
+    let (number, entered) = number(ui, shown, -reach..=reach, unit, Edit::Typed);
+    if number.hovered() {
+        ui.set_cursor_icon(CursorIcon::Text);
+    }
+    let entered = entered.filter(|entered| entered.is_new);
+    (number, entered.map(|entered| entered.length))
 }
 
 /// Shows a length, closes the list once it has been edited, and returns whatever was entered in its
@@ -47,7 +60,7 @@ pub fn show(ui: &mut Ui, shown: f64, most: f64, unit: LengthUnit) -> Option<Ente
         let name = ui.label("Your own");
         outline_boxes(ui);
         // Until it is finished, 0.5 is still 0.
-        let (number, entered) = number(ui, shown, most, unit, false);
+        let (number, entered) = number(ui, shown, 0.0..=most, unit, Edit::Dragged);
         if number.labelled_by(name.id).lost_focus() {
             ui.close();
         }
@@ -63,28 +76,42 @@ pub fn outline_boxes(ui: &mut Ui) {
     widgets.inactive.bg_stroke = outline;
 }
 
+/// How a number is changed, other than by typing a new one and pressing Enter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Edit {
+    /// Dragging changes it, and each letter typed takes effect at once.
+    Live,
+    /// Dragging changes it.
+    Dragged,
+    Typed,
+}
+
 fn number(
     ui: &mut Ui,
     shown: f64,
-    most: f64,
+    range: RangeInclusive<f64>,
     unit: LengthUnit,
-    is_live: bool,
+    edit: Edit,
 ) -> (Response, Option<Entered>) {
     let scale = unit.millimetres();
+    let drag_rate = if edit == Edit::Typed { 0.0 } else { DRAG_RATE };
     let mut entered = None;
     let number = DragValue::from_get_set(|number| {
         if let Some(length) = number.map(|number| number * scale) {
             let is_new = unit.figure(length) != unit.figure(shown);
             entered = Some(Entered { length, is_new });
         }
-        shown / scale
+        // The number box enters its text again on the next frame if it is still given what this
+        // says. A move is no longer shown by then, and must not be made twice.
+        let entered = entered.filter(|_| edit == Edit::Typed);
+        entered.map_or(shown, |entered| entered.length) / scale
     })
-    .speed(shown / scale * DRAG_RATE)
-    .range(0.0..=most / scale)
+    .speed(shown / scale * drag_rate)
+    .range(range.start() / scale..=range.end() / scale)
     .clamp_existing_to_range(false)
     .custom_formatter(|value, _| unit.figure(value * scale))
     .suffix(format!(" {}", unit.symbol()))
-    .update_while_editing(is_live);
+    .update_while_editing(edit == Edit::Live);
     let response = ui.add(number);
     (response, entered)
 }

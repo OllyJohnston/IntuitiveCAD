@@ -166,6 +166,11 @@ impl Shape {
         Ok(point)
     }
 
+    pub fn moved_by(&self, by: DVec3) -> Outcome<Self> {
+        check_point(by)?;
+        Ok(self.becomes(self.solid.shallow().translate(by)))
+    }
+
     pub fn fillet(&self, edges: &[u32], radius: f64) -> Outcome<Self> {
         check_length(radius)?;
         if edges.is_empty() {

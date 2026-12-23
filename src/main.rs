@@ -8,6 +8,7 @@ mod frame_stats;
 mod gpu;
 mod grid;
 mod kernel;
+mod mover;
 mod opening_scene;
 mod redraw;
 mod selection;

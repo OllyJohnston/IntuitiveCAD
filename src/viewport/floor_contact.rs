@@ -6,7 +6,7 @@ use std::slice;
 use glam::{DVec2, DVec3};
 
 use super::box_edges::Edge;
-use super::mesh::Mesh;
+use super::mesh::{Mesh, bounds_of};
 use super::picking::{Ray, is_in_sight};
 use super::round::Round;
 
@@ -52,16 +52,11 @@ impl FloorContact {
     /// Returns `None` for a mesh with no triangles.
     pub fn of(mesh: &Mesh) -> Option<Self> {
         let mut points: Vec<_> = mesh.triangles().flatten().collect();
+        let corners = mesh.reach.or_else(|| bounds_of(points.iter().copied()))?;
         // Round sides reach a little beyond the flat triangles that stand in for them.
         let round_sides = || mesh.rounds.iter().filter(|round| !round.is_hole);
-        let reach = || {
-            points
-                .iter()
-                .copied()
-                .chain(round_sides().flat_map(Round::bounds))
-        };
-        let min = reach().reduce(DVec3::min)?;
-        let max = reach().reduce(DVec3::max)?;
+        let reach = round_sides().flat_map(Round::bounds);
+        let [min, max] = bounds_of(corners.into_iter().chain(reach))?;
         let standing = match min.z {
             z if z.abs() <= TOLERANCE => Standing::Touching,
             z if z > 0.0 => Standing::Above(z),

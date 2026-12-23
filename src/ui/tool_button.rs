@@ -28,6 +28,7 @@ const KEY_FILL: Color32 = Color32::from_rgb(52, 55, 64);
 /// Everything on the toolbar, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
+    Select,
     Shape(ShapeKind),
     Plane,
     Lock,

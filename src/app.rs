@@ -5,10 +5,10 @@ use std::slice;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use glam::DVec2;
+use glam::{DVec2, DVec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{DeviceEvent, DeviceId, ElementState, StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
@@ -17,27 +17,33 @@ use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{BodyId, KernelCommand};
 use crate::kernel::worker::Kernel;
+use crate::mover::{Grip, Mover, position_of};
 use crate::opening_scene;
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::selection::{Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::ui;
+use crate::ui::body_menu::{BodyMenu, Choice};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::floor_tags::Space;
 use crate::ui::marker::Marker;
+use crate::ui::move_strip::Place;
 use crate::ui::painter::EguiPainter;
 use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
-use crate::ui::{edge_numbers, floor_tags, shape_strip, stats_readout, toolbar};
+use crate::ui::{
+    edge_numbers, floor_tags, move_arrows, move_strip, shape_strip, stats_readout, toolbar,
+};
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_squares};
+use crate::viewport::handles::{Handle, handle_under, handles};
 use crate::viewport::mesh::Mesh;
-use crate::viewport::navigation::{Click, Navigator};
-use crate::viewport::picking::{Aim, Part, edge_near, part_under};
+use crate::viewport::navigation::{Click, Navigator, Over};
+use crate::viewport::picking::{Aim, Part, Ray, body_under, edge_near, part_under, surface_under};
 use crate::viewport::renderer::{GpuMesh, Scene, SceneRenderer, View};
 use crate::viewport::sheet::{Pointing, Sheet};
 use crate::viewport::targets::{RenderTargets, TargetSize};
@@ -147,7 +153,7 @@ impl ApplicationHandler<KernelReady> for App {
 
     fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
         if let (DeviceEvent::MouseMotion { delta }, Some(session)) = (event, &mut self.session)
-            && session.navigator.mouse_motion(DVec2::from(delta))
+            && session.mouse_motion(DVec2::from(delta))
         {
             session.window.request_redraw();
         }
@@ -174,6 +180,15 @@ impl Preview {
     }
 }
 
+/// Something under the pointer to move the selected body by.
+struct Hold {
+    body: BodyId,
+    grip: Grip,
+    /// A point on it, or on the arrow.
+    near: DVec3,
+    ray: Ray,
+}
+
 /// Everything that lives exactly as long as the window.
 struct Session {
     window: Arc<Window>,
@@ -187,6 +202,8 @@ struct Session {
     shapes: ShapeMaker,
     preview: Option<Preview>,
     selection: Selection,
+    mover: Mover,
+    menu: BodyMenu,
     marker: Marker,
     /// The body being looked at close up, whose sizes are shown.
     focus: Option<BodyId>,
@@ -248,6 +265,8 @@ impl Session {
             shapes: ShapeMaker::new(opening_scene::NEXT_BODY),
             preview: None,
             selection: Selection::default(),
+            mover: Mover::default(),
+            menu: BodyMenu::default(),
             marker: Marker::default(),
             focus: None,
             workspace,
@@ -286,9 +305,14 @@ impl Session {
                 Some(Outcome::Failed(kind)) => self.tools.shape = Some(kind),
                 None => {}
             }
+            self.mover.hear(&result);
+            let body = result.body();
             let device = &self.gpu.device;
             self.bodies
                 .apply(result, |mesh| GpuMesh::upload(device, mesh));
+            if let Some(body) = body {
+                show_where_it_is(&mut self.bodies, &self.mover, device, body);
+            }
             any = true;
         }
         let bodies = &self.bodies;
@@ -320,9 +344,30 @@ impl Session {
             self.press_closed_list = egui::Popup::is_any_open(ctx);
         }
         let was_held = self.navigator.is_button_held();
+        let (was_gripping, was_carrying) =
+            (self.navigator.is_gripping(), self.navigator.is_carrying());
+        let hold = self.hold_for(event).filter(|_| !ui_has_it && !was_held);
+        let over = match hold {
+            _ if ui_has_it => Over::Panel,
+            Some(_) => Over::Grip,
+            None => Over::View,
+        };
         let view_changed = self
             .navigator
-            .window_event(event, ui_has_it, self.bodies.meshes());
+            .window_event(event, over, self.bodies.meshes());
+        if let Some(Hold {
+            body,
+            grip,
+            near,
+            ray,
+        }) = hold
+            && let Some(position) = self.position(body)
+        {
+            self.mover.grab(body, grip, position, near, ray);
+        }
+        if was_gripping && !self.navigator.is_gripping() {
+            self.let_go(!was_carrying || matches!(event, WindowEvent::Focused(false)));
+        }
         if self.navigator.is_button_held() && !was_held {
             // Movement keys must not type into a text field that was being edited.
             self.egui
@@ -333,6 +378,117 @@ impl Session {
         if view_changed || event_needs_redraw(event, response.repaint) {
             self.window.request_redraw();
         }
+    }
+
+    /// Follows the mouse itself, returning whether the view needs redrawing.
+    fn mouse_motion(&mut self, delta: DVec2) -> bool {
+        let is_looking = self.navigator.mouse_motion(delta);
+        self.lock_pointer(is_looking);
+        is_looking
+    }
+
+    /// What a press of the left button would take hold of, if anything.
+    fn hold_for(&self, event: &WindowEvent) -> Option<Hold> {
+        let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        // With Shift, the left button pans.
+        if self.navigator.modifiers().shift_key() {
+            return None;
+        }
+        let (camera, viewport) = (self.navigator.camera(), self.viewport());
+        let cursor = self.navigator.cursor();
+        let (body, index) = self.movable()?;
+        let ray = camera.ray(cursor, viewport);
+        let (near, grip) = match handle_under(&self.handles(), cursor, self.window.scale_factor()) {
+            Some(handle) => (handle.base, Grip::Arrow(handle.axis)),
+            None if self.is_on_movable(cursor) => {
+                let near = surface_under(ray, slice::from_ref(&self.bodies.meshes()[index]))?;
+                let plane = self.tools.locked_plane;
+                (near, Grip::Body(plane.unwrap_or(visible_plane(camera))))
+            }
+            None => return None,
+        };
+        Some(Hold {
+            body,
+            grip,
+            near,
+            ray,
+        })
+    }
+
+    /// The body that is selected as a whole, and its place among the others.
+    fn movable(&self) -> Option<(BodyId, usize)> {
+        let body = self
+            .selection
+            .body()
+            .filter(|_| self.tools.shape.is_none())?;
+        Some((body, self.bodies.index_of(body)?))
+    }
+
+    /// Whether the pointer is on the body to be moved, and dragging would move it.
+    fn is_on_movable(&self, cursor: DVec2) -> bool {
+        let under = || {
+            let ray = self.navigator.camera().ray(cursor, self.viewport());
+            body_under(ray, self.bodies.meshes())
+        };
+        self.tools.is_selecting()
+            && self
+                .movable()
+                .is_some_and(|(_, index)| under() == Some(index))
+    }
+
+    fn handles(&self) -> Vec<Handle> {
+        let Some((_, index)) = self.movable() else {
+            return Vec::new();
+        };
+        let bounds = self.bodies.contacts()[index].bounds;
+        let scale = self.window.scale_factor();
+        handles(self.navigator.camera(), self.viewport(), bounds, scale)
+    }
+
+    /// Where a body is, as shown.
+    fn position(&self, body: BodyId) -> Option<DVec3> {
+        let index = self.bodies.index_of(body)?;
+        let (mesh, contact) = (&self.bodies.meshes()[index], &self.bodies.contacts()[index]);
+        Some(position_of(mesh, contact))
+    }
+
+    /// In pixels.
+    fn viewport(&self) -> DVec2 {
+        self.targets.size.as_dvec2()
+    }
+
+    /// Brings the body in hand to where the pointer is.
+    fn carry(&mut self) {
+        let Some((body, ..)) = self.mover.carried() else {
+            return;
+        };
+        let camera = self.navigator.camera();
+        let ray = camera.ray(self.navigator.cursor(), self.viewport());
+        let mut snap = self.tools.snap;
+        snap.is_on &= !self.navigator.modifiers().alt_key();
+        self.mover.carry(ray, snap, self.workspace.unit);
+        show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+    }
+
+    /// Leaves the body in hand where it is, or puts it back.
+    fn let_go(&mut self, put_back: bool) {
+        self.carry();
+        let Some((body, ..)) = self.mover.carried() else {
+            return;
+        };
+        if put_back {
+            self.mover.cancel();
+        } else if let Some(command) = self.mover.release() {
+            self.kernel.send(command);
+        }
+        show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
     /// Holds the pointer still while looking around, so it cannot run out of screen.
@@ -372,6 +528,9 @@ impl Session {
         self.record_frame_time();
         self.navigator.set_viewport(size.as_dvec2());
         self.navigator.advance(Instant::now());
+        if self.navigator.is_carrying() {
+            self.carry();
+        }
         let ctx = self.egui.egui_ctx().clone();
         self.update_focus(&ctx, size.as_dvec2());
 
@@ -392,9 +551,28 @@ impl Session {
         let mut chosen_view = None;
         let mut covered = 0.0;
         let mut delete = false;
+        let mut chosen = None;
+        let is_carrying = self.navigator.is_carrying();
+        let hovered = cursor
+            .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
+            .and_then(|cursor| handle_under(&self.handles(), cursor, self.window.scale_factor()))
+            .map(|handle| handle.axis);
+        let is_on_movable = cursor.is_some_and(|cursor| self.is_on_movable(cursor));
+        // An arrow is in front of whatever is behind it.
+        let cursor = cursor.filter(|_| hovered.is_none());
         let mut output = ctx.run_pass(input, |ctx| {
-            // Each press of Escape does the first of these that it can: ends typing, closes a list,
-            // puts a tool away, closes the panel, and lets go of what is selected.
+            if self.navigator.is_dragging() {
+                self.menu.close(ctx);
+            }
+            // Each press of Escape does the first of these that it can: puts back what is being
+            // dragged, ends typing, closes a list, puts a tool away, closes the panel, lets go of
+            // what is selected, and stops selecting.
+            if let Some((body, ..)) = self.mover.carried().filter(|_| is_carrying)
+                && ui::take_escape(ctx)
+            {
+                self.mover.cancel();
+                show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+            }
             let escape_is_free = !self.was_typing && !egui::Popup::is_any_open(ctx);
             if escape_is_free && self.tools.shape.is_some() && ui::take_escape(ctx) {
                 self.tools.shape = None;
@@ -425,7 +603,34 @@ impl Session {
                 self.shapes.forget_failure();
             }
             if escape_is_free && ui::take_escape(ctx) {
-                self.selection.clear();
+                if self.selection.get().is_some() {
+                    self.selection.clear();
+                } else {
+                    self.tools.select = false;
+                }
+            }
+            let selected = self.selection.body().filter(|_| self.tools.shape.is_none());
+            let moving = selected.and_then(|body| Some((body, self.bodies.index_of(body)?)));
+            let position = |bodies: &Bodies<GpuMesh>, index: usize| {
+                position_of(&bodies.meshes()[index], &bodies.contacts()[index])
+            };
+            if let Some((body, index)) = moving {
+                let place = Place {
+                    position: position(&self.bodies, index),
+                    by: self.mover.carried().map_or(DVec3::ZERO, |(.., by)| by),
+                };
+                let failure = self.mover.failure();
+                let (space, by) = move_strip::show(ctx, bar, place, unit, failure);
+                strip = space;
+                if let Some(command) = self.mover.move_by(body, by) {
+                    self.kernel.send(command);
+                    show_where_it_is(&mut self.bodies, &self.mover, &self.gpu.device, body);
+                }
+            } else {
+                self.mover.forget_failure();
+            }
+            if let Some(selected) = self.selection.get() {
+                chosen = self.menu.show(ctx, selected.part == Part::Whole);
             }
             delete = ui::is_pressed(ctx, egui::Key::Delete);
 
@@ -489,6 +694,29 @@ impl Session {
                 &sizes.taken,
             );
             let mut taken = sizes.taken.clone();
+            if let Some((_, index)) = moving {
+                let bounds = self.bodies.contacts()[index].bounds;
+                let scale = f64::from(ctx.pixels_per_point());
+                let arrows = handles(camera, viewport, bounds, scale);
+                let carried = self.mover.carried().filter(|_| is_carrying);
+                let held = carried.and_then(|(_, grip, _)| match grip {
+                    Grip::Arrow(axis) => Some(axis),
+                    Grip::Body(_) => None,
+                });
+                let origin = camera.pixel_of(position(&self.bodies, index), viewport);
+                taken.extend(move_arrows::show(ctx, &arrows, held.or(hovered), origin));
+                if let Some((_, grip, by)) = carried {
+                    let moved = (grip, by);
+                    taken.extend(move_arrows::show_distance(
+                        ctx, &arrows, origin, moved, unit, room,
+                    ));
+                }
+                if carried.is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if hovered.is_some() || is_on_movable {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
             if let Some(preview) = &self.preview {
                 taken = floor_tags::show(
                     ctx,
@@ -516,14 +744,22 @@ impl Session {
         });
         self.was_typing = ui::owns_keyboard(&ctx);
         let clicks = self.navigator.take_clicks();
-        if !self.press_closed_list {
-            for click in clicks {
-                self.click(click, sheet, size.as_dvec2());
+        let has_new_clicks = !clicks.is_empty();
+        for click in clicks {
+            match click.button {
+                MouseButton::Right => self.open_menu(&ctx, click),
+                _ if self.press_closed_list => {}
+                _ => self.click(click, sheet, size.as_dvec2()),
             }
         }
-        if delete && let Some(body) = self.selection.body() {
-            self.kernel.send(KernelCommand::DeleteBody { body });
-            self.selection.clear();
+        // Whatever is being dragged has to come to rest before it can go.
+        let deleted = self.selection.body();
+        let deleted = deleted.filter(|_| delete && !self.navigator.is_gripping());
+        if let Some(body) = deleted {
+            self.delete(body);
+        }
+        if let Some((choice, selected)) = chosen.zip(self.selection.get()) {
+            self.choose(choice, selected.body);
         }
         // Judged on the plane in use now, as choosing another must not move the view.
         self.navigator.follow_workspace(
@@ -595,7 +831,8 @@ impl Session {
         }
 
         Ok(NextRedraw::plan(
-            self.panel.show_stats || self.navigator.is_moving(),
+            // What was clicked may bring up something else to draw.
+            self.panel.show_stats || self.navigator.is_moving() || has_new_clicks,
             ui_delay,
         ))
     }
@@ -604,13 +841,8 @@ impl Session {
     fn click(&mut self, click: Click, sheet: Sheet, viewport: DVec2) {
         let camera = self.navigator.camera();
         let Some(kind) = self.tools.shape else {
-            let bodies = self.bodies.meshes();
-            let part = part_under(camera, self.aim(click.cursor, viewport), bodies);
-            let on = part.and_then(|(index, part)| {
-                let body = self.bodies.id(index)?;
-                Some(Selected { body, part })
-            });
-            self.selection.click(click, on);
+            self.selection
+                .click(click, self.selectable_at(click.cursor));
             return;
         };
         let cursor = Some(click.cursor);
@@ -623,6 +855,51 @@ impl Session {
             self.tools.shape = None;
             self.selection.note_placing(click);
         }
+    }
+
+    /// Selects what was right-clicked and says what can be done with it. There is nothing to do with
+    /// empty space, and a shape being added comes first.
+    fn open_menu(&mut self, ctx: &egui::Context, click: Click) {
+        let on = self.selectable_at(click.cursor);
+        let Some(on) = on.filter(|_| self.tools.shape.is_none()) else {
+            return;
+        };
+        if self.selection.body() != Some(on.body) {
+            self.selection.select(on);
+        }
+        let [x, y] = click.cursor.as_vec2().to_array();
+        let at = egui::pos2(x, y) / ctx.pixels_per_point();
+        self.menu.open(ctx, at);
+    }
+
+    fn choose(&mut self, choice: Choice, body: BodyId) {
+        match choice {
+            Choice::SelectWhole => self.selection.select_body(body),
+            Choice::Move => {
+                self.selection.select_body(body);
+                self.tools.select = true;
+            }
+            Choice::Delete => self.delete(body),
+        }
+        self.window.request_redraw();
+    }
+
+    fn delete(&mut self, body: BodyId) {
+        self.kernel.send(KernelCommand::DeleteBody { body });
+        self.selection.clear();
+    }
+
+    /// What clicking there would select: an edge or a face, or the whole body in Select mode.
+    fn selectable_at(&self, cursor: DVec2) -> Option<Selected> {
+        let aim = self.aim(cursor, self.viewport());
+        let (index, part) = part_under(self.navigator.camera(), aim, self.bodies.meshes())?;
+        let part = if self.tools.is_selecting() {
+            Part::Whole
+        } else {
+            part
+        };
+        let body = self.bodies.id(index)?;
+        Some(Selected { body, part })
     }
 
     fn aim(&self, cursor: DVec2, viewport: DVec2) -> Aim {
@@ -643,10 +920,15 @@ impl Session {
     fn light_edges(&self, guides: &mut Guides, cursor: Option<DVec2>, viewport: DVec2) {
         let camera = self.navigator.camera();
         let meshes = self.bodies.meshes();
-        let pointed_at = cursor
-            .filter(|_| self.tools.shape.is_none())
-            .and_then(|cursor| edge_near(camera, self.aim(cursor, viewport), meshes))
-            .map(|(body, edge)| (body, Part::Edge(edge)));
+        let cursor = cursor.filter(|_| self.tools.shape.is_none());
+        let pointed_at = cursor.map(|cursor| self.aim(cursor, viewport));
+        let pointed_at = pointed_at.and_then(|aim| {
+            if self.tools.is_selecting() {
+                part_under(camera, aim, meshes).map(|(body, _)| (body, Part::Whole))
+            } else {
+                edge_near(camera, aim, meshes).map(|(body, edge)| (body, Part::Edge(edge)))
+            }
+        });
         let lit = [pointed_at, self.selected_part()].into_iter().flatten();
         let lit = lit.flat_map(|(body, part)| meshes[body].pieces_of(part));
         let preview = self.preview.iter();
@@ -700,6 +982,17 @@ impl Session {
             log::info!(fps, worst:?; "Frame stats");
         }
     }
+}
+
+/// Shows a body where it is about to be, before the kernel has caught up.
+fn show_where_it_is(
+    bodies: &mut Bodies<GpuMesh>,
+    mover: &Mover,
+    device: &wgpu::Device,
+    body: BodyId,
+) {
+    let upload = |mesh: &Mesh| GpuMesh::upload(device, mesh);
+    bodies.shift(body, mover.offset(body), upload);
 }
 
 /// How every body stands on the floor, and the shape not yet in place as well.

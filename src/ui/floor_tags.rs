@@ -4,7 +4,7 @@ use egui::text::{LayoutJob, TextFormat};
 use egui::{Align2, Color32, FontId, LayerId, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 use glam::{DVec2, DVec3};
 
-use super::{BACKDROP, to_color};
+use super::{BACKDROP, shift_into, to_color};
 use crate::units::LengthUnit;
 use crate::viewport::camera::{Camera, corners_of, millimetres_per_pixel_at_unit_depth};
 use crate::viewport::floor_contact::{FloorContact, Standing};
@@ -196,12 +196,6 @@ fn is_covered(
     ![before, after]
         .into_iter()
         .all(|others| is_in_sight(ray, spot, others, pixel))
-}
-
-/// The move that brings a tag just inside the screen.
-fn shift_into(screen: Rect, tag: Rect) -> Vec2 {
-    let room = Rect::from_min_max(screen.min, screen.max - tag.size());
-    room.clamp(tag.min) - tag.min
 }
 
 /// Moves a tag down past any it would cover, or up if that would leave no room.

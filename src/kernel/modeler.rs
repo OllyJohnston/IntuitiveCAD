@@ -66,6 +66,7 @@ impl Modeler {
                 size,
                 anchors,
             } => self.change(body, |shape| shape.resize(size, anchors)),
+            KernelCommand::MoveBody { body, by } => self.change(body, |shape| shape.moved_by(by)),
             KernelCommand::FilletEdges {
                 body,
                 edges,
@@ -167,12 +168,14 @@ fn save(path: PathBuf, file: &[u8]) -> Outcome<KernelResult> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
 
     use glam::{DVec3, Vec3};
 
     use super::super::protocol::{Anchor, Boolean};
     use super::*;
+    use crate::viewport::floor_contact::Standing;
     use crate::viewport::mesh::Mesh;
 
     const BLOCK: BodyId = BodyId(1);
@@ -285,6 +288,71 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// Every face with its colour and the middle of its corners, and every edge likewise.
+    fn parts(mesh: &Mesh, by: DVec3) -> Vec<(u32, String)> {
+        let place = |points: Vec<DVec3>| {
+            let middle = points.iter().sum::<DVec3>() / points.len() as f64 - by;
+            format!("{:.3}", middle + DVec3::splat(1e-6))
+        };
+        let faces = mesh.vertices.iter().map(|vertex| vertex.face);
+        let faces = faces.collect::<BTreeSet<_>>().into_iter().map(|face| {
+            let own = || mesh.vertices.iter().filter(|vertex| vertex.face == face);
+            let middle = place(own().map(|vertex| vertex.position.as_dvec3()).collect());
+            let color = own().next().expect("not empty").color;
+            (face, format!("{middle} {color}"))
+        });
+        let edges = mesh.outline.iter().map(|end| end.edge);
+        let edges = edges.collect::<BTreeSet<_>>().into_iter().map(|edge| {
+            let own = mesh.outline.iter().filter(|end| end.edge == edge);
+            (
+                edge,
+                place(own.map(|end| end.position.as_dvec3()).collect()),
+            )
+        });
+        faces.chain(edges).collect()
+    }
+
+    #[test]
+    fn a_moved_body_keeps_its_faces_edges_and_colours() {
+        let mut modeler = modeler();
+        let (_, before, _) = updated(modeler.execute(cut()));
+        let by = DVec3::new(-7.5, 12.25, 40.0);
+        let (body, after, consumed) =
+            updated(modeler.execute(KernelCommand::MoveBody { body: BLOCK, by }));
+        assert_eq!((body, consumed), (BLOCK, None));
+        assert_eq!(parts(&after, by), parts(&before, DVec3::ZERO));
+        assert_eq!(highest(&after), highest(&before) + 40.0);
+    }
+
+    #[test]
+    fn a_body_set_down_from_any_height_is_exactly_on_the_floor() {
+        for height in [0.02, 0.1, 500.1, 1000.3, 77_777.7] {
+            let mut modeler = Modeler::default();
+            let mut raised = block();
+            if let KernelCommand::CreateBox { min, .. } = &mut raised {
+                *min = DVec3::new(33.3, -4.7, height);
+            }
+            let contact = |result| match result {
+                KernelResult::MeshUpdate { contact, .. } => contact,
+                other => panic!("no new mesh: {other:?}"),
+            };
+            let [min, _] = contact(modeler.execute(raised)).bounds;
+            assert_eq!(min, DVec3::new(33.3, -4.7, height));
+            let by = DVec3::new(0.0, 0.0, -min.z);
+            let landed = contact(modeler.execute(KernelCommand::MoveBody { body: BLOCK, by }));
+            assert_eq!(landed.standing, Standing::Touching, "from {height}");
+            assert!(landed.bounds[0].z.abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn a_body_is_not_moved_out_of_reach() {
+        let mut modeler = modeler();
+        for by in [DVec3::X * 1e9, DVec3::Y * f64::NAN] {
+            assert_refused(modeler.execute(KernelCommand::MoveBody { body: BLOCK, by }));
+        }
     }
 
     #[test]

@@ -1,30 +1,15 @@
 //! The strip above the toolbar with the sizes of the shape being added.
 
-use egui::{Align2, Area, Frame, Id, Key, Modifiers, Rect, Ui, Vec2};
+use egui::{Id, Rect, Ui};
 
-use super::{BACKDROP, PANEL_GAP, length_box, to_color};
+use super::length_box;
+use super::strip::{self, Numbers};
 use crate::shape_maker::{SIZE_LIMITS, ShapeKind, Sizes};
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
-use crate::viewport::guides::OVERHANG_COLOR;
-
-const PADDING: i8 = 8;
-/// Between a number and its name, and between one number and the next.
-const NAME_GAP: f32 = 6.0;
-const NUMBER_GAP: f32 = 12.0;
-const NUMBER_SIZE: Vec2 = Vec2::new(72.0, 22.0);
 
 pub fn strip_id() -> Id {
     Id::unique("shape strip")
-}
-
-/// What the strip remembers from one frame to the next.
-#[derive(Clone, Copy, Debug, Default)]
-struct Focus {
-    /// The first number.
-    first: Option<Id>,
-    /// Whether any of the numbers was being edited.
-    is_inside: bool,
 }
 
 /// Draws the strip above `toolbar`, applies any changes to the sizes, and returns the space it
@@ -38,75 +23,45 @@ pub fn show(
     unit: LengthUnit,
     failure: Option<&str>,
 ) -> Rect {
-    let rise = ctx.content_rect().bottom() - toolbar.top() + PANEL_GAP;
-    let area = Area::new(strip_id()).anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -rise));
-    let shown = area.show(ctx, |ui| {
-        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
-        frame.inner_margin(PADDING).show(ui, |ui| {
-            if let Some(reason) = failure {
-                ui.colored_label(to_color(OVERHANG_COLOR), reason);
+    let (strip, ()) = strip::show(ctx, strip_id(), toolbar, failure, |ui, numbers| {
+        ui.horizontal(|ui| match kind {
+            ShapeKind::Box => {
+                number(ui, numbers, "Width", &mut sizes.sides.x, unit);
+                number(ui, numbers, "Depth", &mut sizes.sides.y, unit);
+                number(ui, numbers, "Height", &mut sizes.sides.z, unit);
             }
-            ui.horizontal(|ui| numbers(ui, kind, sizes, plane, unit));
+            ShapeKind::Cylinder => {
+                number(ui, numbers, "Diameter", &mut sizes.diameter, unit);
+                // Lying down, it is no longer how high it is.
+                let name = if plane == WorkPlane::XY {
+                    "Height"
+                } else {
+                    "Length"
+                };
+                number(ui, numbers, name, &mut sizes.length, unit);
+            }
         });
     });
-    shown.response.rect
+    strip
 }
 
-fn numbers(ui: &mut Ui, kind: ShapeKind, sizes: &mut Sizes, plane: WorkPlane, unit: LengthUnit) {
-    let memory = strip_id();
-    let before: Focus = ui.data(|data| data.get_temp(memory).unwrap_or_default());
-    let is_tab = ui.input(|input| {
-        input.key_pressed(Key::Tab) && input.modifiers.matches_exact(Modifiers::NONE)
-    });
-    if let Some(first) = before.first.filter(|_| is_tab && !before.is_inside) {
-        // Rather than whichever button comes first in the window.
-        ui.memory_mut(|memory| {
-            memory.move_focus(egui::FocusDirection::None);
-            memory.request_focus(first);
-        });
+fn number(ui: &mut Ui, numbers: &mut Numbers, name: &str, length: &mut f64, unit: LengthUnit) {
+    if !numbers.is_empty() {
+        ui.add_space(strip::NUMBER_GAP - strip::NAME_GAP);
     }
-
-    length_box::outline_boxes(ui);
-    ui.spacing_mut().interact_size = NUMBER_SIZE;
-    ui.spacing_mut().item_spacing.x = NAME_GAP;
-    let mut focus = Focus::default();
-    let mut number = |ui: &mut Ui, name: &str, length: &mut f64| {
-        if focus.first.is_some() {
-            ui.add_space(NUMBER_GAP - NAME_GAP);
-        }
-        let name = ui.label(name);
-        let (number, entered) = length_box::live(ui, *length, SIZE_LIMITS, unit);
-        let number = number.labelled_by(name.id);
-        *length = entered.unwrap_or(*length);
-        focus.first.get_or_insert(number.id);
-        focus.is_inside |= number.has_focus();
-    };
-    match kind {
-        ShapeKind::Box => {
-            number(ui, "Width", &mut sizes.sides.x);
-            number(ui, "Depth", &mut sizes.sides.y);
-            number(ui, "Height", &mut sizes.sides.z);
-        }
-        ShapeKind::Cylinder => {
-            number(ui, "Diameter", &mut sizes.diameter);
-            // Lying down, it is no longer how high it is.
-            let name = if plane == WorkPlane::XY {
-                "Height"
-            } else {
-                "Length"
-            };
-            number(ui, name, &mut sizes.length);
-        }
-    }
-    ui.data_mut(|data| data.insert_temp(memory, focus));
+    let name = ui.label(name);
+    let (number, entered) = length_box::live(ui, *length, SIZE_LIMITS, unit);
+    numbers.push(&number.labelled_by(name.id));
+    *length = entered.unwrap_or(*length);
 }
 
 #[cfg(test)]
 mod tests {
-    use egui::{Event, pos2, vec2};
+    use egui::{Event, Key, Modifiers, Vec2, pos2, vec2};
     use glam::DVec3;
 
     use super::*;
+    use crate::ui::PANEL_GAP;
     use crate::ui::test_support::{Screen, key_event};
     use crate::ui::toolbar::{self, Tools};
 

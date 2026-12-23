@@ -44,9 +44,13 @@ impl Selection {
             .map(|selected| selected.body)
     }
 
+    pub fn select(&mut self, on: Selected) {
+        self.selected = Some(on);
+    }
+
     pub fn select_body(&mut self, body: BodyId) {
         let part = Part::Whole;
-        self.selected = Some(Selected { body, part });
+        self.select(Selected { body, part });
     }
 
     pub fn clear(&mut self) {
@@ -84,6 +88,8 @@ impl Selection {
 
 #[cfg(test)]
 mod tests {
+    use winit::event::MouseButton;
+
     use super::*;
 
     const FACE: Option<Selected> = part(1, Part::Face(3));
@@ -113,6 +119,7 @@ mod tests {
 
     fn first() -> Click {
         Click {
+            button: MouseButton::Left,
             at: Instant::now(),
             cursor: DVec2::new(300.0, 200.0),
         }

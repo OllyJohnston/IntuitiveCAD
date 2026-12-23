@@ -1,0 +1,180 @@
+//! The arrows to drag a selected body by, the point its position is measured at, and how far it
+//! has come.
+
+use egui::{
+    Align2, Color32, FontId, LayerId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
+};
+use glam::{DVec2, DVec3};
+
+use super::{BACKDROP, to_color};
+use crate::mover::Grip;
+use crate::units::LengthUnit;
+use crate::viewport::axes::Axis;
+use crate::viewport::handles::Handle;
+
+const SHAFT_WIDTH: f32 = 4.5;
+const HEAD_LENGTH: f32 = 17.0;
+const HEAD_WIDTH: f32 = 17.0;
+/// A dark edge, so that the arrows show up on pale bodies too. The one in hand has a bright one.
+const EDGE_WIDTH: f32 = 1.5;
+const EDGE: Color32 = Color32::from_black_alpha(200);
+/// How far across the space around a tip is.
+const TIP_ROOM: f32 = 30.0;
+const DOT_RADIUS: f32 = 4.0;
+const TEXT_SIZE: f32 = 13.0;
+const TEXT_PADDING: Vec2 = Vec2::new(6.0, 3.0);
+/// Between a label and what it is about.
+const LABEL_GAP: f32 = 12.0;
+
+/// Draws the arrows, with the one that is `lit` standing out, and a dot at the pixel `origin`.
+/// Returns the space around the tips, for labels to keep clear of.
+pub fn show(
+    ctx: &egui::Context,
+    handles: &[Handle],
+    lit: Option<Axis>,
+    origin: Option<DVec2>,
+) -> Vec<Rect> {
+    let painter = ctx.layer_painter(LayerId::background());
+    let scale = ctx.pixels_per_point();
+    for handle in handles {
+        let [tail, tip] = handle.ends.map(|end| to_point(end, scale));
+        let color = to_color(handle.axis.color());
+        if lit == Some(handle.axis) {
+            arrow(&painter, tail, tip, Color32::WHITE, EDGE_WIDTH);
+            arrow(&painter, tail, tip, color, 0.0);
+        } else {
+            arrow(&painter, tail, tip, EDGE, EDGE_WIDTH);
+            arrow(&painter, tail, tip, color, 0.0);
+        }
+    }
+    if let Some(origin) = origin {
+        let edge = Stroke::new(EDGE_WIDTH, EDGE);
+        painter.circle(to_point(origin, scale), DOT_RADIUS, Color32::WHITE, edge);
+    }
+    let tips = handles.iter().map(|handle| handle.ends[1]);
+    tips.map(|tip| Rect::from_center_size(to_point(tip, scale), Vec2::splat(TIP_ROOM)))
+        .collect()
+}
+
+fn to_point(pixel: DVec2, scale: f32) -> Pos2 {
+    let [x, y] = pixel.as_vec2().to_array();
+    Pos2::new(x, y) / scale
+}
+
+/// An arrow that is `wider` all the way round.
+fn arrow(painter: &Painter, tail: Pos2, tip: Pos2, color: Color32, wider: f32) {
+    let along = (tip - tail).normalized();
+    let aside = along.rot90();
+    let neck = tip - along * HEAD_LENGTH.min((tip - tail).length() * 0.6);
+    let shaft = Stroke::new(SHAFT_WIDTH + 2.0 * wider, color);
+    painter.line_segment([tail - along * wider, neck], shaft);
+    let half = aside * HEAD_WIDTH / 2.0;
+    painter.add(Shape::convex_polygon(
+        vec![tip, neck + half, neck - half],
+        color,
+        Stroke::new(2.0 * wider, color),
+    ));
+}
+
+/// Says how far a body has come, beside the arrow it is dragged by or else beside its dot, and
+/// returns the space that takes up.
+pub fn show_distance(
+    ctx: &egui::Context,
+    handles: &[Handle],
+    origin: Option<DVec2>,
+    (grip, by): (Grip, DVec3),
+    unit: LengthUnit,
+    room: Rect,
+) -> Option<Rect> {
+    let scale = ctx.pixels_per_point();
+    let (color, beside, side) = match grip {
+        Grip::Arrow(axis) => {
+            let handle = handles.iter().find(|handle| handle.axis == axis)?;
+            let tip = to_point(handle.ends[1], scale);
+            (to_color(axis.color()), tip, Align2::LEFT_CENTER)
+        }
+        Grip::Body(_) => (
+            Color32::WHITE,
+            to_point(origin?, scale),
+            Align2::RIGHT_CENTER,
+        ),
+    };
+    let painter = ctx.layer_painter(LayerId::background());
+    let font = FontId::proportional(TEXT_SIZE);
+    let text = painter.layout_no_wrap(wording(grip, by, unit), font, Color32::WHITE);
+    let size = text.size() + 2.0 * TEXT_PADDING;
+    let away = if side == Align2::LEFT_CENTER {
+        LABEL_GAP
+    } else {
+        -LABEL_GAP
+    };
+    let label = side.anchor_size(beside + Vec2::new(away, 0.0), size);
+    let label = label.translate(super::shift_into(room, label));
+    let edge = Stroke::new(1.0, color);
+    painter.rect(label, 4, BACKDROP, edge, StrokeKind::Inside);
+    painter.galley(label.min + TEXT_PADDING, text, Color32::WHITE);
+    Some(label)
+}
+
+fn wording(grip: Grip, by: DVec3, unit: LengthUnit) -> String {
+    let along = |axis: Axis| unit.describe_change(by[axis as usize]);
+    match grip {
+        Grip::Arrow(axis) => along(axis),
+        Grip::Body(plane) => {
+            let [a, b] = plane.axes();
+            format!("{} {}   {} {}", a.name(), along(a), b.name(), along(b))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::vec2;
+
+    use super::*;
+    use crate::ui::test_support::Screen;
+    use crate::viewport::axes::WorkPlane;
+
+    const UNIT: LengthUnit = LengthUnit::Millimetre;
+
+    #[test]
+    fn the_distance_says_which_way() {
+        let by = DVec3::new(5.0, -3.25, 15.0);
+        let said = |grip, unit| wording(grip, by, unit);
+        assert_eq!(said(Grip::Arrow(Axis::Z), UNIT), "+15 mm");
+        assert_eq!(said(Grip::Arrow(Axis::Y), UNIT), "-3.25 mm");
+        assert_eq!(
+            said(Grip::Arrow(Axis::Z), LengthUnit::Centimetre),
+            "+1.5 cm"
+        );
+        let slide = said(Grip::Body(WorkPlane::XY), UNIT);
+        assert_eq!(slide, "X +5 mm   Y -3.25 mm");
+        assert_eq!(wording(Grip::Arrow(Axis::X), DVec3::ZERO, UNIT), "0 mm");
+    }
+
+    #[test]
+    fn the_distance_is_beside_the_arrow_and_stays_in_the_room() {
+        let mut screen = Screen::new(vec2(640.0, 400.0));
+        let room = Rect::from_min_size(Pos2::ZERO, screen.size).with_max_y(300.0);
+        for tip in [DVec2::new(300.0, 100.0), DVec2::new(635.0, 299.0)] {
+            let handle = Handle {
+                axis: Axis::Z,
+                base: DVec3::ZERO,
+                ends: [tip + DVec2::Y * 60.0, tip],
+            };
+            let mut label = None;
+            screen.settle(&mut |ctx| {
+                show(ctx, &[handle], Some(Axis::Z), None);
+                let moved = (Grip::Arrow(Axis::Z), DVec3::Z * 15.0);
+                label = show_distance(ctx, &[handle], None, moved, UNIT, room);
+            });
+            let label = label.expect("shown");
+            assert!(
+                screen.shows("+15 mm") && room.contains_rect(label),
+                "{label}"
+            );
+            let tip = Pos2::new(tip.x as f32, tip.y as f32);
+            assert!(label.distance_to_pos(tip) <= LABEL_GAP + 0.5);
+        }
+    }
+}

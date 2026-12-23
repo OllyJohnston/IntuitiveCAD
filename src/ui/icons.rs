@@ -16,6 +16,8 @@ const PLANE_FILL: f32 = 0.45;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    /// The usual arrow of a mouse.
+    Pointer,
     Box,
     Cylinder,
     /// A sheet as it stands, in its own colour.
@@ -39,6 +41,7 @@ impl Icon {
             color,
         };
         match self {
+            Self::Pointer => pen.pointer(),
             Self::Box => pen.cuboid(),
             Self::Cylinder => pen.cylinder(),
             Self::Plane(plane) => pen.plane(plane),
@@ -120,6 +123,20 @@ impl Pen<'_> {
     fn dot(self, center: (f32, f32), radius: f32) {
         self.painter
             .circle_filled(self.at(center), radius * self.unit(), self.color);
+    }
+
+    fn pointer(self) {
+        let around = [
+            (6.0, 3.0),
+            (6.0, 18.5),
+            (10.0, 15.0),
+            (12.7, 21.0),
+            (15.7, 19.7),
+            (13.0, 13.8),
+            (18.0, 13.5),
+            (6.0, 3.0),
+        ];
+        self.line(&around, LINE_WIDTH);
     }
 
     fn cuboid(self) {

@@ -1,15 +1,19 @@
 //! Immediate-mode panels drawn over the viewport.
 
+pub mod body_menu;
 pub mod compass;
 pub mod edge_numbers;
 pub mod floor_tags;
 mod icons;
 mod length_box;
 pub mod marker;
+pub mod move_arrows;
+pub mod move_strip;
 pub mod painter;
 pub mod shape_strip;
 pub mod size_labels;
 pub mod stats_readout;
+mod strip;
 #[cfg(test)]
 mod test_support;
 mod tool_button;
@@ -29,6 +33,12 @@ const BACKDROP: egui::Color32 = egui::Color32::from_black_alpha(225);
 
 fn to_color([r, g, b]: [u8; 3]) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
+}
+
+/// The move that brings a label just inside some room.
+fn shift_into(room: egui::Rect, label: egui::Rect) -> egui::Vec2 {
+    let room = egui::Rect::from_min_max(room.min, room.max - label.size());
+    room.clamp(label.min) - label.min
 }
 
 /// Whether a press or scroll at `position`, in points, belongs to a panel rather than the viewport.

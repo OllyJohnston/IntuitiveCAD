@@ -13,6 +13,7 @@ use crate::snap::{STEP_LIMITS, Snap, Step};
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
 
+const SELECT_KEY: Key = Key::V;
 const BOX_KEY: Key = Key::B;
 const CYLINDER_KEY: Key = Key::C;
 const LOCK_KEY: Key = Key::L;
@@ -29,6 +30,9 @@ const PLANE_LIST_WIDTH: f32 = 170.0;
 /// Everything that can be chosen on the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tools {
+    /// Whether clicks pick whole bodies, which can then be dragged about. This waits while a shape is
+    /// being added.
+    pub select: bool,
     /// The shape being added, if one is.
     pub shape: Option<ShapeKind>,
     /// The plane to stay on however the view turns. Without one, the plane follows the view.
@@ -41,6 +45,7 @@ pub struct Tools {
 impl Default for Tools {
     fn default() -> Self {
         Self {
+            select: false,
             shape: None,
             locked_plane: None,
             snap: Snap::default(),
@@ -51,6 +56,15 @@ impl Default for Tools {
 }
 
 impl Tools {
+    pub fn is_selecting(&self) -> bool {
+        self.select && self.shape.is_none()
+    }
+
+    fn toggle_select(&mut self) {
+        self.select = !self.is_selecting();
+        self.shape = None;
+    }
+
     fn toggle_shape(&mut self, kind: ShapeKind) {
         self.shape = (self.shape != Some(kind)).then_some(kind);
     }
@@ -70,6 +84,9 @@ pub fn toolbar_id() -> egui::Id {
 /// Draws the toolbar, applies any changes made with it, and returns the space it takes up.
 /// `followed` is the plane that suits the view, for when none is locked.
 pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: LengthUnit) -> Rect {
+    if is_pressed(ctx, SELECT_KEY) {
+        tools.toggle_select();
+    }
     for (key, kind) in [
         (BOX_KEY, ShapeKind::Box),
         (CYLINDER_KEY, ShapeKind::Cylinder),
@@ -102,6 +119,8 @@ pub fn show(ctx: &egui::Context, tools: &mut Tools, followed: WorkPlane, unit: L
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SPACING;
+                        select_tool(ui, tools);
+                        divider(ui);
                         shape_tools(ui, tools);
                         divider(ui);
                         plane_tools(ui, tools, followed);
@@ -122,6 +141,18 @@ fn divider(ui: &mut Ui) {
     let line = ui.visuals().widgets.noninteractive.bg_stroke;
     ui.painter()
         .vline(rect.center().x, rect.shrink(6.0).y_range(), line);
+}
+
+fn select_tool(ui: &mut Ui, tools: &mut Tools) {
+    let hint = Hint {
+        name: "Select",
+        key: Some("V"),
+        purpose: "Picks whole objects, to drag or type somewhere else.",
+    };
+    let is_on = tools.is_selecting();
+    if switch(ui, Tool::Select, Icon::Pointer, is_on, &hint).clicked() {
+        tools.toggle_select();
+    }
 }
 
 fn shape_tools(ui: &mut Ui, tools: &mut Tools) {
@@ -234,6 +265,8 @@ fn plane_rows(ui: &mut Ui, locked: &mut Option<WorkPlane>) {
         icon.paint(ui.painter(), square, color, Accent::Plain);
         if button.clicked() {
             *locked = plane;
+            // The list closes by itself for the mouse, but not for the keyboard.
+            ui.close();
         }
     };
     row(None, Icon::Eye, "Follow the view", "");
@@ -357,6 +390,16 @@ mod tests {
     }
 
     #[test]
+    fn choosing_a_plane_with_the_keyboard_closes_the_list_too() {
+        let mut rig = Rig::new();
+        rig.tap(Tool::Plane);
+        rig.press(Key::ArrowDown);
+        rig.press(Key::Enter);
+        rig.with(|screen, ui| screen.settle(ui));
+        assert!(!rig.screen.shows("Follow the view"), "the list stays open");
+    }
+
+    #[test]
     fn following_the_view_again_unlocks_the_plane() {
         let mut rig = Rig::new();
         rig.tools.locked_plane = Some(WorkPlane::YZ);
@@ -392,6 +435,26 @@ mod tests {
         assert!(!rig.tools.snap.is_on);
         rig.press(SNAP_KEY);
         assert!(rig.tools.snap.is_on);
+    }
+
+    #[test]
+    fn select_is_switched_by_its_button_or_its_key_and_waits_for_a_shape() {
+        let mut rig = Rig::new();
+        rig.tap(Tool::Select);
+        assert!(rig.tools.is_selecting());
+        rig.press(BOX_KEY);
+        assert!(!rig.tools.is_selecting() && rig.tools.shape.is_some());
+        rig.tools.shape = None;
+        assert!(
+            rig.tools.is_selecting(),
+            "back to it once the shape is placed"
+        );
+        rig.press(SELECT_KEY);
+        assert!(!rig.tools.is_selecting());
+        // In the middle of a shape, it means to stop adding that.
+        rig.press(CYLINDER_KEY);
+        rig.press(SELECT_KEY);
+        assert!(rig.tools.is_selecting() && rig.tools.shape.is_none());
     }
 
     #[test]

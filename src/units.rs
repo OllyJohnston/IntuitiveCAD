@@ -105,6 +105,17 @@ impl LengthUnit {
         }
     }
 
+    /// How much a length in millimetres has changed by, in words.
+    pub fn describe_change(self, change: f64) -> String {
+        let figure = self.figure(change);
+        let sign = if figure == "0" || change < 0.0 {
+            ""
+        } else {
+            "+"
+        };
+        format!("{sign}{figure} {}", self.symbol())
+    }
+
     /// One of [`Self::grid_spacings`] in words, with parts of an inch as fractions.
     pub fn describe_spacing(self, spacing: f64) -> String {
         if self == Self::Inch && spacing < MILLIMETRES_PER_INCH {

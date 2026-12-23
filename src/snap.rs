@@ -66,6 +66,15 @@ impl Snap {
         let last = (max / step + SLACK).floor();
         (point / step).round().max(first).min(last) * step
     }
+
+    /// The whole number of steps nearest a length.
+    pub fn round(self, length: f64, unit: LengthUnit) -> f64 {
+        if !self.is_on {
+            return length;
+        }
+        let step = self.step.millimetres(unit);
+        (length / step).round() * step
+    }
 }
 
 #[cfg(test)]

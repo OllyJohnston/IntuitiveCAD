@@ -79,6 +79,14 @@ impl TriangleTree {
         self.nodes.first().map(|node| node.bounds)
     }
 
+    /// Follows the triangles somewhere else.
+    pub fn shift(&mut self, by: DVec3) {
+        for node in &mut self.nodes {
+            let moved = node.bounds.map(|corner| corner + by);
+            node.bounds = with_margin(moved);
+        }
+    }
+
     fn divide<T>(
         &mut self,
         triangles: &mut [T],
@@ -148,6 +156,10 @@ impl TriangleTree {
 fn bounds_of(points: impl Iterator<Item = DVec3>) -> [DVec3; 2] {
     let empty = [DVec3::INFINITY, DVec3::NEG_INFINITY];
     let [min, max] = points.fold(empty, |[min, max], point| [min.min(point), max.max(point)]);
+    with_margin([min, max])
+}
+
+fn with_margin([min, max]: [DVec3; 2]) -> [DVec3; 2] {
     let largest = min.abs().max(max.abs()).max_element();
     let margin = DVec3::splat(MARGIN * (1.0 + largest));
     [min - margin, max + margin]

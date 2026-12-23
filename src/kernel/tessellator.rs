@@ -5,7 +5,7 @@ use glam::{DVec3, Vec3};
 
 use super::shape::Shape;
 use crate::viewport::box_edges;
-use crate::viewport::mesh::{Mesh, OutlineVertex, Vertex};
+use crate::viewport::mesh::{Mesh, OutlineVertex, Vertex, bounds_of};
 use crate::viewport::round::Round;
 
 /// Fine enough for curves to look round close up. Lines and triangles must share it, or the edges
@@ -36,6 +36,7 @@ pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
 
 fn add_faces(mesh: &mut Mesh, shape: &Shape) -> Result<(), Error> {
     let source = Solid::mesh([&shape.solid], DETAIL)?;
+    mesh.reach = bounds_of(source.vertices.iter().copied());
     mesh.vertices = source
         .vertices
         .iter()
@@ -212,6 +213,50 @@ mod tests {
         assert_encloses(&mesh, 8000.0, 1e-2);
         let faces: HashSet<_> = mesh.vertices.iter().map(|vertex| vertex.face).collect();
         assert_eq!(faces.len(), 6);
+    }
+
+    #[test]
+    fn a_body_looks_the_same_moved_on_screen_as_moved_by_the_kernel() {
+        let by = DVec3::new(33.3, -71.9, 12.02);
+        for shape in [joined(), rod()] {
+            let shown = meshed(&shape).moved(by);
+            let settled = meshed(&shape.moved_by(by).expect("within reach"));
+            let near = |a: DVec3, b: DVec3| assert!(a.distance(b) < 1e-4, "{a} is not {b}");
+            // Flat faces may be cut into triangles another way, which makes no difference to these.
+            let [low, high] = settled.reach.expect("from the kernel");
+            for step in 0..200 {
+                let part = |stride: f64| (f64::from(step) * stride).fract();
+                let across = DVec3::new(part(0.618), part(0.414), part(0.732));
+                let target = low + (high - low) * across;
+                let origin = target + DVec3::new(200.0, -150.0, 170.0);
+                let direction = (target - origin).normalize();
+                let ray = Ray { origin, direction };
+                match (shown.nearest_to(ray), settled.nearest_to(ray)) {
+                    (Some(shown), Some(settled)) => assert!((shown - settled).abs() < 1e-3),
+                    (shown, settled) => assert_eq!(shown, settled),
+                }
+            }
+            assert_eq!(shown.vertices.len(), settled.vertices.len());
+            for (shown, settled) in shown.vertices.iter().zip(&settled.vertices) {
+                near(shown.position.as_dvec3(), settled.position.as_dvec3());
+                assert_eq!((shown.face, shown.color), (settled.face, settled.color));
+            }
+            assert_eq!(shown.outline.len(), settled.outline.len());
+            for (shown, settled) in shown.outline.iter().zip(&settled.outline) {
+                near(shown.position.as_dvec3(), settled.position.as_dvec3());
+            }
+            assert_eq!(shown.edges.len(), settled.edges.len());
+            assert_eq!(shown.rounds.len(), settled.rounds.len());
+            let ends = |mesh: &Mesh| -> Vec<DVec3> {
+                let edges = mesh.edges.iter().flat_map(|edge| edge.ends);
+                let rounds = mesh.rounds.iter().flat_map(|round| round.ends);
+                let reach = mesh.reach.into_iter().flatten();
+                edges.chain(rounds).chain(reach).collect()
+            };
+            for (shown, settled) in ends(&shown).into_iter().zip(ends(&settled)) {
+                assert!(shown.distance(settled) < 1e-9, "{shown} is not {settled}");
+            }
+        }
     }
 
     #[test]

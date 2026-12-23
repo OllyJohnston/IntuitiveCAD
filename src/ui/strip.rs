@@ -1,0 +1,84 @@
+//! What the strips above the toolbar have in common: where they sit, and how Tab reaches them.
+
+use egui::{Align2, Area, FocusDirection, Frame, Id, Key, Modifiers, Rect, Response, Ui, Vec2};
+
+use super::{BACKDROP, PANEL_GAP, length_box, to_color};
+use crate::viewport::guides::OVERHANG_COLOR;
+
+const PADDING: i8 = 8;
+/// Between a number and its name, and between one number and the next.
+pub const NAME_GAP: f32 = 6.0;
+pub const NUMBER_GAP: f32 = 12.0;
+const NUMBER_SIZE: Vec2 = Vec2::new(72.0, 22.0);
+
+/// What a strip remembers from one frame to the next.
+#[derive(Clone, Copy, Debug, Default)]
+struct Focus {
+    /// The first number.
+    first: Option<Id>,
+    /// Whether any of the numbers was being edited.
+    is_inside: bool,
+}
+
+/// The numbers on a strip, in the order that Tab goes through them.
+#[derive(Default)]
+pub struct Numbers {
+    focus: Focus,
+}
+
+impl Numbers {
+    pub fn is_empty(&self) -> bool {
+        self.focus.first.is_none()
+    }
+
+    /// Takes note of a number once it has been drawn.
+    pub fn push(&mut self, number: &Response) {
+        self.focus.first.get_or_insert(number.id);
+        self.focus.is_inside |= number.has_focus();
+    }
+}
+
+/// Draws a strip above `toolbar` and returns the space it takes up along with whatever `contents`
+/// does. `failure` says why the last thing asked for on it could not be done.
+pub fn show<R>(
+    ctx: &egui::Context,
+    id: Id,
+    toolbar: Rect,
+    failure: Option<&str>,
+    contents: impl FnOnce(&mut Ui, &mut Numbers) -> R,
+) -> (Rect, R) {
+    let rise = ctx.content_rect().bottom() - toolbar.top() + PANEL_GAP;
+    let area = Area::new(id).anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -rise));
+    let shown = area.show(ctx, |ui| {
+        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
+        let shown = frame.inner_margin(PADDING).show(ui, |ui| {
+            if let Some(reason) = failure {
+                ui.colored_label(to_color(OVERHANG_COLOR), reason);
+            }
+            enter_with_tab(ui, id);
+            length_box::outline_boxes(ui);
+            ui.spacing_mut().interact_size = NUMBER_SIZE;
+            ui.spacing_mut().item_spacing.x = NAME_GAP;
+            let mut numbers = Numbers::default();
+            let result = contents(ui, &mut numbers);
+            ui.data_mut(|data| data.insert_temp(id, numbers.focus));
+            result
+        });
+        shown.inner
+    });
+    (shown.response.rect, shown.inner)
+}
+
+/// Makes Tab start with the first number, rather than whichever button comes first in the window.
+fn enter_with_tab(ui: &Ui, id: Id) {
+    let before: Focus = ui.data(|data| data.get_temp(id).unwrap_or_default());
+    let is_tab = ui.input(|input| {
+        input.key_pressed(Key::Tab) && input.modifiers.matches_exact(Modifiers::NONE)
+    });
+    if let Some(first) = before.first.filter(|_| is_tab && !before.is_inside) {
+        ui.memory_mut(|memory| {
+            memory.move_focus(FocusDirection::None);
+            memory.request_focus(first);
+        });
+    }
+}

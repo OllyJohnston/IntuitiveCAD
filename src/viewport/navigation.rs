@@ -17,6 +17,9 @@ const PIXELS_PER_LINE: f64 = 40.0;
 const LOOK_RADIANS_PER_COUNT: f64 = 0.0015;
 /// How far the pointer must travel, in pixels, before a press counts as a drag and not a click.
 const DRAG_THRESHOLD: f64 = 4.0;
+/// How far the mouse itself must travel, in its own counts, to look around even though the pointer
+/// is up against the edge of the screen. Far enough that no click is this unsteady.
+const LOOK_THRESHOLD: f64 = 40.0;
 const FLOOR_LOCK_KEY: KeyCode = KeyCode::KeyG;
 /// A stalled frame must not become a leap across the scene.
 const LONGEST_STEP: Duration = Duration::from_millis(100);
@@ -26,6 +29,18 @@ enum DragKind {
     Look,
     Orbit,
     Pan,
+    /// Something other than the view follows the pointer.
+    Carry,
+}
+
+/// What the pointer is over when something happens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// A panel, which has any new press, key or scrolling to itself.
+    Panel,
+    /// Something to carry with the left button.
+    Grip,
+    View,
 }
 
 /// What a held mouse button is doing, until that same button is released.
@@ -37,13 +52,16 @@ struct Drag {
     anchor: DVec3,
     /// The pointer position the view has caught up with.
     applied_to: DVec2,
-    /// Whether the pointer has moved far enough to be dragging.
+    /// How far the mouse itself has moved, in its own counts.
+    travelled: DVec2,
+    /// Whether this has gone far enough to be more than a click.
     started: bool,
 }
 
-/// The left button going down and up again in one place.
+/// The left or right button going down and up again in one place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Click {
+    pub button: MouseButton,
     pub at: Instant,
     /// In pixels from the top left of the viewport.
     pub cursor: DVec2,
@@ -145,13 +163,33 @@ impl Navigator {
 
     /// While looking around, the pointer should be hidden and held still.
     pub fn is_looking(&self) -> bool {
-        self.drag.is_some_and(|drag| drag.kind == DragKind::Look)
+        self.has_started(DragKind::Look)
     }
 
-    /// Whether the view is following the mouse. A button that has only just gone down may yet turn
+    /// Whether the pointer has hold of something other than the view, though it may not have moved
+    /// yet.
+    pub fn is_gripping(&self) -> bool {
+        self.drag.is_some_and(|drag| drag.kind == DragKind::Carry)
+    }
+
+    /// Whether something other than the view is following the pointer.
+    pub fn is_carrying(&self) -> bool {
+        self.has_started(DragKind::Carry)
+    }
+
+    fn has_started(&self, kind: DragKind) -> bool {
+        self.drag
+            .is_some_and(|drag| drag.started && drag.kind == kind)
+    }
+
+    pub fn modifiers(&self) -> ModifiersState {
+        self.modifiers
+    }
+
+    /// Whether anything is following the mouse. A button that has only just gone down may yet turn
     /// out to be a click.
     pub fn is_dragging(&self) -> bool {
-        self.is_looking() || self.drag.is_some_and(|drag| drag.started)
+        self.drag.is_some_and(|drag| drag.started)
     }
 
     pub fn is_button_held(&self) -> bool {
@@ -174,15 +212,16 @@ impl Navigator {
 
     /// Handles one event, returning whether the view needs redrawing.
     ///
-    /// `ui_has_it` keeps new presses, keys and scrolling away from the camera. Releases always
-    /// count, so nothing stays held when a button comes up over a panel.
-    pub fn window_event(&mut self, event: &WindowEvent, ui_has_it: bool, bodies: &[Mesh]) -> bool {
+    /// Releases count whatever the pointer is over, so nothing stays held when a button comes up
+    /// over a panel.
+    pub fn window_event(&mut self, event: &WindowEvent, over: Over, bodies: &[Mesh]) -> bool {
+        let ui_has_it = over == Over::Panel;
         match event {
             WindowEvent::MouseInput { state, button, .. } => {
                 if *state == ElementState::Released {
                     self.release(*button);
                 } else if !ui_has_it && self.drag.is_none() {
-                    self.press(*button, bodies);
+                    self.press(*button, over, bodies);
                 }
                 true
             }
@@ -225,6 +264,12 @@ impl Navigator {
 
     /// Handles raw mouse movement, which continues while the pointer is locked in place.
     pub fn mouse_motion(&mut self, delta: DVec2) -> bool {
+        if let Some(drag) = &mut self.drag
+            && drag.kind == DragKind::Look
+        {
+            drag.travelled += delta;
+            drag.started |= drag.travelled.length() >= LOOK_THRESHOLD;
+        }
         if self.is_looking() {
             // The view turns against the mouse, so the scene follows the hand as in orbit and pan.
             let turn = DVec2::new(-delta.x, delta.y) * LOOK_RADIANS_PER_COUNT;
@@ -258,9 +303,10 @@ impl Navigator {
         }
     }
 
-    fn press(&mut self, button: MouseButton, bodies: &[Mesh]) {
+    fn press(&mut self, button: MouseButton, over: Over, bodies: &[Mesh]) {
         let kind = match button {
             MouseButton::Right => DragKind::Look,
+            MouseButton::Left if over == Over::Grip => DragKind::Carry,
             MouseButton::Left | MouseButton::Middle if self.modifiers.shift_key() => DragKind::Pan,
             MouseButton::Left | MouseButton::Middle => DragKind::Orbit,
             _ => return,
@@ -273,20 +319,32 @@ impl Navigator {
             kind,
             anchor,
             applied_to: self.cursor,
-            started: false,
+            travelled: DVec2::ZERO,
+            started: kind == DragKind::Look && self.is_flying(),
         });
     }
 
     fn release(&mut self, button: MouseButton) {
         let released = self.drag.take_if(|drag| drag.button == button);
-        let is_click = |drag: &Drag| {
-            drag.button == MouseButton::Left && drag.kind == DragKind::Orbit && !drag.started
+        let can_click = |drag: &Drag| match drag.kind {
+            DragKind::Look => true,
+            DragKind::Orbit => drag.button == MouseButton::Left,
+            // What is held is in front of whatever a click would reach.
+            DragKind::Pan | DragKind::Carry => false,
         };
-        if released.as_ref().is_some_and(is_click) {
+        if let Some(drag) = released.filter(|drag| can_click(drag) && !drag.started) {
             self.clicks.push(Click {
+                button,
                 at: Instant::now(),
-                cursor: self.cursor,
+                cursor: drag.applied_to,
             });
+        }
+    }
+
+    /// Doing something else with the right button held means that it is not for a click.
+    fn start_looking(&mut self) {
+        if let Some(drag) = &mut self.drag {
+            drag.started |= drag.kind == DragKind::Look;
         }
     }
 
@@ -311,6 +369,7 @@ impl Navigator {
             return false;
         };
         let moved = cursor - drag.applied_to;
+        let had_started = drag.started;
         drag.started |= moved.length() >= DRAG_THRESHOLD;
         if !drag.started {
             return false;
@@ -319,8 +378,9 @@ impl Navigator {
         match drag.kind {
             DragKind::Orbit => self.camera.orbit(drag.anchor, moved, self.viewport),
             DragKind::Pan => self.camera.pan(drag.anchor, moved, self.viewport),
-            // Looking follows raw mouse movement instead, as the pointer is locked.
-            DragKind::Look => return false,
+            // Looking follows raw mouse movement instead, as the pointer is locked from now on.
+            DragKind::Look => return !had_started,
+            DragKind::Carry => {}
         }
         true
     }
@@ -329,6 +389,7 @@ impl Navigator {
         if lines == 0.0 {
             return;
         }
+        self.start_looking();
         let scale = ZOOM_PER_LINE.powf(lines);
         let aim = self.aim(self.is_looking());
         match self.surface_under(aim, bodies) {
@@ -350,6 +411,9 @@ impl Navigator {
         }
         let was_flying = self.is_flying();
         self.held_keys.insert(key);
+        if self.is_flying() {
+            self.start_looking();
+        }
         if self.is_flying() && !was_flying && self.drag.is_none() {
             // Flying speed follows the distance to whatever is ahead.
             self.camera
@@ -443,8 +507,8 @@ mod tests {
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const FRAME: Duration = Duration::from_millis(16);
-    const IN_VIEWPORT: bool = false;
-    const OVER_UI: bool = true;
+    const IN_VIEWPORT: Over = Over::View;
+    const OVER_UI: Over = Over::Panel;
 
     /// A navigator over a single box, with shorthand for the events winit would send.
     struct Rig {
@@ -468,11 +532,11 @@ mod tests {
             }
         }
 
-        fn send(&mut self, event: WindowEvent, ui_has_it: bool) -> bool {
-            self.navigator.window_event(&event, ui_has_it, &self.bodies)
+        fn send(&mut self, event: WindowEvent, over: Over) -> bool {
+            self.navigator.window_event(&event, over, &self.bodies)
         }
 
-        fn button(&mut self, button: MouseButton, state: ElementState, ui_has_it: bool) {
+        fn button(&mut self, button: MouseButton, state: ElementState, over: Over) {
             let device_id = DeviceId::dummy();
             self.send(
                 WindowEvent::MouseInput {
@@ -480,12 +544,20 @@ mod tests {
                     state,
                     button,
                 },
-                ui_has_it,
+                over,
             );
         }
 
         fn press(&mut self, button: MouseButton) {
             self.button(button, ElementState::Pressed, IN_VIEWPORT);
+        }
+
+        /// Holds the right button and moves the mouse just far enough to start looking around.
+        fn look(&mut self) {
+            self.press(MouseButton::Right);
+            let cursor = self.navigator.cursor();
+            self.move_to(cursor.x + DRAG_THRESHOLD, cursor.y);
+            assert!(self.navigator.is_looking());
         }
 
         fn release(&mut self, button: MouseButton) {
@@ -500,13 +572,13 @@ mod tests {
             self.send(event, IN_VIEWPORT)
         }
 
-        fn scroll(&mut self, lines: f32, ui_has_it: bool) {
+        fn scroll(&mut self, lines: f32, over: Over) {
             let event = WindowEvent::MouseWheel {
                 device_id: DeviceId::dummy(),
                 delta: MouseScrollDelta::LineDelta(0.0, lines),
                 phase: TouchPhase::Moved,
             };
-            self.send(event, ui_has_it);
+            self.send(event, over);
         }
 
         fn hold(&mut self, modifiers: ModifiersState) {
@@ -617,8 +689,9 @@ mod tests {
         let mut rig = Rig::new();
         let eye = rig.eye();
         rig.press(MouseButton::Right);
-        assert!(rig.navigator.is_looking());
+        assert!(!rig.navigator.is_looking(), "it may still be a click");
         assert!(rig.navigator.mouse_motion(DVec2::new(40.0, 10.0)));
+        assert!(rig.navigator.is_looking());
         assert!(rig.eye().abs_diff_eq(eye, 1e-9));
         assert!(!rig.move_to(700.0, 420.0), "the locked pointer is ignored");
 
@@ -902,7 +975,7 @@ mod tests {
         rig.move_to(5.0, 5.0);
         assert_eq!(pointed_at(&rig), None);
         assert_eq!(rig.navigator.straight_ahead(&rig.bodies), Some(0));
-        rig.press(MouseButton::Right);
+        rig.look();
         assert_eq!(pointed_at(&rig), Some(0), "it is straight ahead");
         rig.release(MouseButton::Right);
         rig.move_to(OFF_CENTER.x, OFF_CENTER.y);
@@ -986,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_left_button_that_stays_in_place_clicks() {
+    fn a_button_that_stays_in_place_clicks() {
         let mut rig = Rig::new();
         rig.move_to(300.0, 200.0);
         rig.press(MouseButton::Left);
@@ -996,7 +1069,7 @@ mod tests {
         rig.release(MouseButton::Left);
         let clicks = rig.navigator.take_clicks();
         let places: Vec<_> = clicks.iter().map(|click| click.cursor).collect();
-        assert_eq!(places, [DVec2::new(302.0, 201.0)]);
+        assert_eq!(places, [DVec2::new(300.0, 200.0)]);
         assert_eq!(rig.navigator.take_clicks(), [], "counted twice");
 
         rig.press(MouseButton::Left);
@@ -1004,10 +1077,8 @@ mod tests {
         assert!(rig.navigator.is_dragging());
         rig.move_to(302.0, 201.0);
         rig.release(MouseButton::Left);
-        for button in [MouseButton::Right, MouseButton::Middle] {
-            rig.press(button);
-            rig.release(button);
-        }
+        rig.press(MouseButton::Middle);
+        rig.release(MouseButton::Middle);
         rig.hold(ModifiersState::SHIFT);
         rig.press(MouseButton::Left);
         rig.release(MouseButton::Left);
@@ -1015,6 +1086,85 @@ mod tests {
         rig.button(MouseButton::Left, ElementState::Pressed, OVER_UI);
         rig.release(MouseButton::Left);
         assert_eq!(rig.navigator.take_clicks(), []);
+    }
+
+    fn buttons_clicked(rig: &mut Rig) -> Vec<MouseButton> {
+        let clicks = rig.navigator.take_clicks();
+        clicks.iter().map(|click| click.button).collect()
+    }
+
+    #[test]
+    fn a_quick_right_click_leaves_the_view_alone() {
+        let mut rig = Rig::new();
+        let before = rig.pixel(BODY_CENTER);
+        rig.move_to(300.0, 200.0);
+        rig.press(MouseButton::Right);
+        // An unsteady hand, as the mouse itself reports it and as the pointer shows it.
+        rig.navigator.mouse_motion(DVec2::new(5.0, -3.0));
+        rig.move_to(302.0, 199.0);
+        assert!(!rig.navigator.is_looking(), "the pointer would vanish");
+        rig.release(MouseButton::Right);
+        let clicks = rig.navigator.take_clicks();
+        assert_eq!(clicks.len(), 1);
+        assert_eq!(clicks[0].button, MouseButton::Right);
+        assert_eq!(clicks[0].cursor, DVec2::new(300.0, 200.0), "where it began");
+        assert_eq!(rig.pixel(BODY_CENTER), before);
+    }
+
+    #[test]
+    fn using_the_right_button_to_look_is_never_a_click() {
+        let uses: [fn(&mut Rig); 4] = [
+            |rig| {
+                rig.move_to(330.0, 200.0);
+            },
+            // Against the edge of the screen the pointer cannot follow the mouse.
+            |rig| {
+                rig.navigator.mouse_motion(DVec2::X * 100.0);
+            },
+            |rig| rig.scroll(1.0, IN_VIEWPORT),
+            |rig| {
+                rig.key(KeyCode::KeyW);
+                rig.navigator.key_released(KeyCode::KeyW);
+            },
+        ];
+        for (index, act) in uses.into_iter().enumerate() {
+            let mut rig = Rig::new();
+            rig.move_to(300.0, 200.0);
+            rig.press(MouseButton::Right);
+            act(&mut rig);
+            assert!(rig.navigator.is_looking(), "use {index}");
+            rig.release(MouseButton::Right);
+            assert_eq!(buttons_clicked(&mut rig), [], "use {index}");
+        }
+        let mut rig = Rig::new();
+        rig.key(KeyCode::KeyD);
+        rig.press(MouseButton::Right);
+        rig.release(MouseButton::Right);
+        assert_eq!(buttons_clicked(&mut rig), [], "already flying");
+    }
+
+    #[test]
+    fn a_grip_is_carried_without_moving_the_view() {
+        let mut rig = Rig::new();
+        let eye = rig.eye();
+        rig.move_to(300.0, 200.0);
+        rig.button(MouseButton::Left, ElementState::Pressed, Over::Grip);
+        assert!(rig.navigator.is_gripping() && !rig.navigator.is_carrying());
+        assert!(!rig.move_to(302.0, 200.0));
+        assert!(rig.move_to(360.0, 240.0), "asks to be drawn");
+        assert!(rig.navigator.is_carrying());
+        assert_eq!(rig.eye(), eye);
+        rig.release(MouseButton::Left);
+        assert!(!rig.navigator.is_gripping());
+        assert_eq!(buttons_clicked(&mut rig), []);
+
+        rig.button(MouseButton::Left, ElementState::Pressed, Over::Grip);
+        rig.release(MouseButton::Left);
+        assert_eq!(buttons_clicked(&mut rig), [], "reaches what is behind");
+        // The other buttons are for the view, whatever is under the pointer.
+        rig.button(MouseButton::Right, ElementState::Pressed, Over::Grip);
+        rig.move_to(500.0, 240.0);
+        assert!(rig.navigator.is_looking());
     }
 
     #[test]
@@ -1031,7 +1181,7 @@ mod tests {
         rig.press(MouseButton::Right);
         rig.press(MouseButton::Middle);
         rig.release(MouseButton::Middle);
-        assert!(rig.navigator.is_looking());
+        assert!(rig.navigator.is_button_held());
         rig.release(MouseButton::Right);
         assert!(!rig.navigator.is_button_held());
     }

@@ -77,6 +77,8 @@ pub struct Mesh {
     pub edges: Vec<Edge>,
     /// The sides that go all the way round, to measure as well.
     pub rounds: Vec<Round>,
+    /// The box around the exact points that `vertices` rounds, for a body from the kernel.
+    pub reach: Option<[DVec3; 2]>,
     /// Every sharp edge, curved ones included, as a list of lines.
     pub outline: Vec<OutlineVertex>,
     /// Empty until the triangles are sorted.
@@ -124,6 +126,25 @@ impl Mesh {
         self.tree.bounds()
     }
 
+    /// The same body somewhere else.
+    pub fn moved(&self, by: DVec3) -> Self {
+        let mut moved = self.clone();
+        let shift = |position: &mut Vec3| *position = (position.as_dvec3() + by).as_vec3();
+        for vertex in &mut moved.vertices {
+            shift(&mut vertex.position);
+        }
+        for end in &mut moved.outline {
+            shift(&mut end.position);
+        }
+        let exact = moved.edges.iter_mut().flat_map(|edge| &mut edge.ends);
+        let exact = exact.chain(moved.rounds.iter_mut().flat_map(|round| &mut round.ends));
+        for point in exact.chain(moved.reach.iter_mut().flatten()) {
+            *point += by;
+        }
+        moved.tree.shift(by);
+        moved
+    }
+
     /// The short straight pieces of every sharp edge, each with the number of its edge.
     pub fn pieces(&self) -> impl Iterator<Item = (u32, [DVec3; 2])> {
         let pieces = self.outline.as_chunks().0;
@@ -150,6 +171,13 @@ impl Mesh {
             Part::Edge(edge) => self.outline.iter().any(|end| end.edge == edge),
         }
     }
+}
+
+/// The box around some points, if there are any.
+pub fn bounds_of(points: impl Iterator<Item = DVec3>) -> Option<[DVec3; 2]> {
+    points
+        .map(|point| [point; 2])
+        .reduce(|[min, max], [low, high]| [min.min(low), max.max(high)])
 }
 
 /// Bodies made without the kernel.

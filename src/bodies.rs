@@ -1,5 +1,7 @@
 //! What the app knows of the kernel's bodies: how to draw them, and how they stand.
 
+use glam::DVec3;
+
 use crate::kernel::protocol::{BodyId, KernelResult};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
@@ -11,6 +13,15 @@ pub struct Bodies<G> {
     meshes: Vec<Mesh>,
     contacts: Vec<FloorContact>,
     uploads: Vec<G>,
+    /// What the kernel has, for a body that is shown somewhere else.
+    settled: Vec<Option<Settled>>,
+}
+
+#[derive(Debug)]
+struct Settled {
+    mesh: Mesh,
+    /// How far from there the body is shown.
+    shift: DVec3,
 }
 
 impl<G> Default for Bodies<G> {
@@ -20,6 +31,7 @@ impl<G> Default for Bodies<G> {
             meshes: Vec::new(),
             contacts: Vec::new(),
             uploads: Vec::new(),
+            settled: Vec::new(),
         }
     }
 }
@@ -43,6 +55,30 @@ impl<G> Bodies<G> {
 
     pub fn index_of(&self, body: BodyId) -> Option<usize> {
         self.ids.iter().position(|&id| id == body)
+    }
+
+    /// Shows a body this far from where the kernel has it, until the kernel says something new.
+    pub fn shift(&mut self, body: BodyId, by: DVec3, upload: impl FnOnce(&Mesh) -> G) {
+        let Some(index) = self.index_of(body) else {
+            return;
+        };
+        let shown_at = self.settled[index]
+            .as_ref()
+            .map_or(DVec3::ZERO, |settled| settled.shift);
+        if shown_at == by {
+            return;
+        }
+        let settled = self.settled[index].get_or_insert_with(|| Settled {
+            mesh: self.meshes[index].clone(),
+            shift: by,
+        });
+        settled.shift = by;
+        let mesh = settled.mesh.moved(by);
+        if let Some(contact) = FloorContact::of(&mesh) {
+            self.contacts[index] = contact;
+        }
+        self.uploads[index] = upload(&mesh);
+        self.meshes[index] = mesh;
     }
 
     /// Takes in what the kernel has done.
@@ -81,11 +117,13 @@ impl<G> Bodies<G> {
             self.meshes[index] = mesh;
             self.contacts[index] = contact;
             self.uploads[index] = uploaded;
+            self.settled[index] = None;
         } else {
             self.ids.push(body);
             self.meshes.push(mesh);
             self.contacts.push(contact);
             self.uploads.push(uploaded);
+            self.settled.push(None);
         }
     }
 
@@ -95,6 +133,7 @@ impl<G> Bodies<G> {
             self.meshes.remove(index);
             self.contacts.remove(index);
             self.uploads.remove(index);
+            self.settled.remove(index);
         }
     }
 }
@@ -133,6 +172,7 @@ mod tests {
         assert_eq!(bodies.meshes.len(), count);
         assert_eq!(bodies.contacts.len(), count);
         assert_eq!(bodies.uploads.len(), count);
+        assert_eq!(bodies.settled.len(), count);
         (0..count)
             .map(|index| {
                 let height = bodies.uploads[index];
@@ -174,6 +214,26 @@ mod tests {
             KernelResult::BodyDeleted { body: BodyId(1) },
         ]);
         assert_eq!(listed(&bodies), [(2, 20.0)]);
+    }
+
+    #[test]
+    fn a_shifted_body_is_shown_elsewhere_until_the_kernel_answers() {
+        let mut bodies = bodies([update(1, 10.0, None), update(2, 20.0, None)]);
+        let mut shift = |height: f64| {
+            let by = DVec3::new(0.0, 0.0, height);
+            bodies.shift(BodyId(2), by, |mesh| mesh.vertices[2].position.z);
+            listed(&bodies)
+        };
+        // Each shift counts from where the kernel has it, rather than from the last.
+        assert_eq!(shift(5.0), [(1, 10.0), (2, 25.0)]);
+        assert_eq!(shift(7.5), [(1, 10.0), (2, 27.5)]);
+        assert_eq!(shift(0.0), [(1, 10.0), (2, 20.0)]);
+        shift(9.0);
+        bodies.apply(update(2, 30.0, None), |_| 30.0);
+        assert_eq!(listed(&bodies), [(1, 10.0), (2, 30.0)]);
+        bodies.shift(BodyId(2), DVec3::Z, |_| 31.0);
+        assert_eq!(listed(&bodies), [(1, 10.0), (2, 31.0)]);
+        bodies.shift(BodyId(9), DVec3::Z, |_| unreachable!("no such body"));
     }
 
     #[test]

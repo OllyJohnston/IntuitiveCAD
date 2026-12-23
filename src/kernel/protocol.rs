@@ -53,6 +53,11 @@ pub enum KernelCommand {
         size: DVec3,
         anchors: [Anchor; 3],
     },
+    /// Shifts a body without changing anything else about it.
+    MoveBody {
+        body: BodyId,
+        by: DVec3,
+    },
     FilletEdges {
         body: BodyId,
         edges: Vec<u32>,
@@ -90,6 +95,7 @@ impl KernelCommand {
             | Self::CreatePrism { body, .. }
             | Self::ExtrudeFace { body, .. }
             | Self::ResizeBody { body, .. }
+            | Self::MoveBody { body, .. }
             | Self::FilletEdges { body, .. }
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body } => Some(*body),
@@ -105,6 +111,7 @@ impl KernelCommand {
             Self::CreatePrism { .. } => "CreatePrism",
             Self::ExtrudeFace { .. } => "ExtrudeFace",
             Self::ResizeBody { .. } => "ResizeBody",
+            Self::MoveBody { .. } => "MoveBody",
             Self::FilletEdges { .. } => "FilletEdges",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::DeleteBody { .. } => "DeleteBody",
@@ -163,4 +170,15 @@ pub enum KernelResult {
         command: &'static str,
         message: String,
     },
+}
+
+impl KernelResult {
+    /// The body that this is about, if it is about just one.
+    pub fn body(&self) -> Option<BodyId> {
+        match self {
+            Self::MeshUpdate { body, .. } | Self::BodyDeleted { body } => Some(*body),
+            Self::KernelError { body, .. } => *body,
+            Self::ExportComplete { .. } => None,
+        }
+    }
 }
