@@ -1,0 +1,177 @@
+//! What the app knows of the kernel's bodies: how to draw them, and how they stand.
+
+use crate::kernel::protocol::{BodyId, KernelResult};
+use crate::viewport::floor_contact::FloorContact;
+use crate::viewport::mesh::Mesh;
+
+/// Lists with one entry for each body, all in the same order. `G` is a mesh uploaded for drawing.
+#[derive(Debug)]
+pub struct Bodies<G> {
+    ids: Vec<BodyId>,
+    meshes: Vec<Mesh>,
+    contacts: Vec<FloorContact>,
+    uploads: Vec<G>,
+}
+
+impl<G> Default for Bodies<G> {
+    fn default() -> Self {
+        Self {
+            ids: Vec::new(),
+            meshes: Vec::new(),
+            contacts: Vec::new(),
+            uploads: Vec::new(),
+        }
+    }
+}
+
+impl<G> Bodies<G> {
+    pub fn meshes(&self) -> &[Mesh] {
+        &self.meshes
+    }
+
+    pub fn contacts(&self) -> &[FloorContact] {
+        &self.contacts
+    }
+
+    pub fn uploads(&self) -> &[G] {
+        &self.uploads
+    }
+
+    pub fn id(&self, index: usize) -> Option<BodyId> {
+        self.ids.get(index).copied()
+    }
+
+    pub fn index_of(&self, body: BodyId) -> Option<usize> {
+        self.ids.iter().position(|&id| id == body)
+    }
+
+    /// Takes in what the kernel has done.
+    pub fn apply(&mut self, result: KernelResult, upload: impl FnOnce(&Mesh) -> G) {
+        match result {
+            KernelResult::MeshUpdate {
+                body,
+                mesh,
+                contact,
+                consumed,
+            } => {
+                if let Some(used_up) = consumed {
+                    self.remove(used_up);
+                }
+                self.insert(body, *mesh, contact, upload);
+            }
+            KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
+            KernelResult::KernelError { command, message } => {
+                log::warn!(command, message; "Kernel command failed");
+            }
+        }
+    }
+
+    fn insert(
+        &mut self,
+        body: BodyId,
+        mesh: Mesh,
+        contact: FloorContact,
+        upload: impl FnOnce(&Mesh) -> G,
+    ) {
+        let uploaded = upload(&mesh);
+        if let Some(index) = self.index_of(body) {
+            self.meshes[index] = mesh;
+            self.contacts[index] = contact;
+            self.uploads[index] = uploaded;
+        } else {
+            self.ids.push(body);
+            self.meshes.push(mesh);
+            self.contacts.push(contact);
+            self.uploads.push(uploaded);
+        }
+    }
+
+    fn remove(&mut self, body: BodyId) {
+        if let Some(index) = self.index_of(body) {
+            self.ids.remove(index);
+            self.meshes.remove(index);
+            self.contacts.remove(index);
+            self.uploads.remove(index);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::Vec3;
+
+    use super::*;
+
+    fn update(body: u32, size: f32, consumed: Option<u32>) -> KernelResult {
+        let mut mesh = Mesh::default();
+        mesh.push_box(Vec3::ZERO, Vec3::splat(size), Vec3::ONE);
+        KernelResult::MeshUpdate {
+            body: BodyId(body),
+            contact: FloorContact::of(&mesh).expect("not empty"),
+            mesh: mesh.into(),
+            consumed: consumed.map(BodyId),
+        }
+    }
+
+    /// Applies results, uploading each mesh as the height of its body.
+    fn bodies(results: impl IntoIterator<Item = KernelResult>) -> Bodies<f32> {
+        let mut bodies = Bodies::default();
+        for result in results {
+            bodies.apply(result, |mesh| {
+                mesh.vertices[4].position.z.max(mesh.vertices[2].position.z)
+            });
+        }
+        bodies
+    }
+
+    /// Every body's number and height, once all the lists agree on them.
+    fn listed(bodies: &Bodies<f32>) -> Vec<(u32, f32)> {
+        let count = bodies.ids.len();
+        assert_eq!(bodies.meshes.len(), count);
+        assert_eq!(bodies.contacts.len(), count);
+        assert_eq!(bodies.uploads.len(), count);
+        (0..count)
+            .map(|index| {
+                let height = bodies.uploads[index];
+                assert_eq!(bodies.contacts[index].bounds[1].z, f64::from(height));
+                let BodyId(id) = bodies.ids[index];
+                assert_eq!(bodies.index_of(BodyId(id)), Some(index));
+                (id, height)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_changed_body_takes_the_place_of_what_it_was() {
+        let bodies = bodies([
+            update(7, 10.0, None),
+            update(3, 20.0, None),
+            update(7, 30.0, None),
+        ]);
+        assert_eq!(listed(&bodies), [(7, 30.0), (3, 20.0)]);
+    }
+
+    #[test]
+    fn a_body_that_was_used_up_goes_as_the_new_one_comes() {
+        let bodies = bodies([
+            update(1, 10.0, None),
+            update(2, 20.0, None),
+            update(3, 30.0, None),
+            update(3, 40.0, Some(1)),
+        ]);
+        assert_eq!(listed(&bodies), [(2, 20.0), (3, 40.0)]);
+        assert_eq!(bodies.index_of(BodyId(1)), None);
+    }
+
+    #[test]
+    fn a_failure_changes_nothing() {
+        let bodies = bodies([
+            update(1, 10.0, None),
+            KernelResult::KernelError {
+                command: "ExtrudeFace",
+                message: "That face is no longer there.".into(),
+            },
+        ]);
+        assert_eq!(listed(&bodies), [(1, 10.0)]);
+    }
+}

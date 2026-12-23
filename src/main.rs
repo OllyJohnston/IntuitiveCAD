@@ -3,8 +3,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bodies;
 mod frame_stats;
 mod gpu;
+mod kernel;
+mod opening_scene;
 mod redraw;
 mod snap;
 mod ui;
@@ -17,8 +20,9 @@ use std::time::Instant;
 
 use winit::event_loop::EventLoop;
 
-use crate::app::App;
+use crate::app::{App, KernelReady};
 use crate::gpu::InitError;
+use crate::kernel::worker::Kernel;
 
 const DEFAULT_LOG_FILTER: &str = "warn,IntuitiveCAD=info";
 
@@ -28,7 +32,7 @@ fn main() -> ExitCode {
         .init();
     let show_stats = std::env::args().any(|argument| argument == "--frame-stats");
 
-    match run(App::new(started, show_stats)) {
+    match run(started, show_stats) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             log::error!(error:%; "IntuitiveCAD stopped");
@@ -38,8 +42,19 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(mut app: App) -> Result<(), InitError> {
-    EventLoop::new()?.run_app(&mut app)?;
+fn run(started: Instant, show_stats: bool) -> Result<(), InitError> {
+    let event_loop = EventLoop::with_user_event().build()?;
+    let waker = event_loop.create_proxy();
+    let kernel = Kernel::start(move || {
+        // This only fails once the app has closed, when there is nothing left to show.
+        let _ = waker.send_event(KernelReady);
+    })?;
+    // Asked for first, so that the kernel works on them while the window opens.
+    opening_scene::commands()
+        .into_iter()
+        .for_each(|command| kernel.send(command));
+    let mut app = App::new(started, show_stats, kernel);
+    event_loop.run_app(&mut app)?;
     app.into_failure().map_or(Ok(()), Err)
 }
 

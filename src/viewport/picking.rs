@@ -22,12 +22,18 @@ impl Ray {
     }
 
     /// Whether the ray passes through a box, given by two opposite corners.
-    pub fn passes_through(self, [min, max]: [DVec3; 2]) -> bool {
+    pub fn passes_through(self, bounds: [DVec3; 2]) -> bool {
+        self.enters(bounds).is_some()
+    }
+
+    /// How far along the ray it enters a box, which is nowhere ahead if it starts inside.
+    pub fn enters(self, [min, max]: [DVec3; 2]) -> Option<f64> {
         let to_min = (min - self.origin) / self.direction;
         let to_max = (max - self.origin) / self.direction;
         let enters = to_min.min(to_max).max_element();
         let leaves = to_min.max(to_max).min_element();
-        leaves >= enters.max(0.0)
+        let enters = enters.max(0.0);
+        (leaves >= enters).then_some(enters)
     }
 
     /// The point on the ray's line closest to `point`.
@@ -67,13 +73,12 @@ fn nearest_body(ray: Ray, bodies: &[Mesh]) -> Option<(usize, f64)> {
     bodies
         .iter()
         .enumerate()
-        .flat_map(|(index, body)| body.triangles().map(move |triangle| (index, triangle)))
-        .filter_map(|(body, triangle)| Some((body, distance_to_triangle(ray, triangle)?)))
+        .filter_map(|(index, body)| Some((index, body.nearest_to(ray)?)))
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
 }
 
 /// Möller–Trumbore intersection, hitting triangles from either side.
-fn distance_to_triangle(ray: Ray, [a, b, c]: [DVec3; 3]) -> Option<f64> {
+pub fn distance_to_triangle(ray: Ray, [a, b, c]: [DVec3; 3]) -> Option<f64> {
     let (ab, ac) = (b - a, c - a);
     let p = ray.direction.cross(ac);
     let determinant = ab.dot(p);

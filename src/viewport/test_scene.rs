@@ -1,4 +1,4 @@
-//! Placeholder scene until kernel solids replace it in Phase 3.
+//! The opening scene made by hand, to check the kernel and everything drawn over its bodies against.
 
 use glam::{DVec3, Vec3};
 

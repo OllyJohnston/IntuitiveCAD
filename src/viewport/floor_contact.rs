@@ -112,8 +112,11 @@ fn is_beneath(edge: &Edge) -> bool {
         && is_between(a.cross(DVec3::NEG_Z).dot(along))
 }
 
+/// Exact points and the corners of triangles, which are rounded to single precision, can be told
+/// apart less and less finely the higher up they are.
 fn is_level(point: DVec3, height: f64) -> bool {
-    (point.z - height).abs() <= TOLERANCE
+    let rounding = height.abs() * f64::from(f32::EPSILON);
+    (point.z - height).abs() <= TOLERANCE.max(rounding)
 }
 
 /// The edges around the flat areas at `height`, and any single edges that lie there.
@@ -191,6 +194,7 @@ mod tests {
                     position: corners[corner].into(),
                     normal: Vec3::Z,
                     color,
+                    face: 0,
                 }));
             mesh.indices.extend([first, first + 1, first + 2]);
         }

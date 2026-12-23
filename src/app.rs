@@ -10,8 +10,11 @@ use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
+use crate::bodies::Bodies;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
+use crate::kernel::protocol::BodyId;
+use crate::kernel::worker::Kernel;
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::ui;
 use crate::ui::compass::{self, ViewStatus};
@@ -24,15 +27,12 @@ use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{edge_numbers, floor_tags, stats_readout, toolbar};
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
-use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_spacing};
-use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::Navigator;
 use crate::viewport::renderer::{GpuMesh, SceneRenderer};
 use crate::viewport::sheet::{Pointing, Sheet};
 use crate::viewport::targets::{RenderTargets, TargetSize};
-use crate::viewport::test_scene;
 use crate::workspace::Workspace;
 
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
@@ -42,19 +42,26 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// How often to check whether a hidden window has become visible again.
 const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Wakes the app to take in what the kernel has finished.
+#[derive(Debug)]
+pub struct KernelReady;
+
 /// The application before and after its window exists.
 pub struct App {
     started: Instant,
     show_stats: bool,
+    /// Handed over to the session once there is one.
+    kernel: Option<Kernel>,
     session: Option<Session>,
     failure: Option<InitError>,
 }
 
 impl App {
-    pub fn new(started: Instant, show_stats: bool) -> Self {
+    pub fn new(started: Instant, show_stats: bool, kernel: Kernel) -> Self {
         Self {
             started,
             show_stats,
+            kernel: Some(kernel),
             session: None,
             failure: None,
         }
@@ -85,12 +92,12 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<KernelReady> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.session.is_some() {
+        let Some(kernel) = self.kernel.take() else {
             return;
-        }
-        match Session::start(event_loop, self.started, self.show_stats) {
+        };
+        match Session::start(event_loop, self.started, self.show_stats, kernel) {
             Ok(session) => {
                 session.window.request_redraw();
                 self.session = Some(session);
@@ -103,6 +110,14 @@ impl ApplicationHandler for App {
         if let (StartCause::ResumeTimeReached { .. }, Some(session)) = (cause, &self.session) {
             // The deadline has passed; left in place it would keep waking the loop.
             event_loop.set_control_flow(ControlFlow::Wait);
+            session.window.request_redraw();
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, KernelReady: KernelReady) {
+        if let Some(session) = &mut self.session
+            && session.take_kernel_results()
+        {
             session.window.request_redraw();
         }
     }
@@ -136,14 +151,12 @@ struct Session {
     surface: WindowSurface,
     targets: RenderTargets,
     scene: SceneRenderer,
-    bodies: Vec<Mesh>,
-    meshes: Vec<GpuMesh>,
-    /// One for each body, in the same order.
-    contacts: Vec<FloorContact>,
+    kernel: Kernel,
+    bodies: Bodies<GpuMesh>,
     tools: Tools,
     marker: Marker,
     /// The body being looked at close up, whose sizes are shown.
-    focus: Option<usize>,
+    focus: Option<BodyId>,
     workspace: Workspace,
     navigator: Navigator,
     pointer_locked: bool,
@@ -163,6 +176,7 @@ impl Session {
         event_loop: &ActiveEventLoop,
         started: Instant,
         show_stats: bool,
+        kernel: Kernel,
     ) -> Result<Self, InitError> {
         let window = Arc::new(
             event_loop.create_window(
@@ -186,25 +200,16 @@ impl Session {
             window.theme(),
             Some(gpu.max_texture_dimension() as usize),
         );
-        // An empty mesh has nothing to show, and would leave the two lists out of step.
-        let (bodies, contacts): (Vec<_>, Vec<_>) = test_scene::bodies()
-            .into_iter()
-            .filter_map(|body| FloorContact::of(&body).map(|contact| (body, contact)))
-            .unzip();
         let workspace = Workspace::default();
         let [min, max] = workspace.sheet(WorkPlane::XY);
         let mut session = Self {
             targets: RenderTargets::new(&gpu.device, size, surface.scene_format()),
             scene: SceneRenderer::new(&gpu.device, surface.scene_format()),
-            meshes: bodies
-                .iter()
-                .map(|body| GpuMesh::upload(&gpu.device, body))
-                .collect(),
-            contacts,
+            kernel,
+            bodies: Bodies::default(),
             tools: Tools::default(),
             marker: Marker::default(),
             focus: None,
-            bodies,
             workspace,
             navigator: Navigator::new(Camera::framing(min, max), size.as_dvec2()),
             pointer_locked: false,
@@ -219,9 +224,23 @@ impl Session {
             gpu,
             window,
         };
+        // Asked for before the window was, so they are most likely ready by now.
+        session.take_kernel_results();
         session.redraw(event_loop)?;
         session.window.set_visible(true);
         Ok(session)
+    }
+
+    /// Takes in whatever the kernel has finished, and reports whether there was anything.
+    fn take_kernel_results(&mut self) -> bool {
+        let mut any = false;
+        for result in self.kernel.results() {
+            let device = &self.gpu.device;
+            self.bodies
+                .apply(result, |mesh| GpuMesh::upload(device, mesh));
+            any = true;
+        }
+        any
     }
 
     /// Offers an event to the panels first, then to the camera.
@@ -236,7 +255,9 @@ impl Session {
             _ => response.consumed,
         };
         let was_dragging = self.navigator.is_dragging();
-        let view_changed = self.navigator.window_event(event, ui_has_it, &self.bodies);
+        let view_changed = self
+            .navigator
+            .window_event(event, ui_has_it, self.bodies.meshes());
         if self.navigator.is_dragging() && !was_dragging {
             // Movement keys must not type into a text field that was being edited.
             self.egui
@@ -307,7 +328,8 @@ impl Session {
         let mut covered = 0.0;
         let mut output = ctx.run_pass(input, |ctx| {
             // First, so that everything else shows the unit and size just chosen.
-            self.panel.show(ctx, &mut self.workspace, &self.contacts);
+            self.panel
+                .show(ctx, &mut self.workspace, self.bodies.contacts());
             let bar = toolbar::show(ctx, &mut self.tools, followed, self.workspace.unit);
             if self.panel.show_stats {
                 stats_readout::show(ctx, summary);
@@ -319,7 +341,13 @@ impl Session {
                 plane: self.tools.locked_plane.unwrap_or(followed),
             };
             let cursor = cursor.filter(|&cursor| ui::is_over_viewport(ctx, cursor));
-            pointing = sheet.pointed_at(camera, viewport, cursor, &self.bodies, self.tools.snap);
+            pointing = sheet.pointed_at(
+                camera,
+                viewport,
+                cursor,
+                self.bodies.meshes(),
+                self.tools.snap,
+            );
             let status = ViewStatus {
                 orientation: camera.orientation(),
                 plane: sheet.plane,
@@ -335,16 +363,25 @@ impl Session {
             let screen = ctx.content_rect();
             covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
             let room = screen.with_max_y(bar.top());
-            let sized = self.focus.filter(|_| self.tools.show_sizes);
+            let focus = self.focus.and_then(|body| self.bodies.index_of(body));
+            let sized = focus.filter(|_| self.tools.show_sizes);
             let sizes = sized.map_or_else(SizeLabels::default, |body| {
-                SizeLabels::place(ctx, camera, viewport, &self.bodies, body, unit, room)
+                SizeLabels::place(
+                    ctx,
+                    camera,
+                    viewport,
+                    self.bodies.meshes(),
+                    body,
+                    unit,
+                    room,
+                )
             });
             edge_numbers::show(
                 ctx,
                 camera,
                 viewport,
                 sheet,
-                &self.contacts,
+                self.bodies.contacts(),
                 screen,
                 &sizes.taken,
             );
@@ -352,8 +389,8 @@ impl Session {
                 ctx,
                 camera,
                 viewport,
-                &self.bodies,
-                &self.contacts,
+                self.bodies.meshes(),
+                self.bodies.contacts(),
                 &self.workspace,
                 Space {
                     room,
@@ -375,11 +412,11 @@ impl Session {
         let locked_sheet = self.tools.locked_plane.map(|_| sheet);
         self.navigator.set_locked_sheet(locked_sheet);
         if let Some(view) = chosen_view {
-            self.navigator.show(view, &self.bodies);
+            self.navigator.show(view, self.bodies.meshes());
         }
         if self.tools.stay_above_floor != was_locked {
             self.navigator
-                .lock_floor(self.tools.stay_above_floor, &self.bodies);
+                .lock_floor(self.tools.stay_above_floor, self.bodies.meshes());
         }
         if self.navigator.is_looking() {
             output.platform_output.cursor_icon = egui::CursorIcon::None;
@@ -409,14 +446,14 @@ impl Session {
             size.as_dvec2(),
             self.workspace,
             self.tools.locked_plane,
-            &self.contacts,
+            self.bodies.contacts(),
         );
         self.scene.draw(
             &self.gpu.queue,
             &mut encoder,
             &self.targets,
             &scene_view,
-            &self.meshes,
+            self.bodies.uploads(),
             &guides,
         );
         let overlay_view = frame.texture.create_view(&Default::default());
@@ -441,12 +478,19 @@ impl Session {
         let pointed_at = if ui::owns_cursor(ctx, self.navigator.cursor()) {
             None
         } else {
-            self.navigator.pointed_at(&self.bodies)
+            self.navigator.pointed_at(self.bodies.meshes())
         };
-        let bounds: Vec<_> = self.contacts.iter().map(|contact| contact.bounds).collect();
+        let bounds: Vec<_> = self
+            .bodies
+            .contacts()
+            .iter()
+            .map(|contact| contact.bounds)
+            .collect();
         let camera = self.navigator.camera();
-        let ahead = self.navigator.straight_ahead(&self.bodies);
-        self.focus = body_in_focus(camera, viewport, &bounds, pointed_at, self.focus, ahead);
+        let ahead = self.navigator.straight_ahead(self.bodies.meshes());
+        let current = self.focus.and_then(|body| self.bodies.index_of(body));
+        let focus = body_in_focus(camera, viewport, &bounds, pointed_at, current, ahead);
+        self.focus = focus.and_then(|index| self.bodies.id(index));
     }
 
     fn fit_to(&mut self, size: TargetSize) {

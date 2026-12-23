@@ -13,4 +13,6 @@ pub mod picking;
 pub mod renderer;
 pub mod sheet;
 pub mod targets;
+#[cfg(test)]
 pub mod test_scene;
+pub mod triangle_tree;

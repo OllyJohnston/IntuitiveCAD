@@ -1,0 +1,338 @@
+//! Turns exact solids into the triangles and lines that the GPU draws.
+
+use cadrum::{Edge, Error, Solid, Tessellation};
+use glam::{DVec3, Vec3};
+
+use super::shape::Shape;
+use crate::viewport::box_edges;
+use crate::viewport::mesh::{Mesh, OutlineVertex, Vertex};
+
+/// Fine enough for curves to look round close up. Lines and triangles must share it, or the edges
+/// of a round face would not lie on it.
+const DETAIL: Tessellation = Tessellation {
+    deflection_linear: 0.1,
+    deflection_angular: 0.1,
+    relative_linear: false,
+};
+
+/// The sine of the angle, about a tenth of a degree, below which two faces run smoothly together.
+const SMOOTH: f64 = 2e-3;
+
+/// How far from an edge, in millimetres, to look for the inside of the body.
+const CLEARANCE: f64 = 1e-4;
+
+/// How far, in millimetres, a line may stray and still be straight.
+const STRAIGHT: f64 = 1e-7;
+
+pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
+    let mut mesh = Mesh::default();
+    add_faces(&mut mesh, shape)?;
+    add_edges(&mut mesh, shape);
+    mesh.sort_triangles();
+    Ok(mesh)
+}
+
+fn add_faces(mesh: &mut Mesh, shape: &Shape) -> Result<(), Error> {
+    let source = Solid::mesh([&shape.solid], DETAIL)?;
+    mesh.vertices = source
+        .vertices
+        .iter()
+        .zip(&source.normals)
+        .map(|(position, normal)| Vertex {
+            position: position.as_vec3(),
+            normal: normal.as_vec3(),
+            color: Vec3::ONE,
+            face: 0,
+        })
+        .collect();
+    let triangles = source.indices.as_chunks::<3>().0;
+    for (triangle, id) in triangles.iter().zip(&source.face_ids) {
+        for &corner in triangle {
+            let vertex = &mut mesh.vertices[corner];
+            vertex.face = shape.names.faces[id];
+            if let Some(color) = source.colormap.get(id) {
+                vertex.color = Vec3::new(color.r, color.g, color.b);
+            }
+        }
+    }
+    mesh.indices = source.indices.iter().map(|&index| index as u32).collect();
+    Ok(())
+}
+
+fn add_edges(mesh: &mut Mesh, shape: &Shape) {
+    let Shape { solid, names } = shape;
+    let beside = shape.faces_beside_edges();
+    for edge in solid.iter_edge() {
+        // A seam, where a round face meets itself, has only one face beside it.
+        let Some(&[a, b]) = beside.get(&edge.id()).map(Vec::as_slice) else {
+            continue;
+        };
+        let points = edge.approximation_segments(DETAIL);
+        let middle = middle_of(edge, &points);
+        let faces = [a, b].map(|face| face.project(middle).1);
+        if faces[0].cross(faces[1]).length() < SMOOTH {
+            continue;
+        }
+        let number = names.edges[&edge.id()];
+        let end = |point: &DVec3| OutlineVertex {
+            position: point.as_vec3(),
+            edge: number,
+        };
+        let pieces = points.array_windows::<2>();
+        mesh.outline
+            .extend(pieces.flat_map(|piece| piece.each_ref().map(end)));
+        // Between two faces that look apart lies the outside of an edge that sticks out, and the
+        // inside of one that is a corner to reach into.
+        let sticks_out = !solid.contains(middle + (faces[0] - faces[1]) * CLEARANCE);
+        if let Some(ends) = straight_ends(&points)
+            && sticks_out
+        {
+            mesh.edges.push(box_edges::Edge { ends, faces });
+        }
+    }
+}
+
+/// A point on the edge itself, about halfway along.
+fn middle_of(edge: &Edge, points: &[DVec3]) -> DVec3 {
+    let last = points.len() - 1;
+    let near = points[last / 2].midpoint(points[last.div_ceil(2)]);
+    edge.project(near).0
+}
+
+/// Both ends of a line, if it is straight.
+fn straight_ends(points: &[DVec3]) -> Option<[DVec3; 2]> {
+    let (&from, &to) = points.first().zip(points.last())?;
+    let along = (to - from).try_normalize()?;
+    points
+        .iter()
+        .all(|&point| (point - from).reject_from_normalized(along).length() < STRAIGHT)
+        .then_some([from, to])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, HashSet};
+    use std::f64::consts::PI;
+
+    use super::super::protocol::Boolean;
+    use super::super::shape::test_support::*;
+    use super::*;
+    use crate::viewport::floor_contact::drops;
+    use crate::viewport::picking::Ray;
+
+    const ORANGE: Vec3 = Vec3::new(0.80, 0.32, 0.08);
+
+    fn meshed(shape: &Shape) -> Mesh {
+        mesh_of(shape).expect("a good solid")
+    }
+
+    fn rod() -> Shape {
+        Shape::cylinder(DVec3::ZERO, DVec3::Z * 30.0, 10.0, GREY).expect("a good rod")
+    }
+
+    /// Two boxes, the second sticking out of the first on two sides and the top.
+    fn joined() -> Shape {
+        let upright = Shape::cuboid(
+            DVec3::new(5.0, -5.0, 10.0),
+            DVec3::new(10.0, 30.0, 20.0),
+            ORANGE,
+        );
+        let upright = upright.expect("a good box");
+        cube(20.0)
+            .combine(&upright, Boolean::Union)
+            .expect("they overlap")
+    }
+
+    /// Checks that the triangles face outwards and close the body off, by the volume they enclose.
+    fn assert_encloses(mesh: &Mesh, expected: f64, tolerance: f64) {
+        let volume: f64 = mesh
+            .triangles()
+            .map(|[a, b, c]| a.dot(b.cross(c)) / 6.0)
+            .sum();
+        assert!(
+            (volume - expected).abs() < tolerance,
+            "{volume} instead of {expected}"
+        );
+        for triangle in mesh.indices.as_chunks::<3>().0 {
+            let [a, b, c] = triangle.map(|index| mesh.vertices[index as usize]);
+            let front = (b.position - a.position).cross(c.position - a.position);
+            assert!(
+                [a, b, c]
+                    .iter()
+                    .all(|corner| corner.normal.dot(front) > 0.0)
+            );
+            assert!(a.face == b.face && b.face == c.face);
+        }
+    }
+
+    #[test]
+    fn a_box_becomes_twelve_triangles_facing_outwards() {
+        let mesh = meshed(&cube(20.0));
+        assert_eq!(mesh.indices.len(), 36);
+        assert_encloses(&mesh, 8000.0, 1e-2);
+        let faces: HashSet<_> = mesh.vertices.iter().map(|vertex| vertex.face).collect();
+        assert_eq!(faces.len(), 6);
+    }
+
+    #[test]
+    fn only_the_raised_part_of_a_body_high_up_is_measured_from_the_floor() {
+        for height in [0.1, 15.0, 300.3, 1000.1, 2500.7, 60_000.3] {
+            let at = |x, y, z| DVec3::new(x, y, height + z);
+            let block = Shape::cuboid(at(0.0, 0.0, 0.0), DVec3::splat(20.0), GREY);
+            let block = block.expect("a good box");
+            assert!(drops(&meshed(&block)).is_empty(), "{height}");
+
+            let beam = Shape::cuboid(at(5.0, 5.0, 8.0), DVec3::new(40.0, 10.0, 5.0), GREY);
+            let joined = block.combine(&beam.expect("a good box"), Boolean::Union);
+            let drops = drops(&meshed(&joined.expect("they overlap")));
+            assert!(!drops.is_empty(), "{height}");
+            for [end, _] in drops {
+                assert!((end.z - height - 8.0).abs() < 1e-6, "{end} at {height}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_face_pushed_past_what_is_beside_it_leaves_no_wall_inside_out() {
+        let block = |min: [f64; 3], size: [f64; 3]| {
+            Shape::cuboid(min.into(), size.into(), GREY).expect("a good box")
+        };
+        let push = |shape: &Shape, middle: [f64; 3], distance: f64| {
+            let mut faces = shape.solid.iter_face();
+            let face = faces.find(|face| face.center().abs_diff_eq(middle.into(), 1e-6));
+            let number = shape.names.faces[&face.expect("a face there").id()];
+            shape.extrude(number, distance).expect("a good shape")
+        };
+        let slot = block([10.0, -5.0, 20.0], [20.0, 60.0, 40.0]);
+        let slotted = cube(50.0).combine(&slot, Boolean::Subtract);
+        let slotted = slotted.expect("a slot");
+        let step = block([0.0; 3], [50.0, 50.0, 20.0]);
+        let step = step.combine(&block([0.0; 3], [25.0, 50.0, 50.0]), Boolean::Union);
+        let step = step.expect("they overlap");
+        for (shape, volume, faces) in [
+            // The slot filled from one side, and then some.
+            (push(&slotted, [10.0, 25.0, 35.0], 25.0), 125_000.0, 6),
+            // One side of the slot cut down to below its floor.
+            (push(&slotted, [40.0, 25.0, 50.0], -40.0), 55_000.0, 10),
+            // The low half of a step raised above the high half.
+            (push(&step, [37.5, 25.0, 20.0], 40.0), 137_500.0, 8),
+        ] {
+            assert_encloses(&meshed(&shape), volume, 1.0);
+            assert_eq!(shape.solid.iter_face().count(), faces);
+        }
+    }
+
+    #[test]
+    fn a_ray_meets_a_mesh_where_it_meets_its_triangles() {
+        let mesh = meshed(&rod());
+        let mut unsorted = Mesh::default();
+        unsorted.vertices.clone_from(&mesh.vertices);
+        unsorted.indices.clone_from(&mesh.indices);
+        for step in 0..100 {
+            let aim = DVec3::new(
+                f64::from(step) * 0.2 - 10.0,
+                f64::from(step % 7) - 3.0,
+                15.0,
+            );
+            for origin in [aim.with_z(60.0), DVec3::new(40.0, -50.0, 30.0)] {
+                let direction = (aim - origin).normalize();
+                let ray = Ray { origin, direction };
+                assert_eq!(mesh.nearest_to(ray), unsorted.nearest_to(ray));
+            }
+        }
+    }
+
+    #[test]
+    fn a_round_side_is_smooth_and_its_ends_are_flat() {
+        let rod = rod();
+        let mesh = meshed(&rod);
+        assert_encloses(&mesh, PI * 100.0 * 30.0, 30.0);
+        let top = rod.face_towards(DVec3::Z);
+        for vertex in &mesh.vertices {
+            let outwards = vertex.position.with_z(0.0) / 10.0;
+            if vertex.face == top {
+                assert_eq!(vertex.normal, Vec3::Z);
+            } else if vertex.normal.z == 0.0 {
+                assert!(vertex.normal.abs_diff_eq(outwards, 1e-5));
+            }
+        }
+    }
+
+    #[test]
+    fn joined_bodies_face_outwards_and_each_part_keeps_its_color() {
+        let mesh = meshed(&joined());
+        // The upright part is buried for 20 of its 30 mm, and for the lower 10 of its 20 mm.
+        assert_encloses(&mesh, 8000.0 + 6000.0 - 2000.0, 1e-1);
+        let mut top_colors = HashSet::new();
+        for vertex in &mesh.vertices {
+            assert!(vertex.color == GREY || vertex.color == ORANGE);
+            if vertex.normal == Vec3::Z {
+                top_colors.insert((vertex.position.z as i32, vertex.color == ORANGE));
+            }
+        }
+        assert_eq!(top_colors, HashSet::from([(20, false), (30, true)]));
+    }
+
+    #[test]
+    fn faces_made_by_rounding_take_the_color_of_the_body() {
+        let cube = cube(20.0);
+        let edges = cube.edges_where(|middle| middle.z == 20.0);
+        let mesh = meshed(&cube.fillet(&edges, 2.0).expect("a small radius"));
+        assert!(mesh.vertices.iter().all(|vertex| vertex.color == GREY));
+    }
+
+    #[test]
+    fn only_edges_that_stick_out_are_measured() {
+        let mut lengths = BTreeMap::new();
+        for edge in &meshed(&joined()).edges {
+            *lengths.entry(edge.length().round() as u32).or_insert(0) += 1;
+        }
+        // Of the block: four uprights, the base, two whole edges on top and two cut in half.
+        // Of the part through it: its ends, the sides of its top, and its underside where that shows.
+        let expected = [(5, 4 + 4), (10, 4), (20, 4 + 4 + 2 + 4), (30, 2)];
+        assert_eq!(lengths, expected.into());
+        assert_eq!(meshed(&cube(20.0)).edges.len(), 12);
+    }
+
+    #[test]
+    fn measured_edges_know_which_way_their_faces_look() {
+        let middle = DVec3::splat(10.0);
+        for edge in meshed(&cube(20.0)).edges {
+            assert_eq!(edge.length(), 20.0);
+            for face in edge.faces {
+                assert!(face.dot(edge.direction()).abs() < 1e-12);
+                assert!((edge.ends[0] - middle).dot(face) > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cylinder_has_two_rims_and_no_line_down_its_side() {
+        let mesh = meshed(&rod());
+        assert!(mesh.edges.is_empty());
+        let rims: HashSet<_> = mesh.outline.iter().map(|vertex| vertex.edge).collect();
+        assert_eq!(rims.len(), 2);
+        for [from, to] in mesh.outline.as_chunks::<2>().0 {
+            assert_eq!(from.edge, to.edge);
+            assert_eq!(from.position.z, to.position.z);
+            // Short enough to look round.
+            assert!(from.position.distance(to.position) < 1.1);
+        }
+    }
+
+    #[test]
+    fn the_outline_has_every_sharp_edge_and_no_smooth_ones() {
+        let edges_in = |shape: &Shape| {
+            let edges: HashSet<_> = meshed(shape).outline.iter().map(|end| end.edge).collect();
+            edges.len()
+        };
+        assert_eq!(edges_in(&cube(20.0)), 12);
+        // Where the parts meet counts as well: three edges on either side and two on top.
+        assert_eq!(edges_in(&joined()), 28 + 8);
+        let cube = cube(20.0);
+        let edge = cube.edges_where(|middle| middle.x == 20.0 && middle.y == 20.0);
+        let rounded = cube.fillet(&edge, 4.0).expect("a small radius");
+        // One upright gives way to an arc at either end. The sides run smoothly into the round.
+        assert_eq!(edges_in(&rounded), 11 + 2);
+    }
+}

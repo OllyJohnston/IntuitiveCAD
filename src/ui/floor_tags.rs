@@ -129,6 +129,47 @@ fn foot(
     Some(base.center_bottom())
 }
 
+/// The point of a body's base that is nearest on screen to `foot`, in pixels.
+fn nearest_of_base(
+    camera: &Camera,
+    viewport: DVec2,
+    contact: &FloorContact,
+    foot: DVec2,
+) -> Option<DVec3> {
+    let pixel_of = |point: DVec2| camera.pixel_of(point.extend(0.0), viewport);
+    let mut nearest = None;
+    let mut least = f64::INFINITY;
+    let mut consider = |point: DVec2, least: &mut f64| {
+        let distance = pixel_of(point).map_or(f64::INFINITY, |pixel| pixel.distance(foot));
+        if distance < *least {
+            *least = distance;
+            nearest = Some(point.extend(0.0));
+        }
+    };
+    for &[from, to] in &contact.outline {
+        // A curve has a great many short sides, most of them not worth a closer look.
+        let is_further = match [from, to].map(pixel_of) {
+            [Some(start), Some(end)] => distance_to_line(foot, [start, end]) >= least,
+            _ => false,
+        };
+        if !is_further {
+            for step in 0..=SAMPLES {
+                consider(from.lerp(to, step as f64 / SAMPLES as f64), &mut least);
+            }
+        }
+    }
+    for corner in &contact.corners {
+        consider(corner.truncate(), &mut least);
+    }
+    nearest
+}
+
+fn distance_to_line(point: DVec2, [from, to]: [DVec2; 2]) -> f64 {
+    let along = to - from;
+    let share = (point - from).dot(along) / along.length_squared().max(f64::EPSILON);
+    point.distance(from + along * share.clamp(0.0, 1.0))
+}
+
 /// Whether another body hides the part of a body's base that is nearest to `foot`, in pixels.
 fn is_covered(
     camera: &Camera,
@@ -138,19 +179,7 @@ fn is_covered(
     contact: &FloorContact,
     foot: DVec2,
 ) -> bool {
-    let along = |[from, to]: &[DVec2; 2]| {
-        let [from, to] = [*from, *to];
-        (0..=SAMPLES).map(move |step| from.lerp(to, step as f64 / SAMPLES as f64).extend(0.0))
-    };
-    let corners = contact.corners.iter().map(|corner| corner.with_z(0.0));
-    let nearest = contact
-        .outline
-        .iter()
-        .flat_map(along)
-        .chain(corners)
-        .filter_map(|point| Some((point, camera.pixel_of(point, viewport)?.distance(foot))))
-        .min_by(|(_, a), (_, b)| a.total_cmp(b));
-    let Some((spot, _)) = nearest else {
+    let Some(spot) = nearest_of_base(camera, viewport, contact, foot) else {
         return false;
     };
     let distance = camera.sight_to(spot).length();
@@ -536,6 +565,48 @@ mod tests {
                         assert_eq!(text, own, "from {bearing}°, {height}° up");
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearest_of_the_base_is_what_checking_all_of_it_would_find() {
+        // A ring of many short sides and a square of four long ones, partly behind the camera
+        // in the last view.
+        let ring = (0..200).map(|step| {
+            [step, step + 1].map(|step| {
+                let angle = f64::from(step) * std::f64::consts::TAU / 200.0;
+                DVec2::from_angle(angle) * 15.0
+            })
+        });
+        let corners = [[-40.0, -40.0], [40.0, -40.0], [40.0, 40.0], [-40.0, 40.0]];
+        let square = (0..4).map(|side| [corners[side], corners[(side + 1) % 4]].map(DVec2::from));
+        let contact = FloorContact {
+            standing: Standing::Touching,
+            outline: ring.chain(square).collect(),
+            corners: Vec::new(),
+            bounds: [DVec3::new(-40.0, -40.0, 0.0), DVec3::new(40.0, 40.0, 10.0)],
+        };
+        for eye in [
+            [200.0, -300.0, 200.0],
+            [90.0, 10.0, 15.0],
+            [0.0, -35.0, 8.0],
+        ] {
+            let camera = Camera::looking_at(DVec3::new(0.0, 10.0, 0.0), eye.into());
+            for step in 0..60 {
+                let foot = VIEWPORT * DVec2::new(f64::from(step % 8), f64::from(step % 7)) / 7.0;
+                let points = contact.outline.iter().flat_map(|[from, to]| {
+                    (0..=SAMPLES).map(|step| from.lerp(*to, step as f64 / SAMPLES as f64))
+                });
+                let distance = |point: DVec3| {
+                    let pixel = camera.pixel_of(point, VIEWPORT);
+                    pixel.map_or(f64::INFINITY, |pixel| pixel.distance(foot))
+                };
+                let expected = points
+                    .map(|point| distance(point.extend(0.0)))
+                    .fold(f64::INFINITY, f64::min);
+                let found = nearest_of_base(&camera, VIEWPORT, &contact, foot);
+                assert_eq!(found.map(distance), Some(expected), "{foot} from {eye:?}");
             }
         }
     }

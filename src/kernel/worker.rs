@@ -1,0 +1,254 @@
+//! Runs the kernel on a thread of its own.
+
+use std::io;
+use std::iter;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+
+use super::modeler::Modeler;
+use super::protocol::{KernelCommand, KernelResult};
+
+/// The app's end of the kernel. Dropping it stops the kernel after the command in hand,
+/// or once the last file already asked for has been saved.
+pub struct Kernel {
+    commands: Option<Sender<KernelCommand>>,
+    results: Receiver<KernelResult>,
+    closing: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Kernel {
+    /// Calls `wake` from the kernel's thread each time that a result is ready.
+    pub fn start(wake: impl Fn() + Send + 'static) -> io::Result<Self> {
+        let mut modeler = Modeler::default();
+        Self::run(move |command| modeler.execute(command), wake)
+    }
+
+    fn run(
+        mut execute: impl FnMut(KernelCommand) -> KernelResult + Send + 'static,
+        wake: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        let (commands, inbox) = unbounded::<KernelCommand>();
+        let (outbox, results) = unbounded();
+        let closing = Arc::new(AtomicBool::new(false));
+        let is_closing = Arc::clone(&closing);
+        let thread = thread::Builder::new()
+            .name("kernel".into())
+            .spawn(move || {
+                let mut carry_out = |command: KernelCommand| {
+                    let result = carry_out(&mut execute, command);
+                    if outbox.send(result).is_ok() {
+                        wake();
+                    }
+                };
+                for command in &inbox {
+                    if is_closing.load(Ordering::Acquire) {
+                        let rest = iter::once(command).chain(&inbox).collect();
+                        still_wanted(rest).into_iter().for_each(carry_out);
+                        return;
+                    }
+                    carry_out(command);
+                }
+            })?;
+        Ok(Self {
+            commands: Some(commands),
+            results,
+            closing,
+            thread: Some(thread),
+        })
+    }
+
+    /// Queues a command and returns at once.
+    pub fn send(&self, command: KernelCommand) {
+        let name = command.name();
+        let sent = self.commands.as_ref().map(|queue| queue.send(command));
+        if !matches!(sent, Some(Ok(()))) {
+            log::error!(command = name; "Kernel is not running");
+        }
+    }
+
+    /// The results that are ready, without waiting for more.
+    pub fn results(&self) -> impl Iterator<Item = KernelResult> {
+        self.results.try_iter()
+    }
+}
+
+/// Carries out a command, and reports a crash like any other failure.
+fn carry_out(
+    execute: &mut impl FnMut(KernelCommand) -> KernelResult,
+    command: KernelCommand,
+) -> KernelResult {
+    let name = command.name();
+    let started = Instant::now();
+    // A command replaces a body only once all has gone well, so one that crashes leaves nothing
+    // half done.
+    let result = catch_unwind(AssertUnwindSafe(|| execute(command)));
+    let took = started.elapsed();
+    log::debug!(command = name, took:?; "Kernel command finished");
+    result.unwrap_or_else(|_| KernelResult::KernelError {
+        command: name,
+        message: "The shape could not be worked out.".into(),
+    })
+}
+
+/// What is left to do when the app closes: only what a file is waiting for.
+fn still_wanted(mut commands: Vec<KernelCommand>) -> Vec<KernelCommand> {
+    let last_file = commands.iter().rposition(KernelCommand::saves_a_file);
+    commands.truncate(last_file.map_or(0, |index| index + 1));
+    commands
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+        self.commands = None;
+        if self
+            .thread
+            .take()
+            .is_some_and(|thread| thread.join().is_err())
+        {
+            log::error!("Kernel thread crashed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use crossbeam_channel::bounded;
+    use glam::{DVec3, Vec3};
+
+    use super::super::protocol::BodyId;
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    fn block(body: u32, size: f64) -> KernelCommand {
+        KernelCommand::CreateBox {
+            body: BodyId(body),
+            min: DVec3::ZERO,
+            size: DVec3::splat(size),
+            color: Vec3::ONE,
+        }
+    }
+
+    fn done(command: &KernelCommand) -> KernelResult {
+        KernelResult::ExportComplete {
+            path: command.name().into(),
+        }
+    }
+
+    #[test]
+    fn a_solid_made_in_the_background_wakes_the_app() {
+        let (wake, woken) = unbounded();
+        let kernel = Kernel::start(move || wake.send(()).expect("a listener")).expect("a thread");
+        kernel.send(block(1, 20.0));
+        woken.recv_timeout(PATIENCE).expect("woken");
+        let results: Vec<_> = kernel.results().collect();
+        assert!(matches!(
+            results[..],
+            [KernelResult::MeshUpdate {
+                body: BodyId(1),
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn slow_work_never_holds_up_the_app() {
+        let (release, held) = bounded::<()>(0);
+        let (wake, woken) = unbounded();
+        let slow = move |command: KernelCommand| {
+            held.recv().expect("released");
+            done(&command)
+        };
+        let kernel =
+            Kernel::run(slow, move || wake.send(()).expect("a listener")).expect("a thread");
+        // Nothing is released until all has been asked for, so this ends only if it never waits.
+        for body in 0..1000 {
+            kernel.send(block(body, 20.0));
+            assert_eq!(kernel.results().count(), 0);
+        }
+        for _ in 0..1000 {
+            release.send(()).expect("still working");
+            woken.recv_timeout(PATIENCE).expect("woken");
+        }
+        assert_eq!(kernel.results().count(), 1000);
+    }
+
+    #[test]
+    fn a_command_that_crashes_is_reported_and_the_next_one_still_works() {
+        let (wake, woken) = unbounded();
+        let mut has_crashed = false;
+        let fragile = move |command: KernelCommand| {
+            if !std::mem::replace(&mut has_crashed, true) {
+                panic!("a mistake in the library");
+            }
+            done(&command)
+        };
+        let kernel =
+            Kernel::run(fragile, move || wake.send(()).expect("a listener")).expect("a thread");
+        kernel.send(block(1, 20.0));
+        kernel.send(block(2, 20.0));
+        for _ in 0..2 {
+            woken.recv_timeout(PATIENCE).expect("woken");
+        }
+        let results: Vec<_> = kernel.results().collect();
+        assert!(matches!(
+            results[..],
+            [
+                KernelResult::KernelError {
+                    command: "CreateBox",
+                    ..
+                },
+                KernelResult::ExportComplete { .. },
+            ]
+        ));
+    }
+
+    /// Closes the app while the first of some commands is being worked on, and lists what was done.
+    fn done_after_closing(commands: Vec<KernelCommand>) -> Vec<&'static str> {
+        let (start, started) = unbounded();
+        let (release, held) = unbounded::<()>();
+        let (finish, finished) = unbounded();
+        let work = move |command: KernelCommand| {
+            start.send(()).expect("a listener");
+            // Fails at once when released.
+            let _ = held.recv();
+            finish.send(command.name()).expect("a listener");
+            done(&command)
+        };
+        let kernel = Kernel::run(work, || ()).expect("a thread");
+        for command in commands {
+            kernel.send(command);
+        }
+        started.recv_timeout(PATIENCE).expect("started");
+        kernel.closing.store(true, Ordering::Release);
+        drop(release);
+        drop(kernel);
+        finished.try_iter().collect()
+    }
+
+    #[test]
+    fn closing_the_app_does_not_wait_for_work_that_nobody_will_see() {
+        let commands = (0..50).map(|body| block(body, 20.0)).collect();
+        assert_eq!(done_after_closing(commands), ["CreateBox"]);
+    }
+
+    #[test]
+    fn closing_the_app_still_saves_the_files_asked_for() {
+        let export = KernelCommand::ExportStl {
+            bodies: vec![BodyId(1)],
+            path: "part.stl".into(),
+        };
+        let commands = vec![block(0, 20.0), block(1, 20.0), export, block(2, 20.0)];
+        let expected = ["CreateBox", "CreateBox", "ExportStl"];
+        assert_eq!(done_after_closing(commands), expected);
+    }
+}

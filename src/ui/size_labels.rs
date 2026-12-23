@@ -736,13 +736,10 @@ mod tests {
                 assert_eq!(words, ["20 mm", "50 mm", "50 mm", "80 mm", "80 mm"]);
                 for length in ["50 mm", "80 mm"] {
                     let is_at = |level: f32| {
-                        let edges = body(BLOCK).edges.into_iter();
-                        let at_level = Mesh {
-                            edges: edges
-                                .filter(|edge| edge.ends.iter().all(|end| end.z == level.into()))
-                                .collect(),
-                            ..Mesh::default()
-                        };
+                        let mut at_level = body(BLOCK);
+                        at_level
+                            .edges
+                            .retain(|edge| edge.ends.iter().all(|end| end.z == level.into()));
                         let mut lines = shown.lines.iter().filter(|(text, _)| text == length);
                         lines.any(|(text, line)| is_true_of(&camera, &at_level, text, *line))
                     };
