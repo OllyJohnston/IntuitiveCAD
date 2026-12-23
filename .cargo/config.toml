@@ -1,0 +1,4 @@
+# Link the C runtime statically so the release build is one standalone .exe.
+# cadrum's build script also reads this flag to pick its matching static-CRT OCCT archive.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

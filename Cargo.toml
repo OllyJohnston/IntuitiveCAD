@@ -1,0 +1,31 @@
+[package]
+name = "intuitive-cad"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Native Windows B-Rep CAD with direct manipulation"
+license-file = "LICENSE"
+repository = "https://github.com/OllyJohnston/IntuitiveCAD"
+publish = false
+
+[[bin]]
+name = "IntuitiveCAD"
+path = "src/main.rs"
+
+[dependencies]
+winit = "0.30.13"
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38.1", default-features = false }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+glam = { version = "0.34.4", features = ["bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+log = { version = "0.4", features = ["kv"] }
+env_logger = { version = "0.11", default-features = false, features = ["kv"] }
+rfd = { version = "0.18", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
