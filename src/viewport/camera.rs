@@ -16,6 +16,8 @@ const ORTHOGRAPHIC_REACH: f64 = 100_000.0;
 const DISTANCE_LIMITS: (f64, f64) = (1.0, 100_000.0);
 /// How close to the floor the camera may come while it is above it.
 const FLOOR_CLEARANCE: f64 = 1.0;
+/// How steeply the camera looks down, at least, after being brought up from below the floor.
+const SURFACING_PITCH: f64 = -20.0_f64.to_radians();
 /// How quickly the camera rises back above the floor, as a rate per second.
 const RISE_RATE: f64 = 12.0;
 /// Within this of the clearance the last of a rise is taken in one step.
@@ -134,8 +136,9 @@ pub struct Camera {
     projection: Projection,
     /// 0 when fully orthographic, 1 when fully perspective, between while changing.
     projection_progress: f64,
-    /// Set by the Bottom view, the one way to pass beneath the floor.
-    beneath_floor: bool,
+    floor_locked: bool,
+    /// Set by the Bottom view, the one way to pass beneath a locked floor.
+    allowed_beneath: bool,
 }
 
 impl Default for Camera {
@@ -159,7 +162,8 @@ impl Camera {
             glide: None,
             projection: Projection::Perspective,
             projection_progress: 1.0,
-            beneath_floor: false,
+            floor_locked: false,
+            allowed_beneath: false,
         }
     }
 
@@ -327,7 +331,42 @@ impl Camera {
                 progress: 0.0,
             });
         }
-        self.beneath_floor = view == StandardView::Bottom;
+        self.allowed_beneath = view == StandardView::Bottom;
+    }
+
+    pub fn is_floor_locked(&self) -> bool {
+        self.floor_locked
+    }
+
+    /// Keeps the camera above the floor from now on, or lets it pass through.
+    ///
+    /// Locking from beneath swings up around the pivot, so the model stays in view.
+    pub fn lock_floor(&mut self, locked: bool) {
+        self.floor_locked = locked;
+        // An orthographic view from below was asked for by name, so it may stay.
+        self.allowed_beneath =
+            self.projection == Projection::Orthographic && self.heading.pitch > 0.0;
+        if self.respects_floor() && self.eye().z < FLOOR_CLEARANCE {
+            let highest_pitch = ((self.pivot.z - FLOOR_CLEARANCE) / self.distance)
+                .clamp(-1.0, 1.0)
+                .asin();
+            self.turn = Some(Turn {
+                from: self.heading,
+                to: Heading {
+                    yaw: self.heading.yaw,
+                    pitch: highest_pitch.min(SURFACING_PITCH),
+                },
+                progress: 0.0,
+            });
+        }
+    }
+
+    /// Whether the floor is being seen from its underside.
+    pub fn is_beneath_floor(&self) -> bool {
+        match self.projection {
+            Projection::Perspective => self.eye().z < 0.0,
+            Projection::Orthographic => self.heading.pitch > 0.0,
+        }
     }
 
     /// Whether the camera is animating and needs [`Self::advance`] each frame.
@@ -413,7 +452,7 @@ impl Camera {
 
     /// An orthographic view has no viewpoint that could pass through the floor.
     fn respects_floor(&self) -> bool {
-        self.projection == Projection::Perspective && !self.beneath_floor
+        self.floor_locked && self.projection == Projection::Perspective && !self.allowed_beneath
     }
 
     /// How low the next move may take the eye. A camera already lower is not forced up at once.
@@ -428,7 +467,7 @@ impl Camera {
     fn finish_move(&mut self, lowest_eye_height: f64) {
         self.pivot.z += (lowest_eye_height - self.eye().z).max(0.0);
         if self.projection == Projection::Perspective && self.eye().z >= FLOOR_CLEARANCE {
-            self.beneath_floor = false;
+            self.allowed_beneath = false;
         }
     }
 
@@ -469,6 +508,12 @@ mod tests {
             each_frame(camera);
         }
         panic!("the camera never settled");
+    }
+
+    fn locked() -> Camera {
+        let mut camera = Camera::default();
+        camera.lock_floor(true);
+        camera
     }
 
     fn showing(view: StandardView) -> Camera {
@@ -772,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn camera_above_the_floor_never_passes_through_it() {
+    fn locked_camera_never_passes_through_it() {
         let floor_point = DVec3::new(0.0, -30.0, 0.0);
         let moves: [fn(&mut Camera, DVec3); 5] = [
             |camera, _| camera.fly(DVec3::NEG_Z, true, Duration::from_millis(100)),
@@ -785,7 +830,7 @@ mod tests {
             },
         ];
         for (index, descend) in moves.into_iter().enumerate() {
-            let mut camera = Camera::default();
+            let mut camera = locked();
             for _ in 0..80 {
                 descend(&mut camera, floor_point);
                 let height = camera.eye().z;
@@ -798,7 +843,7 @@ mod tests {
     #[test]
     fn resting_on_the_floor_is_not_mistaken_for_movement() {
         for step in 0..500 {
-            let mut camera = Camera::default();
+            let mut camera = locked();
             camera.look(DVec2::new(f64::from(step) * 0.01, f64::from(step) * -0.001));
             camera.fly(DVec3::NEG_Z, true, Duration::from_secs(1));
             assert!(!camera.is_moving(), "still moving at step {step}");
@@ -819,8 +864,9 @@ mod tests {
     }
 
     #[test]
-    fn beneath_the_floor_you_can_look_around_and_come_back_up_once() {
+    fn bottom_view_goes_beneath_a_locked_floor_until_you_come_back_up() {
         let mut camera = showing(Bottom);
+        camera.lock_floor(true);
         camera.orbit(DVec3::ZERO, DVec2::new(30.0, -40.0), VIEWPORT);
         settle(&mut camera, |_| {});
         assert!(camera.eye().z < 0.0, "pushed up to {}", camera.eye().z);
@@ -836,8 +882,9 @@ mod tests {
     }
 
     #[test]
-    fn leaving_a_side_view_panned_below_the_floor_rises_smoothly_above_it() {
+    fn leaving_a_side_view_panned_below_a_locked_floor_rises_smoothly_above_it() {
         let mut camera = showing(Front);
+        camera.lock_floor(true);
         camera.pan(DVec3::ZERO, DVec2::new(0.0, -600.0), VIEWPORT);
         assert!(camera.eye().z < -10.0, "{}", camera.eye().z);
         camera.show(Front);
@@ -849,5 +896,68 @@ mod tests {
             previous = height;
         });
         assert!(camera.eye().z >= FLOOR_CLEARANCE - 1e-9);
+    }
+
+    /// Orbited well below the floor, which starts unlocked.
+    fn from_below() -> Camera {
+        let mut camera = Camera::default();
+        camera.orbit(DVec3::ZERO, DVec2::new(0.0, -300.0), VIEWPORT);
+        camera
+    }
+
+    #[test]
+    fn unlocked_camera_passes_freely_below_the_floor_and_back() {
+        assert!(!Camera::default().is_floor_locked());
+        assert!(!Camera::default().is_beneath_floor());
+        let mut camera = from_below();
+        assert!(camera.eye().z < -50.0, "{}", camera.eye().z);
+        assert!(camera.is_beneath_floor());
+        assert!(!camera.is_moving(), "nothing pushes it back");
+        camera.orbit(DVec3::ZERO, DVec2::new(0.0, 300.0), VIEWPORT);
+        assert!(!camera.is_beneath_floor());
+    }
+
+    #[test]
+    fn locking_from_below_swings_above_with_the_model_still_in_view() {
+        let mut camera = from_below();
+        let pivot = camera.pivot;
+        camera.lock_floor(true);
+        let mut previous = camera.eye();
+        settle(&mut camera, |camera| {
+            let eye = camera.eye();
+            assert!(eye.distance(previous) < 60.0, "{previous} to {eye}");
+            previous = eye;
+        });
+        assert!(camera.eye().z >= FLOOR_CLEARANCE - 1e-9);
+        assert!(!camera.is_beneath_floor());
+        assert!(camera.pivot.abs_diff_eq(pivot, 1e-9), "{}", camera.pivot);
+        assert!(camera.heading.pitch < -0.1, "looks down on the model");
+    }
+
+    #[test]
+    fn locking_from_above_changes_nothing_you_can_see() {
+        let mut camera = Camera::default();
+        let eye = camera.eye();
+        camera.lock_floor(true);
+        assert!(camera.is_floor_locked());
+        assert!(!camera.is_moving());
+        assert_eq!(camera.eye(), eye);
+    }
+
+    #[test]
+    fn locking_keeps_a_bottom_view_that_was_asked_for() {
+        let mut camera = showing(Bottom);
+        camera.lock_floor(true);
+        assert!(!camera.is_moving());
+        assert!(camera.is_beneath_floor());
+    }
+
+    #[test]
+    fn side_views_are_not_beneath_the_floor() {
+        for view in [Top, Front, Back, Left, Right] {
+            let mut camera = showing(view);
+            camera.pan(DVec3::ZERO, DVec2::new(0.0, -600.0), VIEWPORT);
+            assert!(!camera.is_beneath_floor(), "{view:?}");
+        }
     }
 }

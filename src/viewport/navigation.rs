@@ -16,6 +16,7 @@ const PIXELS_PER_LINE: f64 = 40.0;
 const LOOK_RADIANS_PER_COUNT: f64 = 0.0015;
 /// How far the pointer must travel, in pixels, before a press counts as a drag and not a click.
 const DRAG_THRESHOLD: f64 = 4.0;
+const FLOOR_LOCK_KEY: KeyCode = KeyCode::KeyG;
 /// A stalled frame must not become a leap across the scene.
 const LONGEST_STEP: Duration = Duration::from_millis(100);
 
@@ -69,6 +70,13 @@ impl Navigator {
     /// The pointer's position in pixels from the top left of the viewport.
     pub fn cursor(&self) -> DVec2 {
         self.cursor
+    }
+
+    /// Keeps the camera above the floor, or lets it pass through.
+    pub fn lock_floor(&mut self, locked: bool, bodies: &[Mesh]) {
+        // Coming up from below turns about the model rather than wherever the pivot was left.
+        self.camera.focus_on(self.view_center(bodies));
+        self.camera.lock_floor(locked);
     }
 
     pub fn set_viewport(&mut self, viewport: DVec2) {
@@ -242,6 +250,10 @@ impl Navigator {
             return false;
         }
         self.held_keys.insert(key);
+        if key == FLOOR_LOCK_KEY {
+            self.lock_floor(!self.camera.is_floor_locked(), bodies);
+            return true;
+        }
         match standard_view(key) {
             Some(view) if self.drag.is_none() => {
                 self.camera.center_on(self.view_center(bodies));
@@ -813,5 +825,33 @@ mod tests {
         rig.scroll(-3.0, IN_VIEWPORT);
         assert!((rig.eye().distance(ahead) - distance).abs() < 1e-6);
         assert!(rig.navigator.is_looking());
+    }
+
+    #[test]
+    fn g_toggles_the_floor_lock_unless_it_is_a_shortcut() {
+        let mut rig = Rig::new();
+        assert!(rig.key(KeyCode::KeyG));
+        assert!(rig.navigator.camera.is_floor_locked());
+        rig.hold(ModifiersState::CONTROL);
+        rig.key(KeyCode::KeyG);
+        assert!(rig.navigator.camera.is_floor_locked());
+        rig.hold(ModifiersState::empty());
+        rig.key(KeyCode::KeyG);
+        assert!(!rig.navigator.camera.is_floor_locked());
+    }
+
+    #[test]
+    fn locking_the_floor_from_below_brings_the_body_back_into_view() {
+        let mut rig = Rig::new();
+        rig.move_to(640.0, 420.0);
+        rig.press(MouseButton::Left);
+        rig.move_to(640.0, 150.0);
+        rig.release(MouseButton::Left);
+        assert!(rig.eye().z < 0.0);
+        rig.navigator.lock_floor(true, &rig.bodies);
+        rig.frames(120);
+        assert!(rig.eye().z > 0.0);
+        let shown = rig.pixel(BODY_CENTER);
+        assert!(shown.distance(VIEWPORT / 2.0) < 250.0, "{shown}");
     }
 }

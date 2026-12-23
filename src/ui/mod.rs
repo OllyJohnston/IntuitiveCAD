@@ -1,7 +1,7 @@
 //! Immediate-mode panels drawn over the viewport.
 
 pub mod painter;
-pub mod stats_panel;
+pub mod view_panel;
 
 /// Whether a press or scroll at `position`, in points, belongs to a panel rather than the viewport.
 ///
@@ -24,11 +24,15 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
 mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
 
-    use super::stats_panel::StatsPanel;
+    use super::view_panel::{FloorView, ViewPanel};
     use super::*;
 
     const ON_PANEL: Pos2 = Pos2::new(60.0, 40.0);
     const ON_VIEWPORT: Pos2 = Pos2::new(600.0, 400.0);
+
+    fn show_panel(ctx: &egui::Context) {
+        ViewPanel::default().show(ctx, None, FloorView::default());
+    }
 
     /// A context whose last drawn frame saw the pointer at `seen`, perhaps with a button down.
     fn context(seen: Pos2, pressed: bool) -> egui::Context {
@@ -49,9 +53,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            ctx.run_pass(input, |ctx| StatsPanel::default().show(ctx, None))
-                .textures_delta
-                .clear();
+            ctx.run_pass(input, show_panel).textures_delta.clear();
         }
         ctx
     }
@@ -95,7 +97,7 @@ mod tests {
     #[test]
     fn using_the_checkbox_leaves_view_keys_with_the_viewport() {
         let ctx = egui::Context::default();
-        let mut panel = StatsPanel::default();
+        let mut floor = FloorView::default();
         for events in [
             vec![],
             vec![Event::PointerMoved(ON_CHECKBOX)],
@@ -103,9 +105,11 @@ mod tests {
             vec![click(false)],
             vec![],
         ] {
-            run(&ctx, events, |ctx| panel.show(ctx, None));
+            run(&ctx, events, |ctx| {
+                floor.locked = ViewPanel::default().show(ctx, None, floor);
+            });
         }
-        assert!(panel.show_stats, "the click missed the checkbox");
+        assert!(floor.locked, "the click missed the checkbox");
         assert!(!owns_keyboard(&ctx));
     }
 
@@ -120,7 +124,7 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         for events in [vec![], vec![tab], vec![]] {
-            run(&ctx, events, |ctx| StatsPanel::default().show(ctx, None));
+            run(&ctx, events, show_panel);
         }
         assert!(ctx.memory(|memory| memory.focused()).is_some());
         assert!(!owns_keyboard(&ctx));

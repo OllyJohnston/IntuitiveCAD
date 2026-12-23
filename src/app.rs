@@ -15,7 +15,7 @@ use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::ui;
 use crate::ui::painter::EguiPainter;
-use crate::ui::stats_panel::StatsPanel;
+use crate::ui::view_panel::{FloorView, ViewPanel};
 use crate::viewport::camera::Camera;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::Navigator;
@@ -130,7 +130,7 @@ struct Session {
     pointer_locked: bool,
     egui: egui_winit::State,
     painter: EguiPainter,
-    panel: StatsPanel,
+    panel: ViewPanel,
     stats: FrameStats,
     /// When the process started, until the first frame has been presented.
     awaiting_first_frame: Option<Instant>,
@@ -179,7 +179,7 @@ impl Session {
             navigator: Navigator::new(Camera::default(), size.as_dvec2()),
             pointer_locked: false,
             painter: EguiPainter::new(&gpu.device, surface.overlay_format()),
-            panel: StatsPanel { show_stats },
+            panel: ViewPanel { show_stats },
             stats: FrameStats::new(STATS_WINDOW_FRAMES),
             awaiting_first_frame: Some(started),
             last_frame: None,
@@ -261,7 +261,18 @@ impl Session {
         let input = self.egui.take_egui_input(&self.window);
         let ctx = self.egui.egui_ctx().clone();
         let summary = self.stats.summary();
-        let mut output = ctx.run_pass(input, |ctx| self.panel.show(ctx, summary));
+        let camera = self.navigator.camera();
+        let floor = FloorView {
+            locked: camera.is_floor_locked(),
+            beneath: camera.is_beneath_floor(),
+        };
+        let mut lock_floor = floor.locked;
+        let mut output = ctx.run_pass(input, |ctx| {
+            lock_floor = self.panel.show(ctx, summary, floor);
+        });
+        if lock_floor != floor.locked {
+            self.navigator.lock_floor(lock_floor, &self.bodies);
+        }
         if self.navigator.is_looking() {
             output.platform_output.cursor_icon = egui::CursorIcon::None;
         }
