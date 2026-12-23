@@ -12,6 +12,7 @@ use crate::viewport::camera::Camera;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::guides::EDGE_COLOR;
 use crate::viewport::sheet::Sheet;
+use crate::workspace::Workspace;
 
 const TEXT_SIZE: f32 = 12.0;
 /// Between the edge and its numbers.
@@ -44,7 +45,7 @@ pub fn show(
     let mut taken = taken.to_vec();
     for (along, across) in [(u, v), (v, u)] {
         let edge = Edge::nearest(camera, viewport, sheet, along, across);
-        for number in edge.numbers(&painter, sheet.workspace.unit) {
+        for number in edge.numbers(&painter, &sheet.workspace) {
             let is_clear = !taken.iter().any(|other| other.intersects(number.rect));
             let is_covered = || {
                 let rect = number.rect;
@@ -95,7 +96,7 @@ impl<'a> Edge<'a> {
     }
 
     /// Every number in view, as close together as can be read.
-    fn numbers(&self, painter: &Painter, unit: LengthUnit) -> Vec<Number> {
+    fn numbers(&self, painter: &Painter, workspace: &Workspace) -> Vec<Number> {
         let Some([start, end]) = self.camera.visible_span(self.ends, self.viewport) else {
             return Vec::new();
         };
@@ -109,7 +110,11 @@ impl<'a> Edge<'a> {
         };
         let most = f64::from(length / painter.pixels_per_point() / SPACING);
         let [from, to] = [from, to].map(|end| end[self.along as usize]);
-        unit.number_steps()
+        let unit = workspace.unit;
+        workspace
+            .grid
+            .number_steps(unit)
+            .into_iter()
             .filter(|step| (to - from) / step <= most)
             .map(|step| {
                 // A whisker of slack keeps the number at the very end of the edge.
@@ -162,11 +167,11 @@ mod tests {
     use glam::Vec3;
 
     use super::*;
+    use crate::grid::Grid;
     use crate::viewport::axes::WorkPlane;
     use crate::viewport::camera::StandardView;
     use crate::viewport::guides::visible_plane;
     use crate::viewport::mesh::Mesh;
-    use crate::workspace::Workspace;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
 
@@ -174,7 +179,7 @@ mod tests {
         Workspace {
             size: DVec2::new(x, y),
             unit,
-            keep_proportions: false,
+            ..Default::default()
         }
     }
 
@@ -278,6 +283,20 @@ mod tests {
         assert!(shows(LengthUnit::Metre, "-2"));
         assert!(shows(LengthUnit::Centimetre, "-200"));
         assert!(shows(LengthUnit::Inch, "-60"));
+    }
+
+    #[test]
+    fn numbers_count_in_squares_of_the_size_chosen() {
+        let camera = view(StandardView::Top, 400.0);
+        let workspace = Workspace {
+            grid: Grid::Own(35.0),
+            ..sheet(200.0, 200.0, LengthUnit::Millimetre)
+        };
+        let shown = numbers(&camera, &workspace, 1.0);
+        assert!(shown.len() >= 6, "{shown:?}");
+        for (text, _) in shown {
+            assert_eq!(text.parse::<i32>().expect("a number") % 35, 0, "{text}");
+        }
     }
 
     #[test]

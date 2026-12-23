@@ -1,4 +1,4 @@
-// A sheet of grid lines whose spacing follows the zoom.
+// A sheet of grid lines, each size of square fading out as it becomes too small to see.
 
 struct Plane {
     @location(0) clip_x: vec4<f32>,
@@ -41,7 +41,7 @@ fn vs_main(@builtin(vertex_index) index: u32, plane: Plane) -> Fragment {
     return out;
 }
 
-/// Lines closer together than this many pixels vanish; those this far apart are at full strength.
+/// Lines closer together than this many pixels, which `guides.rs` has too, vanish; those this far apart are at full strength.
 const HIDDEN_GAP: f32 = 7.0;
 const FULL_GAP: f32 = 300.0;
 const LINE_STRENGTH: f32 = 0.8;

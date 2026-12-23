@@ -15,6 +15,8 @@ use super::sheet::Sheet;
 
 /// How many pixels apart lines must be to be easy to see.
 const EASY_GAP: f64 = 12.0;
+/// Lines closer together than this many pixels are not drawn, as `grid.wgsl` has it too.
+const HIDDEN_GAP: f64 = 7.0;
 /// The grid fades out at this many times the camera's distance, and never nearer than this in mm:
 /// single precision cannot place lines much further away than that.
 const FADE_DISTANCES: f64 = 200.0;
@@ -160,21 +162,38 @@ pub fn visible_plane(camera: &Camera) -> WorkPlane {
     }
 }
 
-/// The size in millimetres of the smallest grid squares that are easy to see mid-view.
-pub fn visible_spacing(camera: &Camera, viewport: DVec2, sheet: Sheet) -> f64 {
-    let unit = sheet.workspace.unit;
+/// The grid squares to be seen mid-view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Squares {
+    /// In millimetres.
+    pub size: f64,
+    /// Whether they are too small on screen for their lines to be drawn.
+    pub are_hidden: bool,
+}
+
+/// The squares of the size chosen, or else the smallest that are easy to see.
+pub fn visible_squares(camera: &Camera, viewport: DVec2, sheet: Sheet) -> Squares {
+    let Workspace { unit, grid, .. } = sheet.workspace;
     let distance = match camera.projection() {
         Projection::Orthographic => camera.distance(),
         // The plane in the middle of the view, unless it is too nearly edge-on there to judge by.
         Projection::Perspective => plane_under(camera.ray(viewport / 2.0, viewport), sheet.plane)
             .map_or(camera.distance(), |middle| middle.distance(camera.eye())),
     };
-    let easy_to_see = EASY_GAP * distance * millimetres_per_pixel_at_unit_depth(viewport);
-    let spacings = unit.grid_spacings();
-    spacings
+    let pixel = distance * millimetres_per_pixel_at_unit_depth(viewport);
+    if let Some(size) = grid.millimetres(unit) {
+        let are_hidden = size < HIDDEN_GAP * pixel;
+        return Squares { size, are_hidden };
+    }
+    let spacings = grid.spacings(unit);
+    let size = spacings
         .into_iter()
-        .find(|&spacing| spacing >= easy_to_see)
-        .unwrap_or(spacings[spacings.len() - 1])
+        .find(|&spacing| spacing >= EASY_GAP * pixel)
+        .unwrap_or(spacings[spacings.len() - 1]);
+    Squares {
+        size,
+        are_hidden: false,
+    }
 }
 
 /// How strongly to show each plane: only the locked one, if there is one. Otherwise side planes
@@ -224,7 +243,7 @@ fn grid_plane(
         center.extend(1.0),
     );
     // Every spacing divides the coarsest, so whole ones can be taken off without moving a line.
-    let spacings = workspace.unit.grid_spacings();
+    let spacings = workspace.grid.spacings(workspace.unit);
     let coarsest = spacings[spacings.len() - 1];
     let nearest_multiple = (coordinates / coarsest).round() * coarsest;
     GridPlane {
@@ -397,6 +416,7 @@ mod tests {
     use super::super::mesh::Mesh;
     use super::super::renderer::test_support::{Image, render};
     use super::*;
+    use crate::grid::Grid;
     use crate::units::LengthUnit;
 
     const VIEWPORT: DVec2 = DVec2::new(512.0, 320.0);
@@ -420,6 +440,10 @@ mod tests {
             workspace: Workspace { unit, ..endless() },
             plane: WorkPlane::XY,
         }
+    }
+
+    fn spacing_seen(camera: &Camera, viewport: DVec2, sheet: Sheet) -> f64 {
+        visible_squares(camera, viewport, sheet).size
     }
 
     fn draw(camera: &Camera, bodies: &[Mesh]) -> Image {
@@ -560,6 +584,67 @@ mod tests {
     }
 
     #[test]
+    fn squares_of_the_size_chosen_stay_that_size_at_any_zoom() {
+        let workspace = Workspace {
+            grid: Grid::Own(25.0),
+            ..endless()
+        };
+        // About 6, 3 and 1 pixels per mm, near the origin and far from it.
+        for (distance, middle) in [(60.0, 0.0), (120.0, 0.0), (400.0, 0.0), (120.0, 40_000.0)] {
+            let mut camera =
+                Camera::looking_at(DVec3::X * middle, DVec3::new(middle, -distance, 0.0));
+            camera.show(Top);
+            camera.advance(Duration::from_secs(1));
+            let image = draw_on(workspace, &camera, &[]);
+            let strength = |x| {
+                let point = DVec3::new(middle + x, 13.0, 0.0);
+                image.contrast(at(&image, &camera, point))
+            };
+            let gap = strength(12.0);
+            assert!(strength(25.0) > gap + 10, "{distance}: no line at 25");
+            // Where lines would be if they followed the zoom.
+            for x in [5.0, 10.0, 20.0, 30.0] {
+                assert!(strength(x) <= gap + 1, "{distance}: a line at {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_tenth_line_is_brighter() {
+        let workspace = Workspace {
+            grid: Grid::Own(25.0),
+            ..endless()
+        };
+        let camera = view(Top, 800.0);
+        let image = draw_on(workspace, &camera, &[]);
+        let strength = |x| image.contrast(at(&image, &camera, DVec3::new(x, 60.0, 0.0)));
+        for x in [-250.0, 250.0] {
+            assert!(strength(x) > strength(x + 25.0) + 10, "{x}");
+        }
+    }
+
+    #[test]
+    fn squares_too_small_to_draw_are_said_to_be_hidden() {
+        let squares = |grid, distance| {
+            let mut sheet = floor_in(LengthUnit::Millimetre);
+            sheet.workspace.grid = grid;
+            visible_squares(&view(Top, distance), VIEWPORT, sheet)
+        };
+        for distance in [30.0, 120.0, 600.0, 3_000.0] {
+            let camera = view(Top, distance);
+            let pixels = pixel_of(&camera, DVec3::X * 5.0).distance(pixel_of(&camera, DVec3::ZERO));
+            let expected = Squares {
+                size: 5.0,
+                are_hidden: pixels < 7.0,
+            };
+            assert_eq!(squares(Grid::Preset(1), distance), expected);
+            assert!(!squares(Grid::FollowsZoom, distance).are_hidden);
+        }
+        assert!(squares(Grid::Preset(1), 3_000.0).are_hidden);
+        assert!(squares(Grid::Own(10_000.0), 1e6).are_hidden);
+    }
+
+    #[test]
     fn nothing_is_drawn_beyond_the_edge_of_the_sheet() {
         let workspace = sheet(200.0, 120.0);
         let angled = |z| Camera::looking_at(DVec3::ZERO, DVec3::new(150.0, -260.0, z));
@@ -677,7 +762,7 @@ mod tests {
                 view(Top, distance),
                 Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -0.6, 0.8) * distance),
             ] {
-                let spacing = visible_spacing(&camera, VIEWPORT, floor_in(unit));
+                let spacing = spacing_seen(&camera, VIEWPORT, floor_in(unit));
                 let gap = |size: f64| {
                     pixel_of(&camera, DVec3::X * size / 2.0)
                         .distance(pixel_of(&camera, DVec3::X * size / -2.0))
@@ -700,11 +785,11 @@ mod tests {
     fn stated_spacing_follows_the_floor_while_flying() {
         let unit = LengthUnit::default();
         let mut camera = Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -60.0, 80.0));
-        let before = visible_spacing(&camera, VIEWPORT, floor_in(unit));
+        let before = spacing_seen(&camera, VIEWPORT, floor_in(unit));
         for _ in 0..100 {
             camera.fly(DVec3::Z, true, Duration::from_millis(100));
         }
-        assert!(visible_spacing(&camera, VIEWPORT, floor_in(unit)) > before);
+        assert!(spacing_seen(&camera, VIEWPORT, floor_in(unit)) > before);
     }
 
     #[test]
@@ -995,7 +1080,7 @@ mod tests {
                 workspace: endless(),
                 plane,
             };
-            visible_spacing(&camera, VIEWPORT, sheet)
+            spacing_seen(&camera, VIEWPORT, sheet)
         };
         assert_eq!(spacing(WorkPlane::XZ), 5.0);
         assert!(spacing(WorkPlane::XY) > 100.0);

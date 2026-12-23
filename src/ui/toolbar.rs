@@ -1,13 +1,13 @@
 //! Toolbar along the bottom, for the tools and switches used while working.
 
 use egui::{
-    Align2, Atom, Button, CornerRadius, DragValue, Event, Key, Modifiers, Popup,
-    PopupCloseBehavior, Rect, RectAlign, Response, RichText, Sense, Ui, Vec2,
+    Align2, Atom, Button, CornerRadius, Event, Key, Modifiers, Popup, PopupCloseBehavior, Rect,
+    RectAlign, Response, RichText, Sense, Ui, Vec2,
 };
 
 use super::icons::{Accent, Icon};
 use super::tool_button::{self, Hint, Tool, icon_list, switch, text_list};
-use super::{BACKDROP, owns_keyboard};
+use super::{BACKDROP, length_box, owns_keyboard};
 use crate::snap::{STEP_LIMITS, Snap, Step};
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
@@ -22,8 +22,6 @@ const SPACING: f32 = 4.0;
 const DIVIDER_WIDTH: f32 = 5.0;
 const ROW_ICON_SIZE: f32 = 20.0;
 const PLANE_LIST_WIDTH: f32 = 170.0;
-/// How much of its own length a step changes by for each point dragged.
-const DRAG_RATE: f64 = 0.01;
 
 /// Everything that can be chosen on the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +212,7 @@ fn icon_space() -> Atom<'static> {
 
 fn step_rows(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
     let before = snap.step;
+    length_box::pad_rows(ui);
     for index in 0..unit.snap_steps().len() {
         let step = Step::Preset(index);
         let row = Button::selectable(snap.step == step, step.describe(unit));
@@ -223,39 +222,15 @@ fn step_rows(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
             ui.close();
         }
     }
-    ui.horizontal(|ui| {
-        let name = ui.label("Your own");
-        let number = own_step(ui, &mut snap.step, unit).labelled_by(name.id);
-        if number.lost_focus() {
-            ui.close();
-        }
-    });
+    let shown = snap.step.millimetres(unit);
+    let entered = length_box::show(ui, shown, STEP_LIMITS.1, unit);
+    let entered = entered.filter(|entered| entered.is_new);
+    if let Some(step) = entered.and_then(|entered| Step::typed(entered.length)) {
+        snap.step = step;
+    }
     if snap.step != before {
         snap.is_on = true;
     }
-}
-
-/// A number to type or drag for a step that is not in the list.
-fn own_step(ui: &mut Ui, step: &mut Step, unit: LengthUnit) -> egui::Response {
-    let scale = unit.millimetres();
-    let shown = step.millimetres(unit);
-    let number = DragValue::from_get_set(|entered| {
-        if let Some(entered) = entered {
-            // The number shown is rounded, so seeing it again does not mean a new step.
-            let is_new = unit.figure(entered * scale) != unit.figure(shown);
-            *step = Step::typed(entered * scale)
-                .filter(|_| is_new)
-                .unwrap_or(*step);
-        }
-        step.millimetres(unit) / scale
-    })
-    .speed(shown / scale * DRAG_RATE)
-    .range(0.0..=STEP_LIMITS.1 / scale)
-    .custom_formatter(|value, _| unit.figure(value * scale))
-    .suffix(format!(" {}", unit.symbol()))
-    // Until it is finished, 0.5 is still 0.
-    .update_while_editing(false);
-    ui.add(number)
 }
 
 /// Whether a key went down an odd number of times, not counting repeats from holding it, key

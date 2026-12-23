@@ -6,6 +6,7 @@ mod app;
 mod bodies;
 mod frame_stats;
 mod gpu;
+mod grid;
 mod kernel;
 mod opening_scene;
 mod redraw;

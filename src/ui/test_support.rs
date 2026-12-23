@@ -55,6 +55,29 @@ impl Screen {
             .expect("shown")
     }
 
+    /// Where some words are, and the smallest box drawn around them.
+    pub fn box_around(&self, words: &str) -> (Rect, Rect) {
+        let found = self.words.iter().find(|(shown, _)| shown == words);
+        let (_, text) = found.unwrap_or_else(|| panic!("no {words:?} in {:?}", self.words));
+        self.box_at(*text)
+    }
+
+    /// The same for the last such words to be drawn.
+    pub fn box_around_last(&self, words: &str) -> (Rect, Rect) {
+        let found = self.words.iter().rfind(|(shown, _)| shown == words);
+        let (_, text) = found.unwrap_or_else(|| panic!("no {words:?} in {:?}", self.words));
+        self.box_at(*text)
+    }
+
+    fn box_at(&self, text: Rect) -> (Rect, Rect) {
+        let boxes = self.shapes.iter().filter_map(|shape| match shape {
+            Shape::Rect(shape) if shape.rect.contains(text.center()) => Some(shape.rect),
+            _ => None,
+        });
+        let smallest = boxes.min_by(|a, b| a.area().total_cmp(&b.area()));
+        (text, smallest.expect("a box around the words"))
+    }
+
     /// Where a widget with an id of its own is.
     pub fn widget(&self, id: egui::Id) -> Rect {
         self.ctx.read_response(id).expect("shown").rect

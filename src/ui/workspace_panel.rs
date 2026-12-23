@@ -185,6 +185,7 @@ mod tests {
     use super::*;
     use crate::ui::test_support::{Screen, button};
     use crate::ui::{owns_keyboard, owns_pointer};
+    use crate::viewport::guides::Squares;
     use crate::viewport::mesh::Mesh;
 
     /// An open panel on a screen of its own, worked by finding the words on it.
@@ -218,6 +219,7 @@ mod tests {
                 size: DVec2::new(x, y),
                 unit,
                 keep_proportions,
+                ..Default::default()
             })
         }
 
@@ -526,14 +528,17 @@ mod tests {
                 view: None,
                 projection: camera.projection(),
                 beneath_floor: false,
-                grid_spacing: 5000.0,
+                squares: Squares {
+                    size: 5000.0,
+                    are_hidden: false,
+                },
                 pointing: Pointing::At(DVec3::new(-49_999.123, 49_999.123, 0.0)),
                 unit,
             };
             rig.screen.settle(&mut |ctx| {
                 rig.panel.show(ctx, &mut rig.workspace, &rig.bodies);
                 toolbar::show(ctx, &mut toolbar::Tools::default(), WorkPlane::XY, unit);
-                compass::show(ctx, status);
+                compass::show(ctx, status, &mut rig.workspace.grid);
             });
             let ids = [
                 button_id(),

@@ -2,6 +2,7 @@
 
 use glam::{DVec2, DVec3};
 
+use crate::grid::Grid;
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 
@@ -11,6 +12,7 @@ pub struct Workspace {
     /// Along X and Y, in millimetres.
     pub size: DVec2,
     pub unit: LengthUnit,
+    pub grid: Grid,
     /// Whether changing one side scales the other to match.
     pub keep_proportions: bool,
 }
@@ -27,6 +29,7 @@ impl Default for Workspace {
         Self {
             size: DVec2::splat(250.0),
             unit: LengthUnit::default(),
+            grid: Grid::default(),
             keep_proportions: false,
         }
     }

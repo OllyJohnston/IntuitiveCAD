@@ -28,7 +28,7 @@ use crate::ui::{edge_numbers, floor_tags, stats_readout, toolbar};
 use crate::viewport::axes::WorkPlane;
 use crate::viewport::camera::Camera;
 use crate::viewport::focus::body_in_focus;
-use crate::viewport::guides::{Guides, visible_plane, visible_spacing};
+use crate::viewport::guides::{Guides, visible_plane, visible_squares};
 use crate::viewport::navigation::Navigator;
 use crate::viewport::renderer::{GpuMesh, SceneRenderer};
 use crate::viewport::sheet::{Pointing, Sheet};
@@ -355,11 +355,12 @@ impl Session {
                 view: camera.standard_view(),
                 projection: camera.projection(),
                 beneath_floor: camera.is_beneath_floor(),
-                grid_spacing: visible_spacing(camera, viewport, sheet),
+                squares: visible_squares(camera, viewport, sheet),
                 pointing,
                 unit,
             };
-            chosen_view = compass::show(ctx, status);
+            chosen_view = compass::show(ctx, status, &mut self.workspace.grid);
+            sheet.workspace = self.workspace;
             let screen = ctx.content_rect();
             covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
             let room = screen.with_max_y(bar.top());

@@ -1,8 +1,8 @@
 //! The toolbar's buttons: a picture or a value, explained by a tooltip.
 
 use egui::{
-    Align, Align2, Color32, FontId, Layout, Rect, Response, RichText, Role, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2, WidgetInfo,
+    Align, Align2, Color32, FontId, Layout, Painter, Rect, Response, RichText, Role, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, WidgetInfo,
 };
 
 use super::icons::{Accent, Icon};
@@ -13,7 +13,7 @@ const ICON_SIZE: f32 = 22.0;
 const TEXT_SIZE: f32 = 13.0;
 const TEXT_MARGIN: f32 = 9.0;
 /// Room for the arrow of a button that opens a list.
-const ARROW_ROOM: f32 = 14.0;
+pub const ARROW_ROOM: f32 = 14.0;
 const CORNER_RADIUS: f32 = 6.0;
 const TIP_WIDTH: f32 = 230.0;
 
@@ -112,14 +112,19 @@ fn background(ui: &mut Ui, tool: Tool, width: f32, is_on: bool) -> Response {
     response
 }
 
-fn finish_list(ui: &Ui, response: Response, hint: &Hint<'_>) -> Response {
-    let tip = response.rect.right_center() + Vec2::new(-9.0, 2.0);
+/// Draws the arrow of a button that opens a list, at its right.
+pub fn arrow(painter: &Painter, button: Rect) {
+    let tip = button.right_center() + Vec2::new(-9.0, 2.0);
     let corners = [Vec2::new(-3.5, -4.0), Vec2::new(3.5, -4.0), Vec2::ZERO];
-    ui.painter().add(Shape::convex_polygon(
+    painter.add(Shape::convex_polygon(
         corners.map(|corner| tip + corner).to_vec(),
         UNLIT,
         Stroke::NONE,
     ));
+}
+
+fn finish_list(ui: &Ui, response: Response, hint: &Hint<'_>) -> Response {
+    arrow(ui.painter(), response.rect);
     response.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, hint.name));
     explain(response, hint, "")
 }

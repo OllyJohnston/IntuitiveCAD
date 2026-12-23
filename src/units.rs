@@ -1,5 +1,7 @@
 //! The units lengths are shown in. Everything is stored in millimetres whatever is chosen here.
 
+use std::ops::Range;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LengthUnit {
     #[default]
@@ -38,6 +40,15 @@ impl LengthUnit {
             }
             Self::Inch => [0.0625, 0.25, 1.0, 3.0, 12.0, 60.0, 120.0, 600.0]
                 .map(|inches| inches * MILLIMETRES_PER_INCH),
+        }
+    }
+
+    /// Which of [`Self::grid_spacings`] suit things that are measured in this unit.
+    pub fn grid_choices(self) -> Range<usize> {
+        match self {
+            Self::Millimetre | Self::Inch => 0..5,
+            Self::Centimetre => 1..6,
+            Self::Metre => 3..8,
         }
     }
 

@@ -4,6 +4,7 @@ pub mod compass;
 pub mod edge_numbers;
 pub mod floor_tags;
 mod icons;
+mod length_box;
 pub mod marker;
 pub mod painter;
 pub mod size_labels;
@@ -76,14 +77,20 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
 mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2};
 
+    use glam::DVec3;
+
     use super::test_support::Screen;
     use super::tool_button::Tool;
     use super::toolbar::Tools;
     use super::*;
+    use crate::grid::Grid;
     use crate::snap::Snap;
     use crate::units::LengthUnit;
     use crate::viewport::axes::WorkPlane;
     use crate::viewport::camera::Camera;
+    use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::guides::visible_squares;
+    use crate::viewport::mesh::Mesh;
     use crate::viewport::sheet::{Pointing, Sheet};
     use crate::workspace::Workspace;
 
@@ -176,6 +183,90 @@ mod tests {
         assert!(pointing_after(moved(on_sheet), on_sheet).point().is_some());
         let left = pointing_after(vec![Event::PointerGone], on_sheet);
         assert_eq!(left, Pointing::Elsewhere, "after it leaves the window");
+    }
+
+    #[test]
+    fn changing_the_unit_converts_every_length_on_screen() {
+        let camera = Camera::looking_at(DVec3::Z * 40.0, DVec3::new(110.0, -150.0, 130.0));
+        let viewport = DVec2::new(1280.0, 800.0);
+        let mut mesh = Mesh::default();
+        mesh.push_box(
+            [-25.4, -12.7, 12.7].into(),
+            [25.4, 12.7, 88.9].into(),
+            glam::Vec3::ONE,
+        );
+        let contacts = [FloorContact::of(&mesh).expect("not empty")];
+        let bodies = [mesh];
+        let mut workspace = Workspace::default();
+        let mut tools = Tools::default();
+        let mut screen = Screen::new(Vec2::new(1280.0, 800.0));
+        for (unit, lengths, others) in [
+            (
+                LengthUnit::Millimetre,
+                ["50.8 mm", "25.4 mm", "76.2 mm", "12.7 mm above floor"],
+                ["X 25.4   Y -12.7 mm", "Grid 10 mm", "1 mm"],
+            ),
+            (
+                LengthUnit::Centimetre,
+                ["5.08 cm", "2.54 cm", "7.62 cm", "1.27 cm above floor"],
+                ["X 2.54   Y -1.27 cm", "Grid 1 cm", "0.1 cm"],
+            ),
+            (
+                LengthUnit::Metre,
+                ["0.0508 m", "0.0254 m", "0.0762 m", "0.0127 m above floor"],
+                ["X 0.0254   Y -0.0127 m", "Grid 0.01 m", "0.001 m"],
+            ),
+            (
+                LengthUnit::Inch,
+                ["2 in", "1 in", "3 in", "0.5 in above floor"],
+                ["X 1   Y -0.5 in", "Grid 1 in", "1/16 in"],
+            ),
+        ] {
+            workspace.unit = unit;
+            workspace.grid = Grid::Preset(2);
+            screen.settle(&mut |ctx| {
+                toolbar::show(ctx, &mut tools, WorkPlane::XY, unit);
+                let sheet = Sheet {
+                    workspace,
+                    plane: WorkPlane::XY,
+                };
+                let status = compass::ViewStatus {
+                    orientation: camera.orientation(),
+                    plane: sheet.plane,
+                    is_locked: false,
+                    view: None,
+                    projection: camera.projection(),
+                    beneath_floor: false,
+                    squares: visible_squares(&camera, viewport, sheet),
+                    pointing: Pointing::At(DVec3::new(25.4, -12.7, 0.0)),
+                    unit,
+                };
+                compass::show(ctx, status, &mut workspace.grid);
+                let room = ctx.content_rect();
+                let sizes =
+                    size_labels::SizeLabels::place(ctx, &camera, viewport, &bodies, 0, unit, room);
+                let taken = sizes.taken.clone();
+                edge_numbers::show(ctx, &camera, viewport, sheet, &contacts, room, &taken);
+                let space = floor_tags::Space { room, taken };
+                floor_tags::show(
+                    ctx, &camera, viewport, &bodies, &contacts, &workspace, space,
+                );
+                sizes.draw(ctx);
+            });
+            for expected in lengths.into_iter().chain(others) {
+                assert!(screen.shows(expected), "{expected}: {:?}", screen.words);
+            }
+            let symbols = LengthUnit::ALL.map(LengthUnit::symbol);
+            for (words, _) in &screen.words {
+                let mut units = words
+                    .split_whitespace()
+                    .filter(|word| symbols.contains(word));
+                assert!(
+                    units.all(|shown| shown == unit.symbol()),
+                    "{unit:?}: {words}"
+                );
+            }
+        }
     }
 
     #[test]
