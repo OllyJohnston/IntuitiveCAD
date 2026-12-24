@@ -228,13 +228,15 @@ impl Carried {
         let outwards = side.outwards;
         let before = side.size.within(&self.own);
         let length = match side.size {
-            Size::Along(_, end) if outwards[side.axis as usize].abs() == 1.0 => {
+            Size::Along(_, end) | Size::Stretched(_, end)
+                if outwards[side.axis as usize].abs() == 1.0 =>
+            {
                 let axis = side.axis as usize;
                 let [side, opposite] =
                     [end, end.opposite()].map(|end| self.own.corner([end; 3])[axis]);
                 (snap.round(side + by[axis], unit) - opposite) * outwards[axis]
             }
-            Size::Along(..) => snap.round(before + by.dot(outwards), unit),
+            Size::Along(..) | Size::Stretched(..) => snap.round(before + by.dot(outwards), unit),
             Size::Diameter(about) => {
                 // The middle of one that lies on something goes up as well.
                 let rise = slope(self.own.frame.direction(about)) * outwards.z;

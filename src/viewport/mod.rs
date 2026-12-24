@@ -22,6 +22,7 @@ pub mod rotation;
 pub mod round;
 pub mod sheet;
 pub mod sizes;
+pub mod stretch;
 pub mod surroundings;
 pub mod targets;
 #[cfg(test)]

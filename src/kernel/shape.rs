@@ -12,6 +12,7 @@ use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size, rise};
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::rotation::Rotation;
+use crate::viewport::stretch::Stretch;
 
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
 const LENGTHS: std::ops::RangeInclusive<f64> = 1e-3..=1e7;
@@ -104,7 +105,7 @@ impl Shape {
         {
             return Ok(self.becomes(moved));
         }
-        let mut added = swept(outline_of(face), outwards * distance)?;
+        let mut added = swept(loops_of(face).concat(), outwards * distance)?;
         if let Some(&color) = self.solid.colormap().get(&face.id()) {
             paint_faces(&mut added, color);
         }
@@ -172,6 +173,7 @@ impl Shape {
         check_length(length)?;
         match size {
             Size::Along(axis, end) => self.with_side_moved(own, axis, end, length),
+            Size::Stretched(axis, end) => self.stretched(&Stretch::new(own, axis, end, length)),
             Size::Diameter(axis) => self.with_diameter(own, axis, length),
         }
     }
@@ -336,7 +338,7 @@ impl Shape {
 /// asking for a face that has gone fails instead of finding a different one.
 #[derive(Clone, Default)]
 pub struct Names {
-    next: u32,
+    pub next: u32,
     pub faces: HashMap<u64, u32>,
     pub edges: HashMap<u64, u32>,
 }
@@ -384,8 +386,8 @@ fn swept<'a>(outline: impl IntoIterator<Item = &'a Edge>, sweep: DVec3) -> Outco
     Ok(solid.clone())
 }
 
-/// The edges around a face, one after another: first its outer edge, then those of any holes.
-fn outline_of(face: &Face) -> Vec<&Edge> {
+/// The edges around a face, each list one after another: first its outer edge, then any holes.
+pub fn loops_of(face: &Face) -> Vec<Vec<&Edge>> {
     let meets = |a: DVec3, b: DVec3| a.distance(b) <= Edge::precision_distance();
     let mut rest: Vec<_> = face.iter_edge().collect();
     let mut loops = Vec::new();
@@ -409,7 +411,7 @@ fn outline_of(face: &Face) -> Vec<&Edge> {
     }
     // A hole takes up less room than what it is in.
     loops.sort_by(|a, b| room_taken(b).total_cmp(&room_taken(a)));
-    loops.concat()
+    loops
 }
 
 /// The diagonal of the box around some edges.
@@ -444,7 +446,7 @@ fn is_along(direction: DVec3, other: DVec3) -> bool {
 }
 
 /// The library stops the whole program when given an impossible size, so none may reach it.
-fn check_length(length: f64) -> Outcome<()> {
+pub fn check_length(length: f64) -> Outcome<()> {
     if LENGTHS.contains(&length) {
         Ok(())
     } else {
@@ -452,7 +454,7 @@ fn check_length(length: f64) -> Outcome<()> {
     }
 }
 
-fn check_point(point: DVec3) -> Outcome<()> {
+pub fn check_point(point: DVec3) -> Outcome<()> {
     if point.is_finite() && point.abs().max_element() <= *LENGTHS.end() {
         Ok(())
     } else {
@@ -773,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ramp_can_be_made_wider_but_its_slope_stays() {
+    fn a_ramp_can_be_made_wider_without_changing_its_slope() {
         let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
         let ramp = Shape::prism(&outline, DVec3::X * 20.0, GREY).expect("a good ramp");
         let wider = resized(&ramp, Size::Along(Axis::X, End::Min), 50.0).expect("a good size");
@@ -790,6 +792,99 @@ mod tests {
             Size::Diameter(Axis::Z),
         ] {
             assert!(resized(&ramp, size, 45.0).is_err(), "{size:?}");
+        }
+    }
+
+    /// A right-angled triangle, 40 mm deep and 30 mm high, that is 20 mm wide.
+    fn ramp() -> Shape {
+        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
+        Shape::prism(&outline, DVec3::X * 20.0, GREY).expect("a good ramp")
+    }
+
+    #[test]
+    fn stretching_a_ramp_works_out_its_long_side_anew() {
+        for (axis, end, length, min, max) in [
+            (
+                Axis::Y,
+                End::Min,
+                80.0,
+                [0.0, -40.0, 0.0],
+                [20.0, 40.0, 30.0],
+            ),
+            (Axis::Y, End::Max, 72.0, [0.0; 3], [20.0, 72.0, 30.0]),
+            (Axis::Z, End::Min, 9.0, [0.0, 0.0, 21.0], [20.0, 40.0, 30.0]),
+            (Axis::Z, End::Max, 96.0, [0.0; 3], [20.0, 40.0, 96.0]),
+        ] {
+            let stretched = resized(&ramp(), Size::Stretched(axis, end), length);
+            let stretched = stretched.unwrap_or_else(|why| panic!("{axis:?} {end:?}: {why}"));
+            assert_reach(&stretched, min.into(), max.into());
+            let [depth, height] = [max[1] - min[1], max[2] - min[2]];
+            assert_volume(&stretched, depth * height / 2.0 * 20.0);
+            let slope = DVec3::new(0.0, -height, depth).normalize();
+            let slope = stretched.face_towards(slope);
+            let area = stretched.face(slope).expect("the slope").area();
+            assert!((area - depth.hypot(height) * 20.0).abs() < EXACT, "{area}");
+        }
+    }
+
+    #[test]
+    fn stretching_keeps_every_number_and_colour() {
+        // Two colours, a slope, and a square hole right through.
+        let red = Vec3::new(0.8, 0.1, 0.1);
+        let cuboid = |min: [f64; 3], size: [f64; 3]| Shape::cuboid(min.into(), size.into(), red);
+        let block = cuboid([0.0, 40.0, 0.0], [20.0, 25.0, 30.0]).expect("a good box");
+        let hole = cuboid([5.0, 30.0, 5.0], [6.0, 60.0, 8.0]).expect("a good box");
+        let body = ramp().combine(&[&block], Boolean::Union).expect("touching");
+        let body = body.combine(&[&hole], Boolean::Subtract).expect("a hole");
+        let stretched = resized(&body, Size::Stretched(Axis::Z, End::Max), 45.0).expect("flat");
+        let to = |point: DVec3| point * DVec3::new(1.0, 1.0, 1.5);
+        assert_volume(&stretched, body.solid.volume() * 1.5);
+        assert_eq!(stretched.names.next, body.names.next);
+        let paint =
+            |shape: &Shape, id: u64| shape.solid.colormap().get(&id).map(|c| [c.r, c.g, c.b]);
+        assert_eq!(
+            paint(&stretched, stretched.solid.id()),
+            paint(&body, body.solid.id())
+        );
+        let faces = body.solid.iter_face();
+        assert_eq!(stretched.solid.iter_face().count(), faces.count());
+        for face in body.solid.iter_face() {
+            let same = stretched.face(body.names.faces[&face.id()]);
+            let same = same.expect("it has the same number");
+            assert!(same.center().abs_diff_eq(to(face.center()), EXACT));
+            assert!(paint(&body, face.id()).is_some());
+            assert_eq!(paint(&stretched, same.id()), paint(&body, face.id()));
+        }
+        for edge in body.solid.iter_edge() {
+            let same = stretched.edge(body.names.edges[&edge.id()]);
+            let same = same.expect("it has the same number");
+            let middle = |edge: &Edge| edge.start_point().midpoint(edge.end_point());
+            assert!(middle(same).abs_diff_eq(to(middle(edge)), EXACT));
+        }
+    }
+
+    #[test]
+    fn a_stretched_body_can_be_worked_on_like_any_other() {
+        let body = resized(&ramp(), Size::Stretched(Axis::Z, End::Max), 60.0).expect("flat");
+        let wider = resized(&body, Size::Along(Axis::X, End::Max), 35.0).expect("straight");
+        assert_volume(&wider, 1200.0 * 35.0);
+        let again = resized(&wider, Size::Stretched(Axis::Y, End::Min), 20.0).expect("flat");
+        assert_volume(&again, 600.0 * 35.0);
+        let block = Shape::cuboid(DVec3::Y * 40.0, DVec3::new(35.0, 10.0, 60.0), GREY);
+        let joined = again.combine(&[&block.expect("a good box")], Boolean::Union);
+        assert_volume(&joined.expect("touching"), 600.0 * 35.0 + 21_000.0);
+    }
+
+    #[test]
+    fn only_a_body_with_flat_sides_throughout_can_be_stretched() {
+        let size = Size::Stretched(Axis::Z, End::Max);
+        let reason = resized(&rod(5.0, 20.0), size, 30.0).err();
+        assert_eq!(
+            reason.as_deref(),
+            Some("Only an object without round parts can be stretched.")
+        );
+        for bad in [0.0, f64::NAN, 1e12] {
+            assert!(resized(&ramp(), size, bad).is_err(), "{bad}");
         }
     }
 

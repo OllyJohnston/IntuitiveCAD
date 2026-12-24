@@ -150,10 +150,11 @@ mod tests {
     use super::super::protocol::Boolean;
     use super::*;
     use crate::viewport::axes::{Axis, WorkPlane};
+    use crate::viewport::box_edges::Edge;
     use crate::viewport::changes::{Change, End, Size};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::joins;
-    use crate::viewport::sizes::Sizes;
+    use crate::viewport::sizes::{Listed, Sizes};
     use crate::viewport::surroundings::Surroundings;
 
     const BODY: BodyId = BodyId(1);
@@ -545,7 +546,7 @@ mod tests {
                 };
                 let changes: Vec<_> = turns.iter().copied().chain([longer]).collect();
                 let after = made_of(slice::from_ref(&block), &changes);
-                let Size::Along(axis, end) = side.size else {
+                let (Size::Along(axis, end) | Size::Stretched(axis, end)) = side.size else {
                     panic!("{side:?}");
                 };
                 let (was, is) = (own(&before), own(&after));
@@ -612,18 +613,14 @@ mod tests {
         };
         let into_board = [board(BODY), brace(TOOL), lean(TOOL), merge.clone()];
         let into_brace = [brace(BODY), lean(BODY), board(TOOL), merge];
-        // Along the brace, the board only ends in corners.
-        for (commands, is_square, expected) in [
-            (into_board, true, &[Axis::Y, Axis::Z][..]),
-            (into_brace, false, &[Axis::Y]),
-        ] {
+        for (commands, is_square) in [(into_board, true), (into_brace, false)] {
             let body = made(&commands);
             assert_eq!(body.mesh.frame.is_square(), is_square);
+            // It ends in corners across the board, and along the brace.
             let sizes = Sizes::of(&body.mesh, &body.contact).listed();
-            let can_change =
-                |axis: &Axis| sizes[*axis as usize].is_some_and(|size| size.can_change);
-            let axes: Vec<_> = Axis::ALL.into_iter().filter(can_change).collect();
-            assert_eq!(axes, expected);
+            assert!(sizes.iter().flatten().all(|size| size.can_change));
+            let is_stretched = |size: &Listed| matches!(size.size, Size::Stretched(..));
+            assert!(sizes.iter().flatten().any(is_stretched));
             assert_shown_as_made(&commands, &[]);
         }
     }
@@ -731,6 +728,19 @@ mod tests {
         resized.chain(others).collect()
     }
 
+    /// That every flat side is lit as it lies.
+    fn assert_looks_right(mesh: &Mesh, what: &str) {
+        for (triangle, corners) in mesh.indices.as_chunks::<3>().0.iter().zip(mesh.triangles()) {
+            let [a, b, c] = corners;
+            let across = (b - a).cross(c - a).normalize_or_zero();
+            for &corner in triangle {
+                let normal = mesh.vertices[corner as usize].normal.as_dvec3();
+                // Round sides are lit as if they were not made of flat ones.
+                assert!(normal.dot(across) > 0.99, "{what}: {normal} {across}");
+            }
+        }
+    }
+
     fn assert_shown_as_made(example: &[KernelCommand], turns: &[Change]) {
         let body = made_of(example, turns);
         for change in changes_to(&body) {
@@ -759,6 +769,18 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_same_points(&ends(&mesh), &ends(&exact.mesh), &what);
+            for edge in &mesh.edges {
+                let is_same = |other: &&Edge| {
+                    let [a, b] = edge.ends;
+                    let is_at = |ends: [DVec3; 2]| {
+                        ends[0].abs_diff_eq(a, 1e-3) && ends[1].abs_diff_eq(b, 1e-3)
+                    };
+                    is_at(other.ends) || is_at([other.ends[1], other.ends[0]])
+                };
+                let same = exact.mesh.edges.iter().find(is_same).expect("there");
+                assert_same_points(&edge.faces, &same.faces, &what);
+            }
+            assert_looks_right(&mesh, &what);
             assert_eq!(mesh.rounds.len(), exact.mesh.rounds.len());
             for (shown, exact) in mesh.rounds.iter().zip(&exact.mesh.rounds) {
                 assert!((shown.radius - exact.radius).abs() < CLOSE, "{what}");
@@ -780,6 +802,30 @@ mod tests {
             let hit = mesh.bounds().expect("sorted");
             assert!(hit[0].cmple(contact.bounds[1]).all());
         }
+    }
+
+    #[test]
+    fn a_block_with_a_ramp_as_high_as_it_against_it_stretches() {
+        // Its flat top cannot go up by itself, as the slope starts from the same edge.
+        let block = cuboid(BODY, DVec3::ZERO, DVec3::new(20.0, 25.0, 30.0));
+        let outline = [[25.0, 0.0], [65.0, 0.0], [25.0, 30.0]];
+        let ramp = KernelCommand::CreatePrism {
+            body: TOOL,
+            outline: outline.map(|[y, z]| DVec3::new(0.0, y, z)).into(),
+            sweep: DVec3::X * 20.0,
+            color: Vec3::ONE,
+        };
+        let merge = KernelCommand::BooleanOp {
+            body: BODY,
+            tools: vec![TOOL],
+            operation: Boolean::Union,
+        };
+        let example = [block, ramp, merge];
+        let body = made(&example);
+        let higher = typed(&body, Axis::Z, 45.0);
+        let size = Size::Stretched(Axis::Z, End::Max);
+        assert!(matches!(higher, Change::Resize { size: found, .. } if found == size));
+        assert_shown_as_made(&example, &[]);
     }
 
     #[test]

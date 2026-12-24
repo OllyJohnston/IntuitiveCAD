@@ -1,7 +1,7 @@
 //! The squares and the ring to change the size of a selected body by, and how far that has gone.
 
 use egui::{Align2, Color32, LayerId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
-use glam::DVec2;
+use glam::{DVec2, DVec3};
 
 use super::drag_label::DragLabel;
 use super::{to_color, to_point};
@@ -24,6 +24,8 @@ const ROOM: f32 = 24.0;
 const DARK: Color32 = Color32::from_black_alpha(200);
 const BEFORE: Color32 = Color32::from_rgba_premultiplied(190, 190, 190, 190);
 const DASH: f32 = 5.0;
+/// How far, in millimetres, something must move for that to be more than rounding.
+const LEAST_MOVE: f64 = 1e-4;
 
 /// The space around each one, for labels to keep clear of.
 pub fn spaces(handles: &[SizeHandle], scale: f32) -> Vec<Rect> {
@@ -117,13 +119,22 @@ pub fn show_before(
     let painter = ctx.layer_painter(LayerId::background());
     let scale = ctx.pixels_per_point();
     for (_, ends) in before.pieces() {
-        let has_moved = |end| change.goes_to(end, &carried.own, carried.from) != end;
-        if (is_turned || ends.into_iter().all(has_moved))
+        let moves = ends.map(|end| change.goes_to(end, &carried.own, carried.from) - end);
+        if (is_turned || has_left(ends, moves))
             && let [Some(from), Some(to)] = ends.map(|end| camera.pixel_of(end, viewport))
         {
             dashed(&painter, [from, to].map(|end| to_point(end, scale)));
         }
     }
+}
+
+/// Whether an edge has gone from where it was once its ends have moved by this much. One that only
+/// got longer or shorter at one end has not.
+fn has_left([from, to]: [DVec3; 2], moves: [DVec3; 2]) -> bool {
+    let along = (to - from).normalize_or_zero();
+    let has_moved = |by: DVec3| by.length() > LEAST_MOVE;
+    let is_off = |by: DVec3| has_moved(by.reject_from(along));
+    moves.into_iter().all(has_moved) || moves.into_iter().any(is_off)
 }
 
 fn dashed(painter: &Painter, ends: [Pos2; 2]) {
@@ -134,7 +145,7 @@ fn dashed(painter: &Painter, ends: [Pos2; 2]) {
 #[cfg(test)]
 mod tests {
     use egui::{pos2, vec2};
-    use glam::{DVec3, Vec3};
+    use glam::Vec3;
 
     use super::*;
     use crate::kernel::protocol::BodyId;
@@ -143,7 +154,7 @@ mod tests {
     use crate::ui::drag_label::GAP;
     use crate::ui::test_support::Screen;
     use crate::viewport::axes::Axis;
-    use crate::viewport::changes::End;
+    use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::FloorContact;
     use crate::viewport::handles::size_handles;
     use crate::viewport::sizes::Sizes;
@@ -280,5 +291,47 @@ mod tests {
         assert_eq!(lines(pull, Some(longer)), 4);
         // All but the three edges that meet at the point that stays.
         assert_eq!(lines(RING, Some(Change::Scale(1.5))), 9);
+    }
+
+    #[test]
+    fn a_dashed_line_is_left_where_a_slope_was() {
+        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
+        let ramp = Mesh::prism(&outline, DVec3::X * 20.0, Vec3::ONE);
+        let sizes = Sizes::of(&ramp, &FloorContact::of(&ramp).expect("not empty"));
+        let mut carried = carried(RING, None);
+        (carried.own, carried.from) = (sizes.own, sizes.position);
+        carried.change = Some(Change::Resize {
+            size: Size::Stretched(Axis::Z, End::Max),
+            called: Axis::Z,
+            length: 45.0,
+        });
+        let camera = Camera::close_up();
+        let mut screen = Screen::new(vec2(640.0, 400.0));
+        screen.settle(&mut |ctx| show_before(ctx, &camera, VIEWPORT, &ramp, &carried));
+        let dashes = screen.shapes.iter().map(|shape| match shape {
+            Shape::LineSegment { points, .. } => *points,
+            shape => panic!("{shape:?}"),
+        });
+        let dashes: Vec<_> = dashes.collect();
+        // Both slopes and the edge between them at the top, and not the edges that only got longer.
+        let ends = [
+            [0.0, 0.0, 0.0],
+            [0.0, 40.0, 30.0],
+            [20.0, 40.0, 30.0],
+            [20.0, 0.0, 0.0],
+        ];
+        let ends = ends.map(|end| camera.pixel_of(end.into(), VIEWPORT).expect("in view"));
+        let ends = ends.map(|end| to_point(end, 1.0));
+        let is_along = |dash: &[Pos2; 2], [a, b]: [Pos2; 2]| {
+            let off = |at: &Pos2| (*at - a).dot((b - a).normalized().rot90()).abs();
+            dash.iter().all(|at| off(at) < 0.1)
+        };
+        let lines = [[ends[0], ends[1]], [ends[1], ends[2]], [ends[2], ends[3]]];
+        for line in lines {
+            assert!(dashes.iter().any(|dash| is_along(dash, line)), "{line:?}");
+        }
+        for dash in &dashes {
+            assert!(lines.iter().any(|line| is_along(dash, *line)), "{dash:?}");
+        }
     }
 }

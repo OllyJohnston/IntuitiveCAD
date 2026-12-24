@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 
 use super::axes::Axis;
 use super::changes::{End, Size, slope};
@@ -15,6 +15,8 @@ use super::round::Round;
 const ROUNDING: f64 = 1e-6;
 /// The cosine of the widest angle, a tenth of a degree, that still counts as facing straight out.
 const STRAIGHT_OUT: f32 = 0.999_998;
+/// The cosine of the least angle, a thousandth of a degree off a right one, that still counts as one.
+const LEVEL: f32 = 2e-5;
 
 /// Where a body is said to be: its lowest corner along X, Y and Z, except that anything round is
 /// placed by its middle. Its height is always that of its lowest point.
@@ -121,9 +123,14 @@ impl Sizes {
         let called = across
             .as_ref()
             .map_or(own.frame.called(), |across| across.called);
+        let is_flat = is_flat_throughout(mesh);
         let sides = Axis::ALL.into_iter().flat_map(|axis| match &across {
             Some(across) if across.about != axis => across.sides(&own, axis),
-            _ => flat_sides(mesh, &own, axis, called[axis as usize]),
+            _ => {
+                let called = called[axis as usize];
+                let side = |end| side_at(mesh, is_flat, &own, axis, called, end);
+                End::ALL.into_iter().filter_map(side).collect()
+            }
         });
         Self {
             bounds: contact.bounds,
@@ -175,7 +182,10 @@ impl Sizes {
                 }
                 _ => {
                     let own = self.own_axis(axis);
-                    Size::Along(own, self.upper_end(own))
+                    let end = self.upper_end(own);
+                    let is_there = |size: &Size| *size == Size::Stretched(own, end);
+                    let mut sizes = self.sides.iter().map(|side| side.size);
+                    sizes.find(is_there).unwrap_or(Size::Along(own, end))
                 }
             };
             Some(Listed {
@@ -213,28 +223,84 @@ impl Sizes {
     }
 }
 
-/// The two sides of a body across one of its own axes, if both are flat.
-fn flat_sides(mesh: &Mesh, own: &OwnBox, axis: Axis, called: Axis) -> Vec<Side> {
-    let sides = End::ALL.map(|end| flat_side(mesh, own, axis, called, end));
-    let [Some(low), Some(high)] = sides else {
-        return Vec::new();
-    };
-    vec![low, high]
+/// Whether a body has no round parts at all.
+fn is_flat_throughout(mesh: &Mesh) -> bool {
+    let mut looks = BTreeMap::new();
+    mesh.vertices.iter().all(|vertex| {
+        let first = *looks.entry(vertex.face).or_insert(vertex.normal);
+        first.dot(vertex.normal) > STRAIGHT_OUT
+    })
 }
 
-fn flat_side(mesh: &Mesh, own: &OwnBox, axis: Axis, called: Axis, end: End) -> Option<Side> {
+/// The side at one end of a body, if there is a way to move it. One that everything beside runs
+/// straight out from moves by itself. From any other the body stretches, if it is flat throughout.
+fn side_at(
+    mesh: &Mesh,
+    is_flat: bool,
+    own: &OwnBox,
+    axis: Axis,
+    called: Axis,
+    end: End,
+) -> Option<Side> {
     let outwards = own.frame.outwards(axis, end);
     let depth = |point: DVec3| own.depth(point, axis, end);
     let rounding = own.rounding();
-    let is_on_side = |point: DVec3| depth(point) < rounding;
-    // The largest of the faces there, as the middle of them all may be beside the body.
+    let is_on_side = |vertex: &&Vertex| depth(vertex.position.as_dvec3()) < rounding;
+    let middle = middle_of_face(mesh, outwards.as_vec3(), |vertex| is_on_side(&vertex));
+    let goes_straight = mesh.vertices.iter().filter(is_on_side).all(|vertex| {
+        let along = vertex.normal.dot(outwards.as_vec3());
+        along > STRAIGHT_OUT || along.abs() < LEVEL
+    });
+    let is_straight = middle.is_some() && goes_straight;
+    let (size, middle, least) = if is_straight {
+        let size = Size::Along(axis, end);
+        let depths = mesh
+            .vertices
+            .iter()
+            .map(|vertex| depth(vertex.position.as_dvec3()));
+        let next = depths.filter(|&depth| depth >= rounding);
+        let least = size.within(own) - next.fold(f64::INFINITY, f64::min);
+        (size, middle?, least)
+    } else if is_flat {
+        let middle = middle.or_else(|| {
+            let pieces = mesh.pieces().map(|(_, ends)| ends);
+            let on_side = pieces.filter(|ends| ends.iter().all(|&point| depth(point) < rounding));
+            let length = |[from, to]: &[DVec3; 2]| from.distance(*to);
+            let longest = on_side.max_by(|a, b| length(a).total_cmp(&length(b)));
+            longest.map(|[from, to]| from.midpoint(to))
+        });
+        let point = || mesh.vertices.iter().find(is_on_side);
+        let middle = middle.or_else(|| Some(point()?.position.as_dvec3()));
+        (Size::Stretched(axis, end), middle?, 0.0)
+    } else {
+        return None;
+    };
+    Some(Side {
+        size,
+        axis: called,
+        end,
+        outwards,
+        middle,
+        least,
+    })
+}
+
+/// The middle of the largest face that looks this way and is all where it should be, as the middle
+/// of all such faces may be beside the body.
+fn middle_of_face(
+    mesh: &Mesh,
+    outwards: Vec3,
+    is_there: impl Fn(&Vertex) -> bool,
+) -> Option<DVec3> {
     let mut faces = BTreeMap::<u32, (f64, DVec3)>::new();
-    let looks_out = |vertex: &Vertex| vertex.normal.dot(outwards.as_vec3()) > STRAIGHT_OUT;
+    let looks_out = |vertex: &Vertex| vertex.normal.dot(outwards) > STRAIGHT_OUT;
     for triangle in mesh.indices.as_chunks::<3>().0 {
         let vertices = triangle.map(|index| mesh.vertices[index as usize]);
-        let corners = vertices.map(|vertex| vertex.position.as_dvec3());
-        if vertices.iter().all(looks_out) && corners.into_iter().all(is_on_side) {
-            let [a, b, c] = corners;
+        if vertices
+            .iter()
+            .all(|vertex| looks_out(vertex) && is_there(vertex))
+        {
+            let [a, b, c] = vertices.map(|vertex| vertex.position.as_dvec3());
             let area = (b - a).cross(c - a).length() / 2.0;
             let face = faces.entry(vertices[0].face).or_default();
             face.0 += area;
@@ -243,20 +309,7 @@ fn flat_side(mesh: &Mesh, own: &OwnBox, axis: Axis, called: Axis, end: End) -> O
     }
     let largest = faces.into_values().max_by(|a, b| a.0.total_cmp(&b.0));
     let (area, sum) = largest.filter(|(area, _)| *area > 0.0)?;
-    let points = mesh
-        .vertices
-        .iter()
-        .map(|vertex| vertex.position.as_dvec3());
-    let next = points.map(depth).filter(|&depth| depth >= rounding);
-    let size = Size::Along(axis, end);
-    Some(Side {
-        size,
-        axis: called,
-        end,
-        outwards,
-        middle: sum / area,
-        least: size.within(own) - next.fold(f64::INFINITY, f64::min),
-    })
+    Some(sum / area)
 }
 
 /// The ways to pull a round body wider. Turning it about its own axis does not show, so these do not
@@ -317,8 +370,6 @@ impl Across {
 
 #[cfg(test)]
 mod tests {
-    use glam::Vec3;
-
     use super::*;
 
     fn sizes(mesh: &Mesh) -> Sizes {
@@ -404,16 +455,36 @@ mod tests {
     }
 
     #[test]
-    fn a_slope_leaves_only_the_straight_sides_to_move() {
+    fn a_slope_makes_the_sides_that_it_reaches_stretch() {
         let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
         let sizes = sizes(&Mesh::prism(&outline, DVec3::X * 20.0, Vec3::ONE));
-        let axes: Vec<_> = sizes.sides.iter().map(|side| side.axis).collect();
-        assert_eq!(axes, [Axis::X; 2]);
+        // In the middle of the side, or else of the edge.
+        for (axis, end, middle) in [
+            (Axis::Y, End::Min, [10.0, 0.0, 0.0]),
+            (Axis::Y, End::Max, [10.0, 40.0, 15.0]),
+            (Axis::Z, End::Min, [10.0, 20.0, 0.0]),
+            (Axis::Z, End::Max, [10.0, 40.0, 30.0]),
+        ] {
+            let side = side(&sizes, axis, end);
+            assert_eq!(side.size, Size::Stretched(axis, end));
+            assert!(side.middle.abs_diff_eq(middle.into(), 1e-4), "{side:?}");
+            assert_eq!(side.least, 0.0);
+        }
+        for end in End::ALL {
+            let straight = side(&sizes, Axis::X, end);
+            assert_eq!(straight.size, Size::Along(Axis::X, end));
+        }
         let listed = sizes.listed().map(|listed| {
             let listed = listed.expect("three sizes");
-            (listed.length, listed.can_change)
+            assert!(listed.can_change);
+            (listed.size, listed.length)
         });
-        assert_eq!(listed, [(20.0, true), (40.0, false), (30.0, false)]);
+        let expected = [
+            (Size::Along(Axis::X, End::Max), 20.0),
+            (Size::Stretched(Axis::Y, End::Max), 40.0),
+            (Size::Stretched(Axis::Z, End::Max), 30.0),
+        ];
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -441,15 +512,45 @@ mod tests {
     }
 
     #[test]
-    fn a_body_with_no_straight_sides_can_only_be_scaled() {
+    fn a_body_with_a_slope_and_a_round_part_only_has_its_straight_sides_to_move() {
+        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
+        let mut mesh = Mesh::prism(&outline, DVec3::X * 20.0, Vec3::ONE);
+        // One side of it bulges.
+        let first = mesh.vertices.last().expect("not empty").face + 1;
+        let ends = [DVec3::new(10.0, 35.0, 8.0), DVec3::new(10.0, 45.0, 8.0)];
+        let rod = Mesh::rod(ends, 4.0, Vec3::ONE);
+        let start = mesh.vertices.len() as u32;
+        mesh.vertices
+            .extend(rod.vertices.iter().map(|vertex| Vertex {
+                // As the kernel has it, with one round side.
+                face: first,
+                ..*vertex
+            }));
+        mesh.indices
+            .extend(rod.indices.iter().map(|index| start + index));
+        let sizes = sizes(&mesh);
+        let axes: Vec<_> = sizes.sides.iter().map(|side| side.size).collect();
+        let expected = [
+            Size::Along(Axis::X, End::Min),
+            Size::Along(Axis::X, End::Max),
+            Size::Along(Axis::Y, End::Max),
+        ];
+        assert_eq!(axes, expected);
+        let can_change = sizes
+            .listed()
+            .map(|listed| listed.expect("three sizes").can_change);
+        assert_eq!(can_change, [true, true, false]);
+    }
+
+    #[test]
+    fn a_body_that_ends_in_a_point_is_pulled_by_it() {
         let [a, b, c, tip] = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::ONE].map(|corner| corner * 20.0);
         let mut mesh = Mesh::default();
         for face in [[a, c, b], [a, b, tip], [b, c, tip], [c, a, tip]] {
             mesh.push_face(&face, Vec3::ONE);
         }
         let sizes = sizes(&mesh);
-        assert!(sizes.sides.is_empty());
-        let can_change = |listed: Option<Listed>| listed.is_some_and(|listed| listed.can_change);
-        assert!(!sizes.listed().into_iter().any(can_change));
+        assert_eq!(sizes.sides.len(), 6);
+        assert_eq!(side(&sizes, Axis::Z, End::Max).middle, tip.as_dvec3());
     }
 }

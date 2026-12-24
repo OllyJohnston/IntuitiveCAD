@@ -116,18 +116,20 @@ pub fn size_handles(
     };
     let sides = sizes.sides.iter().filter(can_be_pulled);
     let squares = sides.filter_map(|&side| handle(Pull::Side(side)));
-    squares
-        .chain(ring(camera, viewport, sizes, &corners, scale))
-        .collect()
+    let mut handles: Vec<_> = squares.collect();
+    let ring = ring(camera, viewport, sizes, [&corners, &handles], scale);
+    handles.extend(ring);
+    handles
 }
 
 /// The upper corner that looks furthest from the point that stays where it is, as the closer they
-/// are, the more a small movement of the pointer does.
+/// are, the more a small movement of the pointer does. One with a square on it is only for want of
+/// any other.
 fn ring(
     camera: &Camera,
     viewport: DVec2,
     sizes: &Sizes,
-    corners: &[SizeHandle],
+    [corners, squares]: [&[SizeHandle]; 2],
     scale: f64,
 ) -> Option<SizeHandle> {
     let stays = camera.pixel_of(sizes.position, viewport)?;
@@ -135,8 +137,15 @@ fn ring(
     let upper = corners.iter().copied();
     let upper =
         upper.filter(|corner| matches!(corner.pull, Pull::Corner(ends) if sizes.is_upper(ends)));
-    let furthest = upper.max_by(|a, b| distance(a).total_cmp(&distance(b)));
-    furthest.filter(|corner| distance(corner) >= SHORTEST * scale)
+    let far = upper.filter(|corner| distance(corner) >= SHORTEST * scale);
+    let is_free = |corner: &SizeHandle| {
+        let mut squares = squares.iter();
+        squares.all(|square| square.at.distance(corner.at) > 2.0 * GRIP * scale)
+    };
+    far.max_by(|a, b| {
+        let by_room = is_free(a).cmp(&is_free(b));
+        by_room.then(distance(a).total_cmp(&distance(b)))
+    })
 }
 
 /// The square or ring that the pointer is on.
@@ -150,7 +159,10 @@ pub fn size_handle_under(handles: &[SizeHandle], cursor: DVec2, scale: f64) -> O
 #[cfg(test)]
 mod tests {
     use super::super::camera::StandardView;
+    use super::super::floor_contact::FloorContact;
+    use super::super::mesh::Mesh;
     use super::*;
+    use glam::Vec3;
     use std::time::Duration;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
@@ -282,6 +294,27 @@ mod tests {
             assert_eq!(ring.place.z, 10.0);
             let stays = camera.pixel_of(DVec3::ZERO, VIEWPORT).expect("in front");
             assert!(ring.at.distance(stays) > 60.0);
+        }
+    }
+
+    #[test]
+    fn the_ring_is_never_around_a_square_that_is_on_a_corner() {
+        // The upper end of a ramp is an edge, which is a corner when seen from the side.
+        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
+        let ramp = Mesh::prism(&outline, DVec3::X * 20.0, Vec3::ONE);
+        let sizes = Sizes::of(&ramp, &FloorContact::of(&ramp).expect("not empty"));
+        for view in [StandardView::Left, StandardView::Right] {
+            let handles = size_handles(&seen_from(view), VIEWPORT, &sizes, 1.0);
+            let (rings, squares): (Vec<&SizeHandle>, Vec<&SizeHandle>) = handles
+                .iter()
+                .partition(|handle| matches!(handle.pull, Pull::Corner(_)));
+            let ring = rings.first().expect("a ring");
+            assert_eq!((rings.len(), squares.len()), (1, 4));
+            assert!(
+                squares
+                    .iter()
+                    .all(|square| square.at.distance(ring.at) > 2.0 * GRIP)
+            );
         }
     }
 

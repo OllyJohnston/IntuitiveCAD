@@ -10,6 +10,7 @@ use super::mesh::Mesh;
 use super::rotation::Rotation;
 use super::round::Round;
 use super::sizes::position_of;
+use super::stretch::Stretch;
 
 /// Exact lengths that are closer than this many millimetres are the same.
 const TOLERANCE: f64 = 1e-5;
@@ -39,6 +40,9 @@ pub enum Size {
     /// How far it reaches along an axis. The side at that end moves to change it, and the opposite
     /// one stays where it is.
     Along(Axis, End),
+    /// The same, for a side that cannot move by itself, as something slopes away from it. All of the
+    /// body stretches along with it instead, which leaves every flat side flat.
+    Stretched(Axis, End),
     /// How wide a body is that is round about an axis. It stays centred, but one that does not stand
     /// upright keeps its lowest point where it is.
     Diameter(Axis),
@@ -48,10 +52,10 @@ impl Size {
     /// What to call it when it goes most nearly along the axis `called`.
     pub fn name(self, called: Axis) -> &'static str {
         match (self, called) {
-            (Self::Along(..), Axis::X) => "Width",
-            (Self::Along(..), Axis::Y) => "Depth",
-            (Self::Along(..), Axis::Z) => "Height",
             (Self::Diameter(_), _) => "Diameter",
+            (_, Axis::X) => "Width",
+            (_, Axis::Y) => "Depth",
+            (_, Axis::Z) => "Height",
         }
     }
 
@@ -59,7 +63,7 @@ impl Size {
     pub fn within(self, own: &OwnBox) -> f64 {
         let [min, max] = own.reach;
         let axis = match self {
-            Self::Along(axis, _) => axis,
+            Self::Along(axis, _) | Self::Stretched(axis, _) => axis,
             Self::Diameter(Axis::X) => Axis::Y,
             Self::Diameter(Axis::Y | Axis::Z) => Axis::X,
         };
@@ -98,7 +102,7 @@ impl Change {
                 reach: reach.map(|corner| corner * factor),
             },
             Self::Resize { size, length, .. } => match size {
-                Size::Along(axis, end) => {
+                Size::Along(axis, end) | Size::Stretched(axis, end) => {
                     let opposite = reach[end.opposite() as usize][axis as usize];
                     reach[end as usize][axis as usize] = match end {
                         End::Min => opposite - length,
@@ -131,6 +135,12 @@ impl Change {
         for round in &mut changed.rounds {
             round.radius = self.radius(round, &own);
         }
+        if let Self::Resize { size, length, .. } = self
+            && let Size::Stretched(axis, end) = size
+        {
+            let stretch = Stretch::new(&own, axis, end, length);
+            changed.turn_sides(|normal| stretch.normal(normal));
+        }
         let after = self.own_box(own, position);
         if let Self::Resize { .. } = self {
             // It takes the kernel to work that out.
@@ -157,6 +167,7 @@ impl Change {
             Self::Resize { size, length, .. } => {
                 let grown = length - size.within(own);
                 match size {
+                    Size::Stretched(axis, end) => Stretch::new(own, axis, end, length).point(point),
                     Size::Along(axis, end) => {
                         let is_on_side = own.depth(point, axis, end) < own.rounding();
                         let outwards = own.frame.outwards(axis, end);

@@ -163,14 +163,19 @@ impl Mesh {
     /// The same body turned about a point, with its triangles still to be sorted.
     pub fn turned(&self, turn: DMat3, pivot: DVec3) -> Self {
         let mut turned = self.with_points(|point| pivot + turn * (point - pivot));
-        for vertex in &mut turned.vertices {
-            vertex.normal = (turn * vertex.normal.as_dvec3()).as_vec3();
-        }
-        for edge in &mut turned.edges {
-            edge.faces = edge.faces.map(|face| turn * face);
-        }
+        turned.turn_sides(|normal| turn * normal);
         turned.frame = turned.frame.turned(turn, pivot);
         turned
+    }
+
+    /// Makes every side look the way that this says of the way it looked.
+    pub fn turn_sides(&mut self, looks: impl Fn(DVec3) -> DVec3) {
+        for vertex in &mut self.vertices {
+            vertex.normal = looks(vertex.normal.as_dvec3()).as_vec3();
+        }
+        for edge in &mut self.edges {
+            edge.faces = edge.faces.map(&looks);
+        }
     }
 
     /// The same body inside `bounds` once it is this much higher, with its triangles sorted.

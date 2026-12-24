@@ -186,7 +186,7 @@ fn sizes(
             numbers.push(&number);
         } else {
             number.on_disabled_hover_text(
-                "Only flat sides straight across from each other can be moved. Scale still works.",
+                "With round parts, only a flat side that goes straight out can be moved. Scale still works.",
             );
         }
         let entered = entered.map(|length| Change::Resize {
@@ -609,18 +609,40 @@ mod tests {
         assert_eq!(rig.resized, [resized(Axis::Z)]);
     }
 
-    #[test]
-    fn a_size_with_a_slope_cannot_be_typed() {
-        let mut rig = Rig::resizing();
+    /// One with sizes that nothing else has.
+    fn ramp() -> Mesh {
         let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 33.0]];
         let outline = outline.map(|[y, z]| DVec3::new(0.0, y, z));
-        rig.sizes = sizes_of(&Mesh::prism(&outline, DVec3::X * 21.0, Vec3::ONE));
+        Mesh::prism(&outline, DVec3::X * 21.0, Vec3::ONE)
+    }
+
+    #[test]
+    fn a_size_with_a_slope_can_be_typed() {
+        let mut rig = Rig::resizing();
+        rig.sizes = sizes_of(&ramp());
+        rig.settle();
+        rig.type_at(2, "45");
+        rig.press(Key::Enter);
+        let higher = Change::Resize {
+            size: Size::Stretched(Axis::Z, End::Max),
+            called: Axis::Z,
+            length: 45.0,
+        };
+        assert_eq!(rig.resized, [higher]);
+    }
+
+    #[test]
+    fn a_size_with_a_slope_and_a_round_part_cannot_be_typed() {
+        let mut rig = Rig::resizing();
+        let mut body = ramp();
+        // A side that is lit as if it bulged.
+        body.vertices[0].normal = Vec3::new(0.0, -0.8, 0.6);
+        rig.sizes = sizes_of(&body);
         rig.settle();
         assert!(rig.screen.shows("40") && rig.screen.shows("33"));
         let at = rig.screen.find("40", 0);
         rig.with(|screen, ui| screen.hover(at, ui));
-        let reason =
-            "Only flat sides straight across from each other can be moved. Scale still works.";
+        let reason = "With round parts, only a flat side that goes straight out can be moved. Scale still works.";
         assert!(rig.screen.shows(reason));
         // Tab goes straight on to the scale.
         rig.type_at(1, "45");
