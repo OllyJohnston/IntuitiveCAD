@@ -24,6 +24,16 @@ impl Edge {
         (self.ends[1] - self.ends[0]).normalize()
     }
 
+    /// Of unit length, away from whichever end is at the point given.
+    pub fn leaving(&self, end: DVec3) -> DVec3 {
+        let [from, to] = self.ends;
+        if from.distance_squared(end) < to.distance_squared(end) {
+            self.direction()
+        } else {
+            -self.direction()
+        }
+    }
+
     /// Whether the edge runs along a line in the given direction, either way.
     pub fn is_along(&self, direction: DVec3) -> bool {
         self.direction().cross(direction).length() < PARALLEL_TOLERANCE
@@ -90,6 +100,10 @@ mod tests {
         assert_eq!(slope.length(), 50.0);
         assert_eq!(slope.axis(), None);
         assert!(slope.is_along(DVec3::new(0.0, -0.8, -0.6)));
+        for (end, along) in slope.ends.into_iter().zip([0.2, -0.2]) {
+            let expected = DVec3::new(0.0, 4.0, 3.0) * along;
+            assert!(slope.leaving(end).abs_diff_eq(expected, 1e-12));
+        }
     }
 
     #[test]

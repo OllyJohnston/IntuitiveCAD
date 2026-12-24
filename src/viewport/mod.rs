@@ -4,6 +4,7 @@ pub mod axes;
 pub mod box_edges;
 pub mod camera;
 pub mod changes;
+pub mod corners;
 pub mod faces;
 pub mod floor_contact;
 pub mod focus;

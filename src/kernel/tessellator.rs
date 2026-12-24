@@ -94,11 +94,15 @@ fn add_edges(mesh: &mut Mesh, shape: &Shape) {
         // Between two faces that look apart lies the outside of an edge that sticks out, and the
         // inside of one that is a corner to reach into.
         let sticks_out = !solid.contains(middle + (faces[0] - faces[1]) * CLEARANCE);
-        if let Some(ends) = straight_ends(&points)
-            && sticks_out
-        {
-            mesh.edges.push(box_edges::Edge { ends, faces });
-        }
+        let Some(ends) = straight_ends(&points) else {
+            continue;
+        };
+        let kind = if sticks_out {
+            &mut mesh.edges
+        } else {
+            &mut mesh.hollows
+        };
+        kind.push(box_edges::Edge { ends, faces });
     }
 }
 
@@ -162,9 +166,12 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::f64::consts::PI;
 
+    use glam::DMat3;
+
     use super::super::protocol::{Boolean, Fit};
     use super::super::shape::test_support::*;
     use super::*;
+    use crate::viewport::corners::Corner;
     use crate::viewport::floor_contact::{FloorContact, drops};
     use crate::viewport::joins::{self, Alignment, Join};
     use crate::viewport::picking::Ray;
@@ -385,6 +392,52 @@ mod tests {
         let expected = [(5, 4 + 4), (10, 4), (20, 4 + 4 + 2 + 4), (30, 2)];
         assert_eq!(lengths, expected.into());
         assert_eq!(meshed(&cube(20.0)).edges.len(), 12);
+    }
+
+    /// An upright wall on a plate, with a sloping rib between them that starts this far along X.
+    fn bracket(rib_start: f64) -> Mesh {
+        let block = |min: [f64; 3], size: [f64; 3]| {
+            let [min, size] = [min, size].map(DVec3::from_array);
+            Shape::cuboid(min, size, GREY).expect("a good block")
+        };
+        let plate = block([0.0, 0.0, -5.0], [40.0, 60.0, 5.0]);
+        let wall = block([0.0, 50.0, 0.0], [40.0, 10.0, 60.0]);
+        let outline = [[10.0, 0.0], [50.0, 0.0], [50.0, 30.0]];
+        let outline = outline.map(|[y, z]| DVec3::new(rib_start, y, z));
+        let rib = Shape::prism(&outline, DVec3::X * 10.0, GREY).expect("a good rib");
+        let bracket = plate.combine(&[&wall, &rib], Boolean::Union);
+        meshed(&bracket.expect("touching"))
+    }
+
+    fn angles(mesh: &Mesh) -> Vec<f64> {
+        let edges: Vec<_> = mesh.edges.iter().chain(&mesh.hollows).collect();
+        let corners = Corner::among(&edges);
+        let mut angles: Vec<_> = corners
+            .iter()
+            .map(|corner| corner.degrees().round())
+            .collect();
+        angles.sort_by(f64::total_cmp);
+        angles
+    }
+
+    #[test]
+    fn a_rib_flush_with_a_plate_shows_how_far_its_slope_turns_from_what_it_runs_into() {
+        // One of its sides carries straight on into the plate and the wall, so has no foot there.
+        assert_eq!(angles(&bracket(0.0)), [37.0, 53.0, 127.0, 143.0]);
+    }
+
+    #[test]
+    fn a_rib_on_a_plate_keeps_the_angles_at_both_ends_of_its_slope() {
+        let bracket = bracket(15.0);
+        let moved = bracket.moved(DVec3::new(3.0, 4.0, 5.0));
+        let turned = bracket.turned(DMat3::from_rotation_z(0.5), DVec3::ONE);
+        for mesh in [bracket, moved, turned] {
+            assert_eq!(
+                angles(&mesh),
+                [37.0, 37.0, 53.0, 53.0],
+                "on both sides of the rib"
+            );
+        }
     }
 
     #[test]

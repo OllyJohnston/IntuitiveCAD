@@ -77,6 +77,8 @@ pub struct Mesh {
     pub indices: Vec<u32>,
     /// The straight edges that stick out, which are the ones to measure.
     pub edges: Vec<Edge>,
+    /// The other straight edges, which are corners to reach into, such as where a rib meets a plate.
+    pub hollows: Vec<Edge>,
     /// The sides that go all the way round, to measure as well.
     pub rounds: Vec<Round>,
     /// The box around the exact points that `vertices` rounds, for a body from the kernel.
@@ -173,7 +175,7 @@ impl Mesh {
         for vertex in &mut self.vertices {
             vertex.normal = looks(vertex.normal.as_dvec3()).as_vec3();
         }
-        for edge in &mut self.edges {
+        for edge in self.edges.iter_mut().chain(&mut self.hollows) {
             edge.faces = edge.faces.map(&looks);
         }
     }
@@ -231,7 +233,8 @@ impl Mesh {
         for position in vertices.chain(outline) {
             *position = goes_to(position.as_dvec3()).as_vec3();
         }
-        let edges = mesh.edges.iter_mut().flat_map(|edge| &mut edge.ends);
+        let edges = mesh.edges.iter_mut().chain(&mut mesh.hollows);
+        let edges = edges.flat_map(|edge| &mut edge.ends);
         let rounds = mesh.rounds.iter_mut().flat_map(|round| &mut round.ends);
         let others = mesh.reach.iter_mut().flatten().chain(&mut mesh.middle);
         for point in edges.chain(rounds).chain(others) {

@@ -1,5 +1,6 @@
 //! Immediate-mode panels drawn over the viewport.
 
+mod angle_marks;
 pub mod body_menu;
 pub mod compass;
 pub mod drag_label;

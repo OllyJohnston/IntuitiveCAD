@@ -1,4 +1,4 @@
-//! The sizes of one body, each drawn along an edge that has it.
+//! The sizes of one body, each drawn along an edge that has it, and the angles beside its slopes.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -6,6 +6,7 @@ use std::sync::Arc;
 use egui::{Color32, FontId, Galley, LayerId, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2};
 use glam::{DVec2, DVec3};
 
+use super::angle_marks::{AngleMark, Arc as AngleArc, angle_marks};
 use super::floor_tags::Space;
 use super::floor_tags::description;
 use super::{BACKDROP, is_under_panel, to_color};
@@ -23,7 +24,7 @@ const SLOPE_COLOR: Color32 = Color32::from_gray(225);
 const PADDING: Vec2 = Vec2::new(6.0, 3.0);
 /// Just enough to leave the marks of where a body meets the floor showing beside the line.
 const OFFSET: f32 = 3.0;
-const LINE_WIDTH: f32 = 2.0;
+pub(super) const LINE_WIDTH: f32 = 2.0;
 /// How far apart, in points, two lines must be for both to give the same size.
 const REPEAT_GAP: f32 = 40.0;
 /// The cosine of the widest angle, 25 degrees, at which a face still counts as seen straight on.
@@ -31,7 +32,7 @@ const STRAIGHT_ON: f64 = 0.906;
 /// Edges nearer in height than this many millimetres are level with each other.
 const LEVEL_TOLERANCE: f64 = 1e-5;
 /// Keeps a line apart from a surface of much the same colour.
-const OUTLINE_WIDTH: f32 = 4.0;
+pub(super) const OUTLINE_WIDTH: f32 = 4.0;
 const TICK_HALF_LENGTH: f32 = 5.0;
 /// The least line to leave showing on either side of a label that is on it.
 const LINE_SHOWING: f32 = 8.0;
@@ -57,6 +58,7 @@ const FINENESS: f64 = 1e-3;
 #[derive(Default)]
 pub struct SizeLabels {
     sizes: Vec<Size>,
+    angles: Vec<Angle>,
     /// The space taken up, in points.
     pub taken: Vec<Rect>,
 }
@@ -66,6 +68,12 @@ struct Size {
     label: Rect,
     text: Arc<Galley>,
     color: Color32,
+}
+
+struct Angle {
+    arc: AngleArc,
+    label: Rect,
+    text: Arc<Galley>,
 }
 
 /// One edge around a face seen straight on, where every side has its own size. Elsewhere, edges
@@ -96,8 +104,9 @@ impl SizeLabels {
         space: &Space,
     ) -> Self {
         let gaps = gaps(camera, viewport, bodies, measured, unit);
-        let sizes = measures(camera, viewport, bodies, measured, unit);
-        let placed = Self::fit(ctx, sizes.iter().chain(&gaps), space);
+        let [sizes, repeats] = measures(camera, viewport, bodies, measured, unit);
+        let angles = angle_marks(camera, viewport, bodies, measured, ctx.pixels_per_point());
+        let placed = Self::fit(ctx, [&sizes, &[]], &angles, [&repeats, &gaps], space);
         let has_room = |gap: &Measure| {
             let mut texts = placed.sizes.iter().map(|size| size.text.text());
             texts.any(|text| text == gap.text)
@@ -106,37 +115,76 @@ impl SizeLabels {
             return placed;
         }
         // Rather a size less than a gap that nothing tells of.
-        Self::fit(ctx, gaps.iter().chain(&sizes), space)
+        Self::fit(ctx, [&gaps, &sizes], &angles, [&repeats, &[]], space)
     }
 
     /// Finds room for as many as possible, those that come first having the first choice.
-    fn fit<'a>(
+    fn fit(
+        ctx: &egui::Context,
+        first: [&[Measure]; 2],
+        angles: &[AngleMark],
+        last: [&[Measure]; 2],
+        space: &Space,
+    ) -> Self {
+        let mut placed = Self::default();
+        placed.add_sizes(ctx, first.into_iter().flatten(), space);
+        placed.add_angles(ctx, angles, space);
+        placed.add_sizes(ctx, last.into_iter().flatten(), space);
+        placed
+    }
+
+    fn is_free(&self, ctx: &egui::Context, label: Rect, space: &Space) -> bool {
+        let mut taken = self.taken.iter().chain(&space.taken);
+        space.room.contains_rect(label)
+            && !taken.any(|other| other.intersects(label))
+            && !is_under_panel(ctx, label)
+    }
+
+    fn add_angles(&mut self, ctx: &egui::Context, angles: &[AngleMark], space: &Space) {
+        for angle in angles {
+            let text = laid_out(ctx, &angle.text);
+            let size = text.size() + 2.0 * PADDING;
+            // It starts and ends on edges, so it may cross lines but not what is written on them.
+            let covering: Vec<_> = self.labels().chain(space.taken.iter().copied()).collect();
+            let is_clear = |arc: &&AngleArc| {
+                arc.space().all(|part| {
+                    let is_over = |label: &Rect| label.intersects(part);
+                    space.room.contains_rect(part) && !covering.iter().any(is_over)
+                })
+            };
+            let found = angle.arcs.iter().filter(is_clear).find_map(|arc| {
+                let is_beside = |label: &Rect| !arc.space().any(|part| part.intersects(*label));
+                arc.places(size)
+                    .find(|label| is_beside(label) && self.is_free(ctx, *label, space))
+                    .map(|label| (arc.clone(), label))
+            });
+            if let Some((arc, label)) = found {
+                self.taken.push(label);
+                self.taken.extend(arc.space());
+                self.angles.push(Angle { arc, label, text });
+            }
+        }
+    }
+
+    fn add_sizes<'a>(
+        &mut self,
         ctx: &egui::Context,
         measures: impl Iterator<Item = &'a Measure>,
         space: &Space,
-    ) -> Self {
-        let painter = ctx.layer_painter(LayerId::background());
-        let mut placed = Self::default();
+    ) {
         for measure in measures {
-            let font = FontId::proportional(TEXT_SIZE);
-            let text = painter.layout_no_wrap(measure.text.clone(), font, TEXT_COLOR);
+            let text = laid_out(ctx, &measure.text);
             let size = text.size() + 2.0 * PADDING;
-            let is_free = |label: &Rect| {
-                space.room.contains_rect(*label)
-                    && !(placed.taken.iter().chain(&space.taken))
-                        .any(|other| other.intersects(*label))
-                    && !is_under_panel(ctx, *label)
-            };
             let color = measure.color;
             let is_repeat = |line: &Line| {
-                placed.sizes.iter().any(|size| {
+                self.sizes.iter().any(|size| {
                     size.color == color
                         && size.text.text() == text.text()
                         && size.line.gap_to(line) < REPEAT_GAP
                 })
             };
             let is_covered = |line: &Line| {
-                let mut labels = placed.sizes.iter().map(|size| size.label);
+                let mut labels = self.labels();
                 labels.any(|label| line.space().any(|part| part.intersects(label)))
             };
             let found = measure
@@ -147,12 +195,14 @@ impl SizeLabels {
                 .find_map(|line| {
                     let around_end = measure.is_gap.then(|| line.around_end(size));
                     let mut places = around_end.into_iter().flatten().chain(line.places(size));
-                    places.find(is_free).map(|label| (line, label))
+                    places
+                        .find(|label| self.is_free(ctx, *label, space))
+                        .map(|label| (line, label))
                 });
             if let Some((line, label)) = found {
-                placed.taken.push(label);
-                placed.taken.extend(line.space());
-                placed.sizes.push(Size {
+                self.taken.push(label);
+                self.taken.extend(line.space());
+                self.sizes.push(Size {
                     line,
                     label,
                     text,
@@ -160,15 +210,22 @@ impl SizeLabels {
                 });
             }
         }
-        placed
     }
 
-    /// Draws the line that each size measures, beneath whatever a body is resized by.
+    fn labels(&self) -> impl Iterator<Item = Rect> {
+        let sizes = self.sizes.iter().map(|size| size.label);
+        sizes.chain(self.angles.iter().map(|angle| angle.label))
+    }
+
+    /// Draws the line or arc that each label belongs to, beneath whatever a body is resized by.
     pub fn draw_lines(&self, ctx: &egui::Context) {
         // Beneath the panels, and out of the way of the pointer.
         let painter = ctx.layer_painter(LayerId::background());
         for size in &self.sizes {
             size.line.draw(&painter, size.color);
+        }
+        for angle in &self.angles {
+            angle.arc.draw(&painter, SLOPE_COLOR);
         }
     }
 
@@ -176,12 +233,22 @@ impl SizeLabels {
     /// crosses one.
     pub fn draw_labels(self, ctx: &egui::Context) {
         let painter = ctx.layer_painter(LayerId::background());
-        for size in self.sizes {
-            let border = Stroke::new(1.0, size.color);
-            painter.rect(size.label, 4, BACKDROP, border, StrokeKind::Inside);
-            painter.galley(size.label.min + PADDING, size.text, TEXT_COLOR);
+        let sizes = self.sizes.into_iter();
+        let sizes = sizes.map(|size| (size.label, size.text, size.color));
+        let angles = self.angles.into_iter();
+        let angles = angles.map(|angle| (angle.label, angle.text, SLOPE_COLOR));
+        for (label, text, color) in sizes.chain(angles) {
+            let border = Stroke::new(1.0, color);
+            painter.rect(label, 4, BACKDROP, border, StrokeKind::Inside);
+            painter.galley(label.min + PADDING, text, TEXT_COLOR);
         }
     }
+}
+
+fn laid_out(ctx: &egui::Context, text: &str) -> Arc<Galley> {
+    let painter = ctx.layer_painter(LayerId::background());
+    let font = FontId::proportional(TEXT_SIZE);
+    painter.layout_no_wrap(text.to_owned(), font, TEXT_COLOR)
 }
 
 /// How far above the floor each raised part of a body is.
@@ -227,15 +294,15 @@ fn gaps(
     gaps
 }
 
-/// Every size to show, new ones before repeats and longest first, each with the best edge to show
-/// it on first.
+/// Every size to show, and apart from those the ones that only repeat a size. The longest come
+/// first, each with the best edge to show it on first.
 fn measures(
     camera: &Camera,
     viewport: DVec2,
     bodies: &[Mesh],
     measured: usize,
     unit: LengthUnit,
-) -> Vec<Measure> {
+) -> [Vec<Measure>; 2] {
     let mut measures: Vec<Measure> = Vec::new();
     let sides = sides_of(camera, &bodies[measured], unit);
     let sight = camera.sight_to(middle_of(&sides)).normalize();
@@ -281,7 +348,7 @@ fn measures(
         let nearest_first = || a.lines[0].compare(&b.lines[0]);
         b.length.total_cmp(&a.length).then_with(nearest_first)
     });
-    different_first(measures)
+    without_repeats(measures)
 }
 
 /// Something to measure along, and what to say there.
@@ -321,8 +388,8 @@ fn middle_of(sides: &[Side]) -> DVec3 {
     (min + max) / 2.0
 }
 
-/// Moves sizes already given elsewhere to the end, so that they never crowd out new ones.
-fn different_first(measures: Vec<Measure>) -> Vec<Measure> {
+/// Sets sizes already given elsewhere apart, so that they never crowd out new ones.
+fn without_repeats(measures: Vec<Measure>) -> [Vec<Measure>; 2] {
     let mut different: Vec<Measure> = Vec::new();
     let mut repeats = Vec::new();
     for measure in measures {
@@ -333,8 +400,7 @@ fn different_first(measures: Vec<Measure>) -> Vec<Measure> {
             different.push(measure);
         }
     }
-    different.append(&mut repeats);
-    different
+    [different, repeats]
 }
 
 /// The part of an edge that is in sight, and which way to stand off from the body.
@@ -534,8 +600,11 @@ mod tests {
     use super::*;
     use crate::kernel::protocol::BodyId;
     use crate::mover::{Grip, Mover};
+    use crate::ui::to_point;
     use crate::ui::{owns_pointer, size_handles};
+    use crate::viewport::axes::Axis;
     use crate::viewport::camera::StandardView;
+    use crate::viewport::changes::{self, Change, End};
     use crate::viewport::floor_contact::FloorContact;
     use crate::viewport::handles::size_handles;
     use crate::viewport::sizes::Sizes;
@@ -557,6 +626,8 @@ mod tests {
         labels: Vec<(String, Rect)>,
         /// The words of every label and the ends of the line it measures, in points.
         lines: Vec<(String, [Pos2; 2])>,
+        /// The words of every angle and the arc it is of, in points.
+        arcs: Vec<(String, Vec<Pos2>)>,
         taken: Vec<Rect>,
     }
 
@@ -565,6 +636,12 @@ mod tests {
             let mut words: Vec<_> = self.labels.iter().map(|(text, _)| text.as_str()).collect();
             words.sort_unstable();
             words
+        }
+
+        fn angles(&self) -> Vec<&str> {
+            let mut angles: Vec<_> = self.arcs.iter().map(|(text, _)| text.as_str()).collect();
+            angles.sort_unstable();
+            angles
         }
     }
 
@@ -608,6 +685,8 @@ mod tests {
                 shown.taken.clone_from(&labels.taken);
                 let line = |size: &Size| (size.text.text().to_owned(), size.line.measure());
                 shown.lines = labels.sizes.iter().map(line).collect();
+                let arc = |angle: &Angle| (angle.text.text().to_owned(), angle.arc.points.clone());
+                shown.arcs = labels.angles.iter().map(arc).collect();
                 labels.draw_lines(ctx);
                 labels.draw_labels(ctx);
             });
@@ -881,8 +960,11 @@ mod tests {
                     ..Default::default()
                 };
                 let mut output = ctx.run_pass(input, |ctx| {
-                    let sizes = measures(camera, VIEWPORT, bodies, 0, LengthUnit::Millimetre);
-                    let sizes = SizeLabels::fit(ctx, sizes.iter(), &Space::all_of(room(ctx))).sizes;
+                    let unit = LengthUnit::Millimetre;
+                    let [sizes, repeats] = measures(camera, VIEWPORT, bodies, 0, unit);
+                    let space = Space::all_of(room(ctx));
+                    let sizes = SizeLabels::fit(ctx, [&sizes, &repeats], &[], [&[], &[]], &space);
+                    let sizes = sizes.sizes;
                     words = sizes
                         .iter()
                         .map(|size| size.text.text().to_owned())
@@ -1068,6 +1150,145 @@ mod tests {
             for (text, line) in shown.lines {
                 assert!(is_true_of(&camera, &ramp[0], &text, line), "{text}");
             }
+        }
+    }
+
+    const RAMP_MIDDLE: DVec3 = DVec3::new(-80.0, 45.0, 12.0);
+
+    /// The one in the scene, 40 mm deep, made this high.
+    fn ramp(height: f64) -> Mesh {
+        let ramp = test_scene::bodies().remove(4);
+        let contact = FloorContact::of(&ramp).expect("not empty");
+        let change = Change::Resize {
+            size: changes::Size::Stretched(Axis::Z, End::Max),
+            called: Axis::Z,
+            length: height,
+        };
+        change.apply(&ramp, &contact).expect("something is left").0
+    }
+
+    #[test]
+    fn a_triangle_shows_the_angles_at_both_ends_of_its_long_side_as_well_as_its_sizes() {
+        for (bearing, height) in [(0.0, 0.0), (180.0, 0.0), (15.0, 10.0), (35.0, 30.0)] {
+            let camera = around(RAMP_MIDDLE, bearing, height, 120.0);
+            for (rise, expected) in [
+                (30.0, ["36.87°", "53.13°"]),
+                (36.0, ["41.99°", "48.01°"]),
+                (40.0, ["45°", "45°"]),
+            ] {
+                let shown = in_mm(&camera, &[ramp(rise)]);
+                let place = format!("{rise} mm high from {bearing}°, {height}° up");
+                assert_eq!(shown.angles(), expected, "{place}");
+                let long_side = LengthUnit::Millimetre.describe(rise.hypot(40.0));
+                for length in [&*format!("{rise} mm"), "40 mm", &long_side] {
+                    assert!(shown.words().contains(&length), "{length}, {place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_angle_is_shown_with_an_arc_from_one_edge_to_the_other() {
+        let body = ramp(30.0);
+        for scale in [1.0, 1.5] {
+            for bearing in [-40.0, 0.0, 30.0] {
+                let camera = around(RAMP_MIDDLE, bearing, 25.0, 120.0);
+                let ctx = egui::Context::default();
+                let unit = LengthUnit::Millimetre;
+                let shown = sizes(&ctx, &camera, slice::from_ref(&body), unit, scale);
+                assert_eq!(shown.arcs.len(), 2);
+                for (text, arc) in &shown.arcs {
+                    let is_on_an_edge = |at: Pos2| {
+                        body.edges.iter().any(|edge| {
+                            let [from, to] = edge
+                                .ends
+                                .map(|end| camera.pixel_of(end, VIEWPORT).unwrap())
+                                .map(|at| to_point(at, scale));
+                            let along = to - from;
+                            let share = (at - from).dot(along) / along.length_sq();
+                            at.distance(from + along * share.clamp(0.0, 1.0)) < 0.1
+                        })
+                    };
+                    let (first, last) = (arc[0], arc[arc.len() - 1]);
+                    let place = format!("{text} from {bearing}° at x{scale}");
+                    assert!(is_on_an_edge(first) && is_on_an_edge(last), "{place}");
+                    assert!(!is_on_an_edge(arc[arc.len() / 2]), "{place}");
+                    assert!(first.distance(last) > 8.0, "{place}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_angles_can_be_read_from_wherever_their_side_is_seen_and_leave_handles_free() {
+        let mut body = ramp(30.0);
+        body.sort_triangles();
+        let sizes = Sizes::of(&body, &FloorContact::of(&body).expect("not empty"));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let input = || RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        for height in [-20, 5, 25, 45] {
+            for bearing in (-60..=60).step_by(15).chain((120..=240).step_by(15)) {
+                let camera = around(RAMP_MIDDLE, bearing.into(), height.into(), 110.0);
+                let handles = size_handles(&camera, VIEWPORT, &sizes, 1.0);
+                let spaces = size_handles::spaces(&handles, 1.0);
+                for taken in [Vec::new(), spaces] {
+                    let space = Space {
+                        room: screen,
+                        taken,
+                    };
+                    let mut output = ctx.run_pass(input(), |ctx| {
+                        let unit = LengthUnit::Millimetre;
+                        let bodies = slice::from_ref(&body);
+                        let shown =
+                            SizeLabels::place(ctx, &camera, VIEWPORT, bodies, 0, unit, &space);
+                        let place = format!(
+                            "{bearing}°, {height}° up, beside {} handles",
+                            space.taken.len()
+                        );
+                        // At a steep slant, a handle can fill one of the corners.
+                        let sight = camera.sight_to(RAMP_MIDDLE).normalize();
+                        let is_slanted = sight.x.abs() < 0.4;
+                        let least = if is_slanted && !space.taken.is_empty() {
+                            1
+                        } else {
+                            2
+                        };
+                        assert!(shown.angles.len() >= least, "from {place}");
+                        let labels: Vec<_> = shown.labels().collect();
+                        for (index, label) in labels.iter().enumerate() {
+                            let others = labels[..index].iter().chain(&space.taken);
+                            let arcs = shown.angles.iter().flat_map(|angle| angle.arc.space());
+                            let others: Vec<_> = others.copied().chain(arcs).collect();
+                            let is_clear = others.iter().all(|other| !other.intersects(*label));
+                            assert!(is_clear, "{label} from {place}");
+                        }
+                    });
+                    output.textures_delta.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn angles_are_not_shown_through_anything_or_from_behind() {
+        let straight_on = around(RAMP_MIDDLE, 0.0, 10.0, 120.0);
+        let wall = body([Vec3::new(-50.0, 0.0, -20.0), Vec3::new(-48.0, 90.0, 60.0)]);
+        assert_eq!(in_mm(&straight_on, &[ramp(30.0)]).arcs.len(), 2);
+        assert!(in_mm(&straight_on, &[ramp(30.0), wall]).arcs.is_empty());
+        // Facing the slope, from where both flat ends are seen edge-on.
+        let along = around(RAMP_MIDDLE, -90.0, 30.0, 120.0);
+        assert!(in_mm(&along, &[ramp(30.0)]).arcs.is_empty());
+    }
+
+    #[test]
+    fn a_block_shows_no_angles() {
+        for bearing in (0..360).step_by(30) {
+            let shown = in_mm(&from(bearing.into(), 30.0, 200.0), &[body(BLOCK)]);
+            assert!(shown.arcs.is_empty());
         }
     }
 

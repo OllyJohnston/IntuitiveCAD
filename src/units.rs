@@ -139,6 +139,12 @@ pub fn degrees(angle: f64) -> String {
     format!("{}", (angle * 1000.0).round() / 1000.0 + 0.0)
 }
 
+/// How wide a corner is, in words. It is read off a body, so it is rounded further than an angle
+/// that somebody typed.
+pub fn corner_angle(degrees: f64) -> String {
+    format!("{}°", (degrees * 100.0).round() / 100.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::LengthUnit::*;
@@ -157,6 +163,17 @@ mod tests {
             (Inch, 250.0, "9.8425 in"),
         ] {
             assert_eq!(unit.describe(length), expected);
+        }
+    }
+
+    #[test]
+    fn corners_are_given_to_two_decimals_at_most() {
+        for (degrees, expected) in [
+            (41.987_212, "41.99°"),
+            (45.000_000_1, "45°"),
+            (30.5, "30.5°"),
+        ] {
+            assert_eq!(corner_angle(degrees), expected);
         }
     }
 
