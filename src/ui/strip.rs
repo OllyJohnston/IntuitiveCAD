@@ -1,6 +1,8 @@
 //! What the strips above the toolbar have in common: where they sit, and how Tab reaches them.
 
-use egui::{Align2, Area, FocusDirection, Frame, Id, Key, Modifiers, Rect, Response, Ui, Vec2};
+use egui::{
+    Align2, Area, FocusDirection, Frame, Id, Key, Modifiers, Rect, Response, Ui, UiBuilder, Vec2,
+};
 
 use super::{BACKDROP, PANEL_GAP, length_box, to_color};
 use crate::viewport::guides::OVERHANG_COLOR;
@@ -60,7 +62,9 @@ pub fn show<R>(
             ui.spacing_mut().interact_size = NUMBER_SIZE;
             ui.spacing_mut().item_spacing.x = NAME_GAP;
             let mut numbers = Numbers::default();
-            let result = contents(ui, &mut numbers);
+            // With an id of its own, a reason that comes or goes does not end what is being typed.
+            let own = UiBuilder::new().scope_id(id.with("contents"));
+            let result = ui.scope_builder(own, |ui| contents(ui, &mut numbers)).inner;
             ui.data_mut(|data| data.insert_temp(id, numbers.focus));
             result
         });

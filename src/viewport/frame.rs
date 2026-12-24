@@ -7,6 +7,7 @@ use super::changes::{End, rounding};
 use super::floor_contact::FloorContact;
 use super::mesh::{Mesh, bounds_of};
 use super::round::Round;
+use super::timber::Mitres;
 
 /// Parts of a direction this close to nothing or to one are exactly that, so that quarter turns
 /// come out exact however they are made up.
@@ -128,10 +129,22 @@ pub struct OwnBox {
     pub frame: Frame,
     /// Its lowest and highest corner, as seen in that frame.
     pub reach: [DVec3; 2],
+    /// How the ends of the body slope, if it is a timber with a mitre.
+    pub mitres: Option<Mitres>,
 }
 
 impl OwnBox {
     pub fn of(mesh: &Mesh, contact: &FloorContact) -> Self {
+        let own = Self::around(mesh, contact);
+        let mitres = Mitres::of(mesh, own.frame, own.reach);
+        Self {
+            mitres: mitres.filter(|mitres| !mitres.is_square()),
+            ..own
+        }
+    }
+
+    /// The box alone.
+    fn around(mesh: &Mesh, contact: &FloorContact) -> Self {
         let frame = mesh.frame;
         if frame.turn == DMat3::IDENTITY {
             return Self::upright(contact.bounds);
@@ -143,7 +156,11 @@ impl OwnBox {
         let rounds = mesh.rounds.iter().filter(|round| !round.is_hole);
         let rounds = rounds.flat_map(|round| round.seen_in(frame).bounds());
         let reach = bounds_of(reach.into_iter().flatten().chain(rounds));
-        reach.map_or(Self::upright(contact.bounds), |reach| Self { frame, reach })
+        reach.map_or(Self::upright(contact.bounds), |reach| Self {
+            frame,
+            reach,
+            mitres: None,
+        })
     }
 
     /// That of a body that has not been turned.
@@ -151,7 +168,18 @@ impl OwnBox {
         Self {
             frame: Frame::default(),
             reach: bounds,
+            mitres: None,
         }
+    }
+
+    /// The same box with the side at one end moved, so that it is this long.
+    pub fn with_length(mut self, axis: Axis, end: End, length: f64) -> Self {
+        let opposite = self.reach[end.opposite() as usize][axis as usize];
+        self.reach[end as usize][axis as usize] = match end {
+            End::Min => opposite - length,
+            End::Max => opposite + length,
+        };
+        self
     }
 
     /// The corner at these ends.
@@ -290,6 +318,7 @@ mod tests {
     #[test]
     fn the_box_along_the_axes_just_holds_all_the_corners() {
         let own = OwnBox {
+            mitres: None,
             frame: Frame::default().turned(turn(Axis::X, 30.0) * turn(Axis::Z, 200.0), DVec3::ONE),
             reach: [DVec3::new(-3.0, 0.0, 2.0), DVec3::new(8.0, 5.0, 4.0)],
         };

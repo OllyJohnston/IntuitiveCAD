@@ -218,8 +218,10 @@ mod tests {
     use crate::viewport::axes::Axis;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::Standing;
+    use crate::viewport::frame::OwnBox;
     use crate::viewport::mesh::Mesh;
     use crate::viewport::rotation::Rotation;
+    use crate::viewport::timber::{Mitre, Timber};
 
     const BLOCK: BodyId = BodyId(1);
     const DRILL: BodyId = BodyId(2);
@@ -612,6 +614,84 @@ mod tests {
             .collect();
         model.sort();
         model
+    }
+
+    #[test]
+    fn a_mitre_and_a_later_size_do_not_depend_on_each_other() {
+        let timber = KernelCommand::CreateBox {
+            body: BLOCK,
+            min: DVec3::ZERO,
+            size: DVec3::new(200.0, 40.0, 20.0),
+            color: Vec3::ONE,
+        };
+        let mitre = KernelCommand::MitreEnd {
+            body: BLOCK,
+            mitre: Mitre {
+                along: Axis::X,
+                end: End::Max,
+                short: (Axis::Y, End::Min),
+                degrees: 30.0,
+            },
+        };
+        let wider = KernelCommand::ResizeBody {
+            body: BLOCK,
+            size: Size::Along(Axis::Y, End::Min),
+            called: Axis::Y,
+            length: 60.0,
+        };
+        let stands = |modeler: &Modeler| {
+            let body = &modeler.bodies[&BLOCK];
+            let own = OwnBox::of(&body.mesh, &body.contact);
+            let slant = Timber::new(&own, Axis::X).slant(End::Max);
+            let size = (own.reach[1] - own.reach[0]).round();
+            (size.to_array(), slant.map(|slant| slant.degrees().round()))
+        };
+        // Made while the mitre is there, and while it is switched off.
+        for on in [true, false] {
+            let mut modeler = Modeler::default();
+            for command in [timber.clone(), mitre.clone()] {
+                modeler.execute(command);
+            }
+            let step = modeler.past().rows[1].step;
+            modeler.execute(KernelCommand::SwitchStep { step, on });
+            let resized = modeler.execute(wider.clone());
+            assert!(
+                matches!(resized, KernelResult::MeshUpdate { .. }),
+                "{resized:?}"
+            );
+            for (on, slant) in [(false, None), (true, Some(30.0))] {
+                modeler.execute(KernelCommand::SwitchStep { step, on });
+                assert_eq!(stands(&modeler), ([200.0, 60.0, 20.0], slant));
+                let rows = modeler.past().rows;
+                assert_eq!(rows[2].state, RowState::InEffect);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mitre_is_undone_and_redone_in_one_step() {
+        let mut modeler = Modeler::default();
+        let mitre = Mitre {
+            along: Axis::X,
+            end: End::Max,
+            short: (Axis::Y, End::Min),
+            degrees: 45.0,
+        };
+        modeler.execute(KernelCommand::CreateBox {
+            body: BLOCK,
+            min: DVec3::ZERO,
+            size: DVec3::new(200.0, 40.0, 20.0),
+            color: Vec3::ONE,
+        });
+        let square = model(&modeler);
+        let body = BLOCK;
+        updated(modeler.execute(KernelCommand::MitreEnd { body, mitre }));
+        let mitred = model(&modeler);
+        assert!(mitred != square);
+        modeler.execute(KernelCommand::Undo);
+        assert_eq!(model(&modeler), square);
+        modeler.execute(KernelCommand::Redo);
+        assert_eq!(model(&modeler), mitred);
     }
 
     fn rebuilt(result: KernelResult) -> (Vec<BodyId>, Vec<BodyId>) {

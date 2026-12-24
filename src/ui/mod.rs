@@ -14,6 +14,8 @@ mod length_box;
 pub mod marker;
 pub mod merge_strip;
 pub mod met;
+pub mod mitre_marks;
+mod mitre_strip;
 pub mod move_arrows;
 pub mod move_strip;
 pub mod painter;
@@ -103,6 +105,11 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
 /// Whether a key went down an odd number of times, not counting repeats from holding it, key
 /// combinations or typing.
 pub fn is_pressed(ctx: &egui::Context, wanted: Key) -> bool {
+    went_down(ctx, wanted) && !owns_keyboard(ctx)
+}
+
+/// The same as [`is_pressed`], but while typing as well.
+fn went_down(ctx: &egui::Context, wanted: Key) -> bool {
     let is_press = |event: &&Event| {
         matches!(
             event,
@@ -111,7 +118,7 @@ pub fn is_pressed(ctx: &egui::Context, wanted: Key) -> bool {
         )
     };
     let presses = ctx.input(|input| input.events.iter().filter(is_press).count());
-    presses % 2 == 1 && !owns_keyboard(ctx)
+    presses % 2 == 1
 }
 
 /// Takes a press of Escape, so that it does only one thing.

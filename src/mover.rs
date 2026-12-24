@@ -1,5 +1,7 @@
 //! Changing bodies by dragging or typing, and the wait for the kernel to follow.
 
+use std::mem;
+
 use glam::DVec3;
 
 use crate::kernel::protocol::{BodyId, KernelCommand, KernelResult};
@@ -13,6 +15,7 @@ use crate::viewport::picking::{MIN_SLOPE, Ray, plane_under};
 use crate::viewport::rotation::{FULL_TURN, Rotation};
 use crate::viewport::sizes::{Pull, Side, Sizes};
 use crate::viewport::surroundings::{Share, Surroundings};
+use crate::viewport::timber::{Mitres, TOO_SHORT, Timber};
 
 /// How far from the origin, in millimetres, a body can be moved.
 pub const REACH: f64 = 100_000.0;
@@ -63,7 +66,7 @@ impl Grip {
 
 /// The point on a line that a ray passes nearest to. There is none when it is aimed too nearly
 /// along the line, or when that point is behind it.
-fn nearest_on_line(from: DVec3, along: DVec3, ray: Ray) -> Option<DVec3> {
+pub fn nearest_on_line(from: DVec3, along: DVec3, ray: Ray) -> Option<DVec3> {
     let origin = ray.origin - from;
     let slant = along.dot(ray.direction);
     let spread = 1.0 - slant * slant;
@@ -244,7 +247,18 @@ impl Carried {
             }
         };
         let least = side.least.max(SIZE_LIMITS.0);
-        length.clamp(least, SIZE_LIMITS.1.max(least))
+        length.clamp(least, self.most_for(side.size).max(least))
+    }
+
+    /// The most that a size can be made, which mitres can leave no length for.
+    fn most_for(&self, size: Size) -> f64 {
+        let most = match (size, self.own.mitres) {
+            (Size::Along(axis, _), Some(mitres)) => {
+                Timber::new(&self.own, mitres.along).limits(axis)[1]
+            }
+            _ => f64::INFINITY,
+        };
+        most.min(SIZE_LIMITS.1)
     }
 }
 
@@ -261,9 +275,14 @@ fn scale_limits(own: &OwnBox) -> [f64; 2] {
 /// Why a body cannot be changed that way, in words for the user.
 fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> {
     let (least, most) = SIZE_LIMITS;
+    let after = change.own_box(sizes.own, sizes.position);
+    let is_too_short = |mitres: Mitres| Timber::new(&after, mitres.along).shortest() < least;
+    if after.mitres.is_some_and(is_too_short) {
+        return Some(TOO_SHORT.into());
+    }
     let is_within = match change {
         // What they come to is put right as they are asked for.
-        Change::Move(_) | Change::Rotate(_) => true,
+        Change::Move(_) | Change::Rotate(_) | Change::Mitre(_) => true,
         Change::Resize { size, length, .. } => {
             let side = sizes.sides.iter().find(|side| side.size == size);
             if length >= least && side.is_some_and(|side| length < side.least) {
@@ -285,6 +304,8 @@ pub struct Mover {
     carried: Option<Carried>,
     /// The changes that the kernel has yet to answer, in the order they were asked for.
     asked: Vec<(BodyId, Change)>,
+    /// A change that is shown, but only asked for once it is to be kept.
+    tried: Option<(BodyId, Change)>,
     /// The body that the last change was not possible for, and why, in words for the user.
     failure: Option<(BodyId, String)>,
 }
@@ -322,6 +343,22 @@ impl Mover {
     pub fn release(&mut self) -> Option<KernelCommand> {
         let carried = self.carried.take()?;
         Some(self.expect(carried.body, carried.change?))
+    }
+
+    /// Shows a change without asking for it, in place of any other. Returns the bodies that then look
+    /// different.
+    pub fn try_out(&mut self, tried: Option<(BodyId, Change)>) -> Vec<BodyId> {
+        if self.tried == tried {
+            return Vec::new();
+        }
+        let bodies = [mem::replace(&mut self.tried, tried), tried];
+        bodies.into_iter().flatten().map(|(body, _)| body).collect()
+    }
+
+    /// Works out what to ask of the kernel to keep the change that is being tried out.
+    pub fn keep_tried(&mut self) -> Option<KernelCommand> {
+        let (body, change) = self.tried.take()?;
+        Some(self.expect(body, change))
     }
 
     /// Puts back what was being carried.
@@ -381,7 +418,10 @@ impl Mover {
     pub fn pending(&self, body: BodyId) -> Vec<Change> {
         let asked = self.asked.iter().copied();
         let carried = self.carried.and_then(|it| Some((it.body, it.change?)));
-        let own = asked.chain(carried).filter(|(changed, _)| *changed == body);
+        let own = asked
+            .chain(carried)
+            .chain(self.tried)
+            .filter(|(changed, _)| *changed == body);
         own.map(|(_, change)| change).collect()
     }
 
@@ -427,6 +467,7 @@ impl Mover {
     fn forget(&mut self, body: BodyId) {
         self.asked.retain(|(changed, _)| *changed != body);
         self.carried.take_if(|carried| carried.body == body);
+        self.tried.take_if(|(tried, _)| *tried == body);
     }
 
     /// Crosses off the first change to a body, and reports whether there was one.
@@ -448,6 +489,7 @@ mod tests {
     use crate::viewport::floor_contact::FloorContact;
     use crate::viewport::mesh::Mesh;
     use crate::viewport::test_scene;
+    use crate::viewport::timber::Mitre;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const BODY: BodyId = BodyId(4);
@@ -492,6 +534,56 @@ mod tests {
             None => DVec3::ZERO,
             change => panic!("{change:?}"),
         }
+    }
+
+    #[test]
+    fn a_change_that_is_tried_out_shows_but_is_only_asked_for_to_keep_it() {
+        let mut mover = Mover::default();
+        let [one, other] = [Change::Scale(2.0), Change::Scale(3.0)];
+        assert_eq!(mover.try_out(Some((BODY, one))), [BODY]);
+        assert_eq!(mover.try_out(Some((BODY, one))), []);
+        assert_eq!(mover.pending(BODY), [one]);
+        mover.try_out(Some((BODY, other)));
+        assert_eq!(mover.pending(BODY), [other]);
+        assert_eq!(mover.try_out(None), [BODY]);
+        assert_eq!((mover.pending(BODY), mover.keep_tried()), (vec![], None));
+        mover.try_out(Some((BODY, one)));
+        assert_eq!(mover.keep_tried(), Some(one.command(BODY)));
+        assert_eq!(mover.pending(BODY), [one], "until the kernel answers");
+        assert_eq!(mover.keep_tried(), None);
+    }
+
+    #[test]
+    fn pulling_a_mitred_timber_wider_stops_before_its_short_side_is_gone() {
+        let own = OwnBox::upright([DVec3::ZERO, DVec3::new(30.0, 20.0, 10.0)]);
+        let own = own.mitred(Mitre {
+            along: Axis::X,
+            end: End::Max,
+            short: (Axis::Y, End::Min),
+            degrees: 45.0,
+        });
+        let mut sizes = block(DVec3::ZERO);
+        sizes.own = own.expect("a timber");
+        let mut sides = sizes.sides.iter();
+        let side = sides.find(|side| side.size == Size::Along(Axis::Y, End::Max));
+        let side = *side.expect("there");
+        let camera = Camera::close_up();
+        let mut mover = Mover::default();
+        let grip = Grip::Size(Pull::Side(side));
+        mover.grab(BODY, grip, &sizes, HELD, towards(&camera, HELD));
+        mover.carry(towards(&camera, HELD + DVec3::Y * 40.0), plain(whole()));
+        let Some(Change::Resize { length, .. }) = mover.carried().expect("held").change else {
+            panic!("{mover:?}");
+        };
+        assert!((length - (30.0 - SIZE_LIMITS.0)).abs() < 1e-9, "{length}");
+        let typed = |length| Change::Resize {
+            size: side.size,
+            called: Axis::Y,
+            length,
+        };
+        assert!(mover.ask(BODY, typed(29.0), &sizes, UNIT).is_some());
+        assert_eq!(mover.ask(BODY, typed(31.0), &sizes, UNIT), None);
+        assert_eq!(mover.failure(BODY), Some(TOO_SHORT));
     }
 
     fn shove(mover: &mut Mover, body: BodyId, by: DVec3) {

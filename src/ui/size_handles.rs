@@ -13,18 +13,18 @@ use crate::viewport::handles::SizeHandle;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::sizes::{Pull, Side};
 
-const SQUARE: f32 = 11.0;
+pub(super) const SQUARE: f32 = 11.0;
 const RING_RADIUS: f32 = 6.5;
 const RING_WIDTH: f32 = 3.0;
 /// A bright edge, so that they show up on bodies of any colour, which is thicker on the one in use.
-const EDGE_WIDTH: f32 = 1.5;
-const LIT_EDGE_WIDTH: f32 = 3.0;
+pub(super) const EDGE_WIDTH: f32 = 1.5;
+pub(super) const LIT_EDGE_WIDTH: f32 = 3.0;
 /// How far across the space around each one is.
-const ROOM: f32 = 24.0;
+pub(super) const ROOM: f32 = 24.0;
 /// How much around a corner its angle takes up.
 const ANGLE_ROOM: f32 = 30.0;
 const DARK: Color32 = Color32::from_black_alpha(200);
-const BEFORE: Color32 = Color32::from_rgba_premultiplied(190, 190, 190, 190);
+pub(super) const BEFORE: Color32 = Color32::from_rgba_premultiplied(190, 190, 190, 190);
 const DASH: f32 = 5.0;
 /// How far, in millimetres, something must move for that to be more than rounding.
 const LEAST_MOVE: f64 = 1e-4;

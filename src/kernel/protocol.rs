@@ -10,6 +10,7 @@ use crate::viewport::changes::{Change, Size};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::rotation::Rotation;
+use crate::viewport::timber::Mitre;
 
 /// Names a body. The app chooses these, so it can refer to a body before that has been made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,6 +73,11 @@ pub enum KernelCommand {
     RotateBody {
         body: BodyId,
         rotation: Rotation,
+    },
+    /// Slopes one end of a timber, whatever it was like before.
+    MitreEnd {
+        body: BodyId,
+        mitre: Mitre,
     },
     /// Shifts a body without changing anything else about it.
     MoveBody {
@@ -136,6 +142,7 @@ impl Change {
             },
             Self::Scale(factor) => KernelCommand::ScaleBody { body, factor },
             Self::Rotate(rotation) => KernelCommand::RotateBody { body, rotation },
+            Self::Mitre(mitre) => KernelCommand::MitreEnd { body, mitre },
         }
     }
 }
@@ -155,6 +162,7 @@ impl KernelCommand {
             | Self::ResizeBody { body, .. }
             | Self::ScaleBody { body, .. }
             | Self::RotateBody { body, .. }
+            | Self::MitreEnd { body, .. }
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
@@ -198,6 +206,7 @@ impl KernelCommand {
             Self::ResizeBody { .. } => "ResizeBody",
             Self::ScaleBody { .. } => "ScaleBody",
             Self::RotateBody { .. } => "RotateBody",
+            Self::MitreEnd { .. } => "MitreEnd",
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",

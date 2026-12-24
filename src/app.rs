@@ -19,6 +19,7 @@ use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past};
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
+use crate::mitring::Mitring;
 use crate::mover::{Aids, Carried, Grip, Hinge, Mover};
 use crate::opening_scene;
 use crate::pivot::Pivot;
@@ -41,8 +42,8 @@ use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    edge_numbers, floor_tags, history_list, merge_strip, move_arrows, move_strip, shape_strip,
-    size_handles, stats_readout, toolbar,
+    edge_numbers, floor_tags, history_list, merge_strip, mitre_marks, move_arrows, move_strip,
+    shape_strip, size_handles, stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -52,7 +53,9 @@ use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_squares};
-use crate::viewport::handles::{self, Handle, SizeHandle, handle_under, size_handle_under};
+use crate::viewport::handles::{
+    self, EndHandle, Handle, SizeHandle, end_handle_under, handle_under, size_handle_under,
+};
 use crate::viewport::joins::{self, Join};
 use crate::viewport::landmarks::{self, Landmark};
 use crate::viewport::mesh::Mesh;
@@ -65,6 +68,7 @@ use crate::viewport::sheet::{Pointing, Sheet};
 use crate::viewport::sizes::{Sizes, position_of};
 use crate::viewport::surroundings::{Share, Surroundings, share_on_screen};
 use crate::viewport::targets::{RenderTargets, TargetSize};
+use crate::viewport::timber::{Facing, Timber};
 use crate::workspace::Workspace;
 
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
@@ -216,13 +220,15 @@ enum Held {
     Body(Grip, DVec3),
     /// The point that it is turned about.
     Pivot,
+    /// The edge between the end being mitred and a side, near a point on it.
+    EndEdge(Facing, DVec3),
 }
 
 impl Held {
     fn grip(self) -> Option<Grip> {
         match self {
             Self::Body(grip, _) => Some(grip),
-            Self::Pivot => None,
+            Self::Pivot | Self::EndEdge(..) => None,
         }
     }
 }
@@ -242,6 +248,8 @@ struct Session {
     selection: Selection,
     mover: Mover,
     pivot: Pivot,
+    /// The end of a body being mitred.
+    mitring: Option<Mitring>,
     merger: Merger,
     /// What the kernel last said of the history.
     past: Past,
@@ -311,6 +319,7 @@ impl Session {
             selection: Selection::default(),
             mover: Mover::default(),
             pivot: Pivot::default(),
+            mitring: None,
             merger: Merger::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
@@ -364,6 +373,13 @@ impl Session {
             self.bodies
                 .apply(result, |mesh| GpuMesh::upload(device, mesh));
             for body in bodies {
+                if is_rebuilt && self.mitring.is_some_and(|mitring| mitring.body == body) {
+                    // The end may not even be there any more.
+                    self.selection.end_edit();
+                    self.mitring = None;
+                    self.mover.try_out(None);
+                }
+                let device = &self.gpu.device;
                 show_as_it_will_be(&mut self.bodies, &self.mover, device, body);
                 if is_rebuilt
                     && self.pivot.is_on(body)
@@ -423,9 +439,17 @@ impl Session {
                 }
                 (Held::Body(..), None) => {}
                 (Held::Pivot, _) => self.pivot.grab(),
+                (Held::EndEdge(side, near), sizes) => {
+                    if let Some((mitring, sizes)) = self.mitring.as_mut().zip(sizes) {
+                        mitring.grab(side, &sizes.own, near, ray);
+                    }
+                }
             }
         }
         if was_gripping && !self.navigator.is_gripping() {
+            if let Some(mitring) = self.mitring.as_mut().filter(|_| !was_carrying) {
+                mitring.choose_held();
+            }
             self.let_go(!was_carrying || matches!(event, WindowEvent::Focused(false)));
         }
         if self.navigator.is_button_held() && !was_held {
@@ -523,6 +547,12 @@ impl Session {
                     }
                 })
             }
+            Edit::Mitre => {
+                let mitre = self.mitring?.mitre();
+                let squares = handles::end_handles(camera, viewport, &sizes.own, mitre);
+                let square = end_handle_under(&squares, cursor, scale)?;
+                Some(Held::EndEdge(square.side, square.place))
+            }
         }
     }
 
@@ -565,8 +595,48 @@ impl Session {
         }
     }
 
-    /// Brings the body or the pivot in hand to where the pointer is.
+    /// Slopes the end in hand towards where the pointer is.
+    fn drag_mitre(&mut self) {
+        let ray = self.navigator.camera();
+        let ray = ray.ray(self.navigator.cursor(), self.viewport());
+        let snap = self.snap();
+        let sizes = self.mitring.and_then(|mitring| self.sizes(mitring.body));
+        if let Some((mitring, sizes)) = self.mitring.as_mut().zip(sizes) {
+            mitring.drag(ray, &sizes.own, snap);
+        }
+        self.follow_mitre();
+    }
+
+    /// Shows the end being mitred as it is to be, or puts it back once nothing is being mitred.
+    fn follow_mitre(&mut self) {
+        let edited = self.edited().filter(|edited| edited.edit == Edit::Mitre);
+        let body = edited.map(|edited| edited.body);
+        self.mitring = self.mitring.filter(|mitring| Some(mitring.body) == body);
+        let device = &self.gpu.device;
+        show_mitre(
+            &mut self.bodies,
+            &mut self.mover,
+            device,
+            self.mitring.as_ref(),
+        );
+    }
+
+    /// Keeps the mitre that is shown, if there is one that is possible, and is done with it.
+    fn keep_mitre(&mut self) {
+        self.follow_mitre();
+        if let Some(command) = self.mover.keep_tried() {
+            self.kernel.send(command);
+        }
+        if self.mitring.take().is_some() {
+            self.selection.end_edit();
+        }
+    }
+
+    /// Brings whatever is in hand to where the pointer is.
     fn carry(&mut self) {
+        if self.mitring.is_some_and(|mitring| mitring.is_held()) {
+            self.drag_mitre();
+        }
         if self.pivot.is_held() {
             self.drag_pivot();
         }
@@ -598,6 +668,10 @@ impl Session {
     fn let_go(&mut self, put_back: bool) {
         self.carry();
         self.pivot.let_go(put_back);
+        if let Some(mitring) = &mut self.mitring {
+            mitring.let_go(put_back);
+            self.follow_mitre();
+        }
         let Some(&Carried { body, .. }) = self.mover.carried() else {
             return;
         };
@@ -651,6 +725,7 @@ impl Session {
         if self.navigator.is_carrying() {
             self.carry();
         }
+        self.follow_mitre();
         let ctx = self.egui.egui_ctx().clone();
         self.update_focus(&ctx, size.as_dvec2());
 
@@ -674,6 +749,7 @@ impl Session {
         let mut asked = Vec::new();
         let mut listed = None;
         let mut chosen = None;
+        let mut is_mitre_done = false;
         let is_carrying = self.navigator.is_carrying();
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
@@ -697,6 +773,14 @@ impl Session {
             }
             if is_carrying && self.pivot.is_held() && ui::take_escape(ctx) {
                 self.pivot.let_go(true);
+            }
+            let held = self.mitring.as_mut().filter(|mitring| mitring.is_held());
+            if let Some(mitring) = held.filter(|_| is_carrying)
+                && ui::take_escape(ctx)
+            {
+                mitring.let_go(true);
+                let device = &self.gpu.device;
+                show_mitre(&mut self.bodies, &mut self.mover, device, Some(mitring));
             }
             let escape_is_free = !self.was_typing && !egui::Popup::is_any_open(ctx);
             if escape_is_free && self.tools.shape.is_some() && ui::take_escape(ctx) {
@@ -737,6 +821,9 @@ impl Session {
                 } else if !self.selection.end_edit() {
                     self.selection.clear();
                 }
+                self.mitring = None;
+                let device = &self.gpu.device;
+                show_mitre(&mut self.bodies, &mut self.mover, device, None);
             }
             let edited = Edited::find(&self.selection, &self.tools, &self.bodies);
             if let Some(Edited { body, index, edit }) = edited {
@@ -756,8 +843,10 @@ impl Session {
                         _ => 1.0,
                     },
                     turning: turning_of(&self.pivot, middle, carried),
+                    cut: self.mitring.map_or(0.0, |mitring| mitring.mitre().degrees),
                 };
-                let failure = self.mover.failure(body);
+                let objection = self.mitring.and_then(|it| it.objection(&sizes.own));
+                let failure = objection.as_deref().or(self.mover.failure(body));
                 let enter = &mut self.enter_sizes;
                 let (space, entry) = move_strip::show(ctx, bar, edit, place, unit, failure, enter);
                 strip = space;
@@ -773,6 +862,17 @@ impl Session {
                     }
                     Some(Entry::Pivot(None)) => {
                         self.pivot.reset();
+                        None
+                    }
+                    Some(Entry::Mitre(entered)) => {
+                        if let Some((mitring, cut)) = self.mitring.as_mut().zip(entered.cut) {
+                            mitring.set_cut(cut);
+                            let device = &self.gpu.device;
+                            show_mitre(&mut self.bodies, &mut self.mover, device, Some(mitring));
+                        }
+                        // One that is not possible stays, with the reason, to be put right.
+                        let objection = self.mitring.and_then(|it| it.objection(&sizes.own));
+                        is_mitre_done = entered.is_done && objection.is_none();
                         None
                     }
                     None => None,
@@ -897,10 +997,14 @@ impl Session {
                 let sizes = sizes_of(&self.bodies, index);
                 pulls_shown(seen, &sizes, edit, carried, ctx)
             });
+            let squares = squares_shown(seen, &self.bodies, self.mitring.as_ref());
             let mut space = Space {
                 room,
                 taken: size_handles::spaces(&pulls, ctx.pixels_per_point()),
             };
+            space
+                .taken
+                .extend(mitre_marks::spaces(&squares, ctx.pixels_per_point()));
             let label = edited.zip(carried).and_then(|(edited, carried)| {
                 // Without the sizes there are no angles to keep clear of.
                 let corners = sized.filter(|body| *body == edited.index).map(|body| {
@@ -917,6 +1021,13 @@ impl Session {
                     room,
                 )
             });
+            let held = self
+                .mitring
+                .filter(|mitring| is_carrying && mitring.is_held());
+            let label = label.or(held.and_then(|mitring| {
+                let held = squares.iter().find(|square| square.side == mitring.lit())?;
+                Some(mitre_marks::label(ctx, held, mitring.mitre().degrees, room))
+            }));
             space.taken.extend(label.as_ref().map(|label| label.space));
             let mut marks = {
                 let arrows = edited.map_or_else(Vec::new, |Edited { index, edit, .. }| {
@@ -973,6 +1084,17 @@ impl Session {
                         let at = self.pivot.at(middle_of(bodies, index));
                         taken.extend(turn_rings::show_landmarks(ctx, seen, &marks, at, room));
                     }
+                } else if let Some(mitring) = &self.mitring {
+                    let mitre = mitring.mitre();
+                    let own = sizes_of(bodies, index).own;
+                    let timber = Timber::new(&own, mitre.along);
+                    mitre_marks::show_taken_off(ctx, camera, viewport, &timber, mitre.end);
+                    let hovered = match hovered {
+                        _ if held.is_some() => Some(mitring.lit()),
+                        Some(Held::EndEdge(side, _)) => Some(side),
+                        _ => None,
+                    };
+                    mitre_marks::show(ctx, &squares, mitring.lit(), hovered);
                 } else {
                     let shown = Handles {
                         edit,
@@ -982,7 +1104,7 @@ impl Session {
                     };
                     taken.extend(show_handles(ctx, seen, bodies, index, shown));
                 }
-                if carried.is_some() || is_dragging_pivot {
+                if carried.is_some() || is_dragging_pivot || held.is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if hovered.is_some() || is_on_sliding {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -1035,6 +1157,10 @@ impl Session {
         let deleted = deleted.filter(|_| delete && !self.navigator.is_gripping());
         if let Some(body) = deleted {
             self.delete(body);
+        }
+        if is_mitre_done && !self.navigator.is_gripping() {
+            self.keep_mitre();
+            self.window.request_redraw();
         }
         if let Some(choice) = chosen {
             self.choose(choice);
@@ -1151,13 +1277,24 @@ impl Session {
         let [x, y] = click.cursor.as_vec2().to_array();
         let at = egui::pos2(x, y) / ctx.pixels_per_point();
         let ray = self.navigator.camera().ray(click.cursor, self.viewport());
-        let index = self.bodies.index_of(on.body);
-        let face = index.and_then(|index| self.bodies.meshes()[index].face_under(ray));
-        self.menu.open(ctx, at, face.map(|(_, face)| face));
+        let shown = self.bodies.index_of(on.body);
+        let shown = shown.map(|index| (self.bodies.shown(index), sizes_of(&self.bodies, index)));
+        let face = shown
+            .as_ref()
+            .and_then(|((mesh, _), _)| mesh.face_under(ray));
+        let face = face.map(|(_, face)| face);
+        let is_end = shown.zip(face).is_some_and(|(((mesh, _), sizes), face)| {
+            Timber::end_of(mesh, &sizes.own, face).is_some()
+        });
+        self.menu.open(ctx, at, face, is_end);
     }
 
     fn choose(&mut self, choice: Choice) {
         let only = self.selection.get().map(|selected| selected.body);
+        // Going on to something else with the same body is no reason to lose it.
+        if choice != Choice::Delete {
+            self.keep_mitre();
+        }
         match (choice, only) {
             (Choice::Merge, _) => {
                 if let Some(merge) = self.merger.merge() {
@@ -1187,9 +1324,26 @@ impl Session {
                 self.selection.start_edit(body, Edit::Rotate);
                 self.tools.select = true;
             }
+            (Choice::Mitre(face), Some(body)) => self.start_mitre(body, face),
             (Choice::Delete, Some(body)) => self.delete(body),
         }
         self.window.request_redraw();
+    }
+
+    fn start_mitre(&mut self, body: BodyId, face: u32) {
+        let Some(index) = self.bodies.index_of(body) else {
+            return;
+        };
+        let (own, mesh) = (
+            sizes_of(&self.bodies, index).own,
+            &self.bodies.meshes()[index],
+        );
+        let eye = self.navigator.camera().eye();
+        self.mitring = Mitring::start(body, mesh, &own, face, eye);
+        if self.mitring.is_some() {
+            self.selection.start_edit(body, Edit::Mitre);
+            self.enter_sizes = true;
+        }
     }
 
     fn snap_to_floor(&mut self, body: BodyId) {
@@ -1324,6 +1478,40 @@ fn show_as_it_will_be(
     bodies.show_changed(body, mover.pending(body), upload);
 }
 
+/// Shows the end of a body as it is about to be mitred, and any other the way it is.
+fn show_mitre(
+    bodies: &mut Bodies<GpuMesh>,
+    mover: &mut Mover,
+    device: &wgpu::Device,
+    mitring: Option<&Mitring>,
+) {
+    let tried = mitring.and_then(|mitring| {
+        let own = sizes_of(bodies, bodies.index_of(mitring.body)?).own;
+        Some((mitring.body, mitring.change(&own)?))
+    });
+    for body in mover.try_out(tried) {
+        show_as_it_will_be(bodies, mover, device, body);
+    }
+}
+
+/// The squares to slope the end of a body by while it is being mitred.
+fn squares_shown(
+    Seen { camera, viewport }: Seen<'_>,
+    bodies: &Bodies<GpuMesh>,
+    mitring: Option<&Mitring>,
+) -> Vec<EndHandle> {
+    let shown = mitring.and_then(|mitring| {
+        let own = sizes_of(bodies, bodies.index_of(mitring.body)?).own;
+        Some(handles::end_handles(
+            camera,
+            viewport,
+            &own,
+            mitring.mitre(),
+        ))
+    });
+    shown.unwrap_or_default()
+}
+
 fn sizes_of(bodies: &Bodies<GpuMesh>, index: usize) -> Sizes {
     Sizes::of(&bodies.meshes()[index], &bodies.contacts()[index])
 }
@@ -1404,7 +1592,7 @@ fn arrows_shown(
             sizes.bounds,
             ctx.pixels_per_point().into(),
         ),
-        Edit::Size | Edit::Rotate => Vec::new(),
+        Edit::Size | Edit::Rotate | Edit::Mitre => Vec::new(),
     }
 }
 
@@ -1578,7 +1766,7 @@ fn show_rings(
     let lit = hovered.and_then(|held| match held {
         Held::Pivot => Some(rings::Hold::Pivot),
         Held::Body(Grip::Ring(hinge), near) => Some(rings::Hold::Ring(hinge.axis, near)),
-        Held::Body(..) => None,
+        Held::Body(..) | Held::EndEdge(..) => None,
     });
     turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
 }

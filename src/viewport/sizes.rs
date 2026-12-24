@@ -10,6 +10,7 @@ use super::floor_contact::FloorContact;
 use super::frame::{Frame, OwnBox};
 use super::mesh::{Mesh, Vertex};
 use super::round::Round;
+use super::timber::Timber;
 
 /// How many millimetres apart two sums of the same lengths may come out.
 const ROUNDING: f64 = 1e-6;
@@ -243,6 +244,18 @@ fn side_at(
     end: End,
 ) -> Option<Side> {
     let outwards = own.frame.outwards(axis, end);
+    if let Some(mitres) = own.mitres {
+        // Any side of it can go by itself, as the mitres keep their angle.
+        let timber = Timber::new(own, mitres.along);
+        return Some(Side {
+            size: Size::Along(axis, end),
+            axis: called,
+            end,
+            outwards,
+            middle: timber.middle_of((axis, end)),
+            least: timber.limits(axis)[0],
+        });
+    }
     let depth = |point: DVec3| own.depth(point, axis, end);
     let rounding = own.rounding();
     let is_on_side = |vertex: &&Vertex| depth(vertex.position.as_dvec3()) < rounding;

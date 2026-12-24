@@ -1,4 +1,4 @@
-//! Stretching an exact solid one way, by building it anew from its flat faces.
+//! Giving an exact solid with only flat faces another shape, by building it anew from those.
 
 use std::collections::HashMap;
 
@@ -6,48 +6,50 @@ use cadrum::{Edge, Face, Solid, Surface, SurfaceKind};
 use glam::DVec3;
 
 use super::shape::{Names, Outcome, Shape, check_length, check_point, explain, loops_of};
-use crate::viewport::stretch::Stretch;
+use crate::viewport::stretch::Remake;
 
 impl Shape {
-    /// The body with every point where a stretch takes it. Each face and edge keeps its number and
-    /// each face its colour.
-    pub fn stretched(&self, stretch: &Stretch) -> Outcome<Self> {
+    /// The body with every corner somewhere else. Each face and edge keeps its number and each face
+    /// its colour.
+    pub fn remade(&self, remake: &impl Remake) -> Outcome<Self> {
         let is_flat = |face: &Face| {
             let surface = face.surface();
             surface.is_some_and(|surface| surface.kind == SurfaceKind::Plane)
         };
         if !self.solid.iter_face().all(is_flat) {
-            return Err("Only an object without round parts can be stretched.".into());
+            return Err("Only an object without round parts can be changed that way.".into());
         }
         let edges = self.solid.iter_edge();
-        let edges = edges.map(|edge| Ok((edge.id(), stretched_edge(edge, stretch)?)));
+        let edges = edges.map(|edge| Ok((edge.id(), remade_edge(edge, remake)?)));
         let edges = edges.collect::<Outcome<HashMap<_, _>>>()?;
         let faces = self.solid.iter_face();
-        let faces = faces.map(|face| stretched_face(face, &edges, stretch));
+        let faces = faces.map(|face| remade_face(face, &edges, remake));
         let faces = faces.collect::<Outcome<Vec<_>>>()?;
         let solid = Solid::sew(&faces, Edge::precision_distance()).map_err(explain)?;
-        let expected = self.solid.volume() * stretch.factor;
+        let expected = remake.volume(self.solid.volume());
         if (solid.volume() - expected).abs() > 1e-9 * expected {
-            return Err("The object cannot be stretched that far.".into());
+            return Err("The object cannot be changed that far.".into());
         }
-        Ok(self.passed_on_to(solid, stretch))
+        Ok(self.passed_on_to(solid, remake))
     }
 
     /// Gives what was built anew the numbers and colours of what it was built from. The library does
     /// not say which is which, but it is plain from where they are.
-    fn passed_on_to(&self, solid: Solid, stretch: &Stretch) -> Self {
+    fn passed_on_to(&self, solid: Solid, remake: &impl Remake) -> Self {
         let faces = self.solid.iter_face().map(|face| {
-            let center = face.center();
-            let normal = stretch.normal(face.project(center).1);
-            (face.id(), [stretch.point(center), normal])
+            let normal = remake.normal(face.project(face.center()).1);
+            (
+                face.id(),
+                [middle_of(face, |corner| remake.point(corner)), normal],
+            )
         });
         let faces = matched(faces.collect(), solid.iter_face(), |face| {
-            let center = face.center();
-            (face.id(), [center, face.project(center).1])
+            let normal = face.project(face.center()).1;
+            (face.id(), [middle_of(face, |corner| corner), normal])
         });
         let line = |[from, to]: [DVec3; 2]| [from.midpoint(to), to - from];
         let edges = self.solid.iter_edge();
-        let edges = edges.map(|edge| (edge.id(), line(ends_of(edge, stretch))));
+        let edges = edges.map(|edge| (edge.id(), line(ends_of(edge, remake))));
         let edges = matched(edges.collect(), solid.iter_edge(), |edge| {
             (edge.id(), line([edge.start_point(), edge.end_point()]))
         });
@@ -102,12 +104,23 @@ fn matched<'a, Part: 'a>(
     .collect()
 }
 
-fn ends_of(edge: &Edge, stretch: &Stretch) -> [DVec3; 2] {
-    [edge.start_point(), edge.end_point()].map(|end| stretch.point(end))
+/// The middle of all the corners of a face, wherever those are. Unlike the point that the face would
+/// balance on, that goes where the corners do.
+fn middle_of(face: &Face, goes_to: impl Fn(DVec3) -> DVec3) -> DVec3 {
+    let ends = face.iter_edge();
+    let ends = ends.flat_map(|edge| [edge.start_point(), edge.end_point()]);
+    let (sum, count) = ends.fold((DVec3::ZERO, 0.0), |(sum, count), end| {
+        (sum + goes_to(end), count + 1.0)
+    });
+    sum / count
 }
 
-fn stretched_edge(edge: &Edge, stretch: &Stretch) -> Outcome<Edge> {
-    let [from, to] = ends_of(edge, stretch);
+fn ends_of(edge: &Edge, remake: &impl Remake) -> [DVec3; 2] {
+    [edge.start_point(), edge.end_point()].map(|end| remake.point(end))
+}
+
+fn remade_edge(edge: &Edge, remake: &impl Remake) -> Outcome<Edge> {
+    let [from, to] = ends_of(edge, remake);
     // Checked first, as the library stops the whole program if it cannot do this.
     check_point(from)?;
     check_point(to)?;
@@ -115,9 +128,9 @@ fn stretched_edge(edge: &Edge, stretch: &Stretch) -> Outcome<Edge> {
     Edge::line(from, to).map_err(explain)
 }
 
-/// The same face between the edges that have been stretched, which go by their old identities.
-fn stretched_face(face: &Face, edges: &HashMap<u64, Edge>, stretch: &Stretch) -> Outcome<Face> {
-    let normal = stretch.normal(face.project(face.center()).1);
+/// The same face between the edges that have been remade, which go by their old identities.
+fn remade_face(face: &Face, edges: &HashMap<u64, Edge>, remake: &impl Remake) -> Outcome<Face> {
+    let normal = remake.normal(face.project(face.center()).1);
     let mut around = Vec::new();
     for (index, one) in loops_of(face).into_iter().enumerate() {
         let mut one: Vec<_> = one.into_iter().map(|edge| &edges[&edge.id()]).collect();

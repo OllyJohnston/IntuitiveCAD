@@ -25,6 +25,7 @@ pub enum Edit {
     Move,
     Size,
     Rotate,
+    Mitre,
 }
 
 /// What the last click did, which decides what a second one just after it means.

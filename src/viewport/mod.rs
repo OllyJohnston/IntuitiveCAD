@@ -29,4 +29,5 @@ pub mod surroundings;
 pub mod targets;
 #[cfg(test)]
 pub mod test_scene;
+pub mod timber;
 pub mod triangle_tree;

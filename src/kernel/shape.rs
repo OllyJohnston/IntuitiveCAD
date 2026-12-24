@@ -13,6 +13,7 @@ use crate::viewport::changes::{End, Size, rise};
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::stretch::Stretch;
+use crate::viewport::timber::{Reseat, TOO_SHORT, Timber};
 
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
 const LENGTHS: std::ops::RangeInclusive<f64> = 1e-3..=1e7;
@@ -172,10 +173,26 @@ impl Shape {
     pub fn resize(&self, own: &OwnBox, size: Size, length: f64) -> Outcome<Self> {
         check_length(length)?;
         match size {
+            Size::Along(axis, end) if own.mitres.is_some() => {
+                self.reseated(own, &own.with_length(axis, end, length))
+            }
             Size::Along(axis, end) => self.with_side_moved(own, axis, end, length),
-            Size::Stretched(axis, end) => self.stretched(&Stretch::new(own, axis, end, length)),
+            Size::Stretched(axis, end) => self.remade(&Stretch::new(own, axis, end, length)),
             Size::Diameter(axis) => self.with_diameter(own, axis, length),
         }
+    }
+
+    /// Moves the corners of a timber from where they are in one box to where they are in another.
+    pub fn reseated(&self, from: &OwnBox, to: &OwnBox) -> Outcome<Self> {
+        let Some(reseat) = Reseat::new(from, to) else {
+            // Square ends that stay square.
+            return Ok(self.placed(self.solid.shallow()));
+        };
+        let is_long_enough = |along| Timber::new(to, along).shortest() >= *LENGTHS.start();
+        if !to.mitres.is_none_or(|mitres| is_long_enough(mitres.along)) {
+            return Err(TOO_SHORT.into());
+        }
+        self.remade(&reseat)
     }
 
     fn with_side_moved(&self, own: &OwnBox, axis: Axis, end: End, length: f64) -> Outcome<Self> {
@@ -881,7 +898,7 @@ mod tests {
         let reason = resized(&rod(5.0, 20.0), size, 30.0).err();
         assert_eq!(
             reason.as_deref(),
-            Some("Only an object without round parts can be stretched.")
+            Some("Only an object without round parts can be changed that way.")
         );
         for bad in [0.0, f64::NAN, 1e12] {
             assert!(resized(&ramp(), size, bad).is_err(), "{bad}");

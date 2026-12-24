@@ -63,6 +63,14 @@ pub fn degrees(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
     typed(ui, shown, -MOST_DEGREES..=MOST_DEGREES, &Degrees)
 }
 
+/// An angle in degrees that takes effect as it is typed.
+pub fn live_degrees(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
+    let range = -MOST_DEGREES..=MOST_DEGREES;
+    let (number, entered) = number(ui, shown, range, &Degrees, Edit::Live);
+    let entered = entered.filter(|entered| entered.is_new);
+    (number, entered.map(|entered| entered.length))
+}
+
 fn typed(
     ui: &mut Ui,
     shown: f64,

@@ -5,9 +5,9 @@
 mod distance;
 pub mod modeler;
 pub mod protocol;
+mod remake;
 mod shape;
 mod steps;
-mod stretch;
 mod tessellator;
 mod timeline;
 pub mod worker;

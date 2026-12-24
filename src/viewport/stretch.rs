@@ -6,6 +6,16 @@ use super::axes::Axis;
 use super::changes::{End, Size};
 use super::frame::OwnBox;
 
+/// A way to give a body with only flat sides another shape that has just as many of them.
+pub trait Remake {
+    /// Where a corner of the body goes.
+    fn point(&self, point: DVec3) -> DVec3;
+    /// Which way a side looks that looked this way.
+    fn normal(&self, normal: DVec3) -> DVec3;
+    /// How much room a body takes up that took up this much.
+    fn volume(&self, before: f64) -> f64;
+}
+
 /// Where a stretch takes each point of a body, and which way its sides look after it.
 #[derive(Clone, Copy, Debug)]
 pub struct Stretch {
@@ -14,7 +24,7 @@ pub struct Stretch {
     /// The end that moves. The opposite one stays where it is.
     end: End,
     /// How many times as long it gets.
-    pub factor: f64,
+    factor: f64,
 }
 
 impl Stretch {
@@ -28,20 +38,26 @@ impl Stretch {
         }
     }
 
-    pub fn point(&self, point: DVec3) -> DVec3 {
+    fn outwards(&self) -> DVec3 {
+        self.own.frame.outwards(self.axis, self.end)
+    }
+}
+
+impl Remake for Stretch {
+    fn point(&self, point: DVec3) -> DVec3 {
         let from_still = self.own.depth(point, self.axis, self.end.opposite());
         point + self.outwards() * from_still * (self.factor - 1.0)
     }
 
-    /// Which way a side looks that looked this way. One that slopes gets steeper or flatter.
-    pub fn normal(&self, normal: DVec3) -> DVec3 {
+    /// One that slopes gets steeper or flatter.
+    fn normal(&self, normal: DVec3) -> DVec3 {
         let along = normal.dot(self.outwards());
         let turned = normal + self.outwards() * along * (1.0 / self.factor - 1.0);
         turned.normalize_or(normal)
     }
 
-    fn outwards(&self) -> DVec3 {
-        self.own.frame.outwards(self.axis, self.end)
+    fn volume(&self, before: f64) -> f64 {
+        before * self.factor
     }
 }
 

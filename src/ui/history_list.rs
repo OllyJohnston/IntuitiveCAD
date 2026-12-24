@@ -293,6 +293,13 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                 format!("{} {by}°", rotation.axis.name()),
             ]
         }
+        KernelCommand::MitreEnd { mitre, .. } if mitre.degrees == 0.0 => {
+            [format!("Square end of {name}"), nothing()]
+        }
+        KernelCommand::MitreEnd { mitre, .. } => {
+            let cut = degrees(mitre.degrees);
+            [format!("Mitre end of {name}"), format!("{cut}°")]
+        }
         KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
         KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
         KernelCommand::FilletEdges { radius, .. } => {
@@ -354,6 +361,7 @@ mod tests {
     use crate::ui::test_support::Screen;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::rotation::Rotation;
+    use crate::viewport::timber::Mitre;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const ROOM: Rect = Rect::from_min_max(pos2(12.0, 12.0), pos2(400.0, 500.0));
@@ -384,6 +392,25 @@ mod tests {
             let command = KernelCommand::RotateBody { body, rotation };
             let row = row(0, command, RowState::InEffect);
             assert_eq!(describe(&row, UNIT), ["Rotate box 1", expected]);
+        }
+    }
+
+    #[test]
+    fn a_mitre_says_what_the_saw_is_set_to() {
+        for (degrees, expected) in [
+            (22.5, ["Mitre end of box 1", "22.5°"]),
+            (0.0, ["Square end of box 1", ""]),
+        ] {
+            let mitre = Mitre {
+                along: Axis::X,
+                end: End::Max,
+                short: (Axis::Y, End::Min),
+                degrees,
+            };
+            let body = BodyId(6);
+            let command = KernelCommand::MitreEnd { body, mitre };
+            let row = row(0, command, RowState::InEffect);
+            assert_eq!(describe(&row, UNIT), expected);
         }
     }
 

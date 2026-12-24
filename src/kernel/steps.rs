@@ -22,6 +22,8 @@ pub struct Body {
     pub contact: FloorContact,
 }
 
+const NOT_A_TIMBER: &str = "Only an object with square sides all along it can be mitred.";
+
 impl Body {
     /// Keeps a shape once it has proved that it can be drawn.
     fn new(shape: Shape) -> Outcome<Rc<Self>> {
@@ -84,6 +86,14 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
             body.shape.scaled(body.contact.bounds, position, *factor)
         }
         KernelCommand::RotateBody { body, rotation } => rotated(there(body)?, *rotation),
+        KernelCommand::MitreEnd { body, mitre } => {
+            let body = there(body)?;
+            let own = OwnBox::of(&body.mesh, &body.contact);
+            let mitred = mitre.applied(&body.mesh, &own).ok_or(NOT_A_TIMBER);
+            mitred
+                .map_err(Into::into)
+                .and_then(|to| body.shape.reseated(&own, &to))
+        }
         KernelCommand::MoveBody { body, by } => shape(body)?.moved_by(*by),
         KernelCommand::SnapToFloor { body } => {
             let body = there(body)?;
@@ -143,6 +153,7 @@ pub fn apply(command: &KernelCommand, made: Option<Rc<Body>>, bodies: &mut Bodie
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::slice;
 
     use glam::{DVec3, Vec3};
@@ -152,10 +163,12 @@ mod tests {
     use crate::viewport::axes::{Axis, WorkPlane};
     use crate::viewport::box_edges::Edge;
     use crate::viewport::changes::{Change, End, Size};
+    use crate::viewport::cuts::Cut;
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::joins;
     use crate::viewport::sizes::{Listed, Sizes};
     use crate::viewport::surroundings::Surroundings;
+    use crate::viewport::timber::{Mitre, Mitres, TOO_SHORT, Timber};
 
     const BODY: BodyId = BodyId(1);
     const TOOL: BodyId = BodyId(2);
@@ -720,12 +733,34 @@ mod tests {
                 length,
             })
         });
+        let mitred = Mitres::of(&body.mesh, sizes.own.frame, sizes.own.reach);
+        let mitres = mitred.into_iter().flat_map(|mitres| {
+            let along = mitres.along;
+            let across = Timber::new(&sizes.own, along).across();
+            [0.0, 22.5, 45.0].into_iter().flat_map(move |degrees| {
+                let sides = across.into_iter().zip(End::ALL);
+                sides.map(move |short| {
+                    let end = End::Max;
+                    Change::Mitre(Mitre {
+                        along,
+                        end,
+                        short,
+                        degrees,
+                    })
+                })
+            })
+        });
+        let mitres = mitres.filter(|change| {
+            let after = change.own_box(sizes.own, sizes.position);
+            let mut mitres = after.mitres.into_iter();
+            mitres.all(|mitres| Timber::new(&after, mitres.along).shortest() > 0.1)
+        });
         let others = [
             Change::Move(DVec3::new(3.0, -7.0, 11.0)),
             Change::Scale(1.75),
             Change::Scale(0.25),
         ];
-        resized.chain(others).collect()
+        resized.chain(mitres).chain(others).collect()
     }
 
     /// That every flat side is lit as it lies.
@@ -812,7 +847,8 @@ mod tests {
         let ramp = KernelCommand::CreatePrism {
             body: TOOL,
             outline: outline.map(|[y, z]| DVec3::new(0.0, y, z)).into(),
-            sweep: DVec3::X * 20.0,
+            // Any wider, and the two would make a timber with a mitre.
+            sweep: DVec3::X * 15.0,
             color: Vec3::ONE,
         };
         let merge = KernelCommand::BooleanOp {
@@ -826,6 +862,134 @@ mod tests {
         let size = Size::Stretched(Axis::Z, End::Max);
         assert!(matches!(higher, Change::Resize { size: found, .. } if found == size));
         assert_shown_as_made(&example, &[]);
+    }
+
+    fn mitre(end: End, short: (Axis, End), degrees: f64) -> Change {
+        Change::Mitre(Mitre {
+            along: Axis::X,
+            end,
+            short,
+            degrees,
+        })
+    }
+
+    /// A length of timber with its ends mitred in every way that differs.
+    fn timbers() -> Vec<Vec<KernelCommand>> {
+        const NEAR: (Axis, End) = (Axis::Y, End::Min);
+        const FAR: (Axis, End) = (Axis::Y, End::Max);
+        const TOP: (Axis, End) = (Axis::Z, End::Max);
+        let mitred = [
+            vec![mitre(End::Max, NEAR, 45.0)],
+            vec![mitre(End::Max, NEAR, 45.0), mitre(End::Min, NEAR, 45.0)],
+            vec![mitre(End::Max, NEAR, 30.0), mitre(End::Min, FAR, 60.0)],
+            vec![mitre(End::Max, FAR, 45.0), mitre(End::Min, TOP, 22.5)],
+        ];
+        let mitred = mitred.into_iter().map(|mitres| {
+            let min = DVec3::new(-3.0, 4.0, 0.0);
+            let plain = cuboid(BODY, min, DVec3::new(200.0, 40.0, 25.0));
+            let mitres = mitres.into_iter().map(|mitre| mitre.command(BODY));
+            std::iter::once(plain).chain(mitres).collect()
+        });
+        mitred.collect()
+    }
+
+    #[test]
+    fn a_mitred_timber_is_shown_as_it_is_then_made() {
+        for example in timbers() {
+            assert_shown_as_made(&example, &[]);
+        }
+    }
+
+    #[test]
+    fn and_so_is_one_that_was_turned() {
+        for example in timbers() {
+            for turns in tilts() {
+                assert_shown_as_made(&example, &turns);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mitre_takes_off_just_the_corner_and_a_square_end_puts_it_back() {
+        let plain = cuboid(BODY, DVec3::ZERO, DVec3::new(450.0, 100.0, 50.0));
+        let numbers = |body: &Body| -> BTreeMap<u32, [i64; 3]> {
+            let vertices = body.mesh.vertices.iter();
+            let looks = vertices.map(|vertex| {
+                let look = vertex.normal.as_dvec3() * 1e3;
+                (vertex.face, look.round().as_i64vec3().to_array())
+            });
+            looks.collect()
+        };
+        let volume = |changes: &[Change]| {
+            made_of(slice::from_ref(&plain), changes)
+                .shape
+                .solid
+                .volume()
+        };
+        let near = (Axis::Y, End::Min);
+        let steps = [45.0, 30.0, 0.0].map(|degrees| mitre(End::Max, near, degrees));
+        let before = made_of(slice::from_ref(&plain), &[]);
+        for (count, expected) in [(1, 100.0), (2, 100.0 / 3.0_f64.sqrt()), (3, 0.0)] {
+            let taken = 100.0 * expected / 2.0 * 50.0;
+            let left = volume(&steps[..count]);
+            assert!(
+                (left - (450.0 * 100.0 * 50.0 - taken)).abs() < 1e-3,
+                "{left}"
+            );
+        }
+        let after = made_of(slice::from_ref(&plain), &steps);
+        assert_eq!(numbers(&after), numbers(&before));
+        assert!(after.contact.bounds[1].abs_diff_eq(before.contact.bounds[1], 1e-9));
+        // Meanwhile only the end looks another way.
+        let mitred = numbers(&made_of(slice::from_ref(&plain), &steps[..1]));
+        let was = numbers(&before);
+        let turned = mitred.iter().filter(|(face, look)| was[face] != **look);
+        assert_eq!(
+            turned.map(|(_, look)| *look).collect::<Vec<_>>(),
+            [[707, -707, 0]]
+        );
+    }
+
+    #[test]
+    fn a_saw_is_set_to_the_same_angle_as_was_asked_for() {
+        let plain = cuboid(BODY, DVec3::ZERO, DVec3::new(450.0, 100.0, 50.0));
+        for degrees in [10.0, 22.5, 45.0, 60.0] {
+            let mitre = mitre(End::Max, (Axis::Y, End::Min), degrees);
+            let body = made_of(slice::from_ref(&plain), &[mitre]);
+            let cuts = Cut::of(&body.mesh);
+            assert!(!cuts.is_empty(), "{degrees}");
+            for cut in cuts {
+                assert!((cut.setting - degrees).abs() < 1e-6, "{degrees} {cut:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_mitre_that_cannot_be_made_says_why() {
+        let refused = |example: &[KernelCommand], change: Change| {
+            let mut bodies = Bodies::new();
+            for command in example {
+                let made = work_out(command, &bodies).expect("possible");
+                apply(command, made, &mut bodies);
+            }
+            match work_out(&change.command(BODY), &bodies) {
+                Err(Trouble::Failed(reason)) => reason,
+                _ => panic!("{change:?} was possible"),
+            }
+        };
+        let near = (Axis::Y, End::Min);
+        let cube = cuboid(BODY, DVec3::ZERO, DVec3::splat(30.0));
+        let too_far = refused(slice::from_ref(&cube), mitre(End::Max, near, 45.0));
+        assert_eq!(too_far, TOO_SHORT);
+        let square = refused(&bracket(DVec3::ZERO), mitre(End::Max, near, 20.0));
+        assert_eq!(square, NOT_A_TIMBER);
+        let timber = &timbers()[1];
+        let wide = Change::Resize {
+            size: Size::Along(Axis::Y, End::Max),
+            called: Axis::Y,
+            length: 101.0,
+        };
+        assert_eq!(refused(timber, wide), TOO_SHORT);
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod gpu;
 mod grid;
 mod kernel;
 mod merger;
+mod mitring;
 mod mover;
 mod opening_scene;
 mod pivot;

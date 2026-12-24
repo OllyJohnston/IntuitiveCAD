@@ -10,7 +10,8 @@ use super::mesh::Mesh;
 use super::rotation::Rotation;
 use super::round::Round;
 use super::sizes::position_of;
-use super::stretch::Stretch;
+use super::stretch::{Remake, Stretch};
+use super::timber::{Mitre, Reseat, Timber};
 
 /// Exact lengths that are closer than this many millimetres are the same.
 const TOLERANCE: f64 = 1e-5;
@@ -84,31 +85,30 @@ pub enum Change {
     /// Makes all of a body this many times as big, keeping the point it is placed by.
     Scale(f64),
     Rotate(Rotation),
+    /// Slopes one end of a timber, whatever it was like before.
+    Mitre(Mitre),
 }
 
 impl Change {
     /// What becomes of the box of its own that a body placed by its `position` is in, unless it is
     /// turned.
     pub fn own_box(self, own: OwnBox, position: DVec3) -> OwnBox {
-        let OwnBox { frame, mut reach } = own;
+        let OwnBox { frame, reach, .. } = own;
         match self {
             Self::Rotate(_) => own,
+            Self::Mitre(mitre) => own.mitred(mitre).unwrap_or(own),
             Self::Move(by) => OwnBox {
                 frame: frame.moved(by),
-                reach,
+                ..own
             },
             Self::Scale(factor) => OwnBox {
                 frame: frame.scaled(position, factor),
                 reach: reach.map(|corner| corner * factor),
+                ..own
             },
             Self::Resize { size, length, .. } => match size {
                 Size::Along(axis, end) | Size::Stretched(axis, end) => {
-                    let opposite = reach[end.opposite() as usize][axis as usize];
-                    reach[end as usize][axis as usize] = match end {
-                        End::Min => opposite - length,
-                        End::Max => opposite + length,
-                    };
-                    OwnBox { frame, reach }
+                    own.with_length(axis, end, length)
                 }
                 Size::Diameter(axis) => {
                     let grown = (length - size.within(&own)) / 2.0;
@@ -116,6 +116,7 @@ impl Change {
                     OwnBox {
                         frame: frame.moved(rise(frame.direction(axis), grown)),
                         reach: [reach[0] - across, reach[1] + across],
+                        ..own
                     }
                 }
             },
@@ -126,11 +127,21 @@ impl Change {
     pub fn apply(self, mesh: &Mesh, contact: &FloorContact) -> Option<(Mesh, FloorContact)> {
         let (own, position) = (OwnBox::of(mesh, contact), position_of(mesh, contact));
         let goes_to = |point| self.goes_to(point, &own, position);
+        let after = self.own_box(own, position);
+        if let Some(mitres) = after.mitres
+            && Timber::new(&after, mitres.along).shortest() <= 0.0
+        {
+            return None;
+        }
         let mut changed = match self {
             Self::Rotate(rotation) => return rotation.apply(mesh, contact),
             Self::Move(by) => mesh.moved(by),
             Self::Scale(_) => mesh.reshaped(goes_to),
             Self::Resize { .. } => mesh.with_points(goes_to),
+            Self::Mitre(mitre) => {
+                mitre.applied(mesh, &own)?;
+                mesh.with_points(goes_to)
+            }
         };
         for round in &mut changed.rounds {
             round.radius = self.radius(round, &own);
@@ -141,8 +152,12 @@ impl Change {
             let stretch = Stretch::new(&own, axis, end, length);
             changed.turn_sides(|normal| stretch.normal(normal));
         }
-        let after = self.own_box(own, position);
-        if let Self::Resize { .. } = self {
+        if let Self::Mitre(_) = self
+            && let Some(reseat) = Reseat::new(&own, &after)
+        {
+            changed.turn_sides(|normal| reseat.normal(normal));
+        }
+        if let Self::Resize { .. } | Self::Mitre(_) = self {
             // It takes the kernel to work that out.
             changed.middle = None;
             let bounds = if own.frame.is_square() {
@@ -159,10 +174,17 @@ impl Change {
 
     /// What becomes of a point of a body, unless that is turned.
     pub fn goes_to(self, point: DVec3, own: &OwnBox, position: DVec3) -> DVec3 {
+        let is_along = matches!(self, Self::Resize { size, .. } if matches!(size, Size::Along(..)));
+        if is_along || matches!(self, Self::Mitre(_)) {
+            let after = self.own_box(*own, position);
+            if let Some(reseat) = Reseat::new(own, &after) {
+                return reseat.point(point);
+            }
+        }
         match self {
             Self::Move(by) => point + by,
             // Where a turn takes a point depends on more than these.
-            Self::Rotate(_) => point,
+            Self::Rotate(_) | Self::Mitre(_) => point,
             Self::Scale(factor) => position + (point - position) * factor,
             Self::Resize { size, length, .. } => {
                 let grown = length - size.within(own);
@@ -200,7 +222,7 @@ impl Change {
                 length,
                 ..
             } if (round.radius - size.within(own) / 2.0).abs() < TOLERANCE => length / 2.0,
-            Self::Move(_) | Self::Resize { .. } | Self::Rotate(_) => round.radius,
+            Self::Move(_) | Self::Resize { .. } | Self::Rotate(_) | Self::Mitre(_) => round.radius,
         }
     }
 }

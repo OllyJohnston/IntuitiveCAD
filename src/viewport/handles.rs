@@ -6,7 +6,9 @@ use glam::{DVec2, DVec3};
 use super::axes::Axis;
 use super::camera::{Camera, millimetres_per_pixel_at_unit_depth};
 use super::changes::End;
+use super::frame::OwnBox;
 use super::sizes::{Pull, Side, Sizes};
+use super::timber::{Facing, Mitre, Timber};
 
 /// How long an arrow is when seen from the side, and how far from the body it starts, in points.
 const LENGTH: f64 = 64.0;
@@ -73,6 +75,8 @@ const LEAST_ROOM: f64 = 60.0;
 /// How far a side may face away, as the cosine of the angle, and still have its square. Seen from
 /// straight above, upright sides are the edges of the body.
 const FACING_AWAY: f64 = 0.25;
+/// What is less than this towards the eye, as the same cosine, is seen edge on.
+const EDGE_ON: f64 = 0.01;
 
 /// A square or the ring.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -148,6 +152,51 @@ fn ring(
     })
 }
 
+/// A square on the edge between the end of a timber and one of its sides.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndHandle {
+    pub side: Facing,
+    pub place: DVec3,
+    /// In pixels.
+    pub at: DVec2,
+}
+
+/// The squares on those edges of the end being mitred that can be seen, and always the one at the
+/// short side, as that is what to go on dragging.
+pub fn end_handles(
+    camera: &Camera,
+    viewport: DVec2,
+    own: &OwnBox,
+    Mitre {
+        along, end, short, ..
+    }: Mitre,
+) -> Vec<EndHandle> {
+    let timber = Timber::new(own, along);
+    let sides = timber.across().into_iter();
+    let sides = sides.flat_map(|axis| End::ALL.map(|end| (axis, end)));
+    let handles = sides.filter_map(|side| {
+        let [place, _] = timber.end_edge(end, side);
+        let sight = camera.sight_to(place).normalize();
+        let looks = [timber.end_normal(end), own.frame.outwards(side.0, side.1)];
+        let away = looks.map(|look| look.dot(sight));
+        // From straight above, both can be seen edge on.
+        let is_seen = side == short
+            || away.iter().any(|away| *away < -EDGE_ON)
+            || away.iter().all(|away| *away < FACING_AWAY);
+        let at = camera.pixel_of(place, viewport).filter(|_| is_seen)?;
+        Some(EndHandle { side, place, at })
+    });
+    handles.collect()
+}
+
+/// The square on the end of a timber that the pointer is on.
+pub fn end_handle_under(handles: &[EndHandle], cursor: DVec2, scale: f64) -> Option<EndHandle> {
+    let distance = |handle: &EndHandle| handle.at.distance(cursor);
+    let nearest = handles.iter().copied();
+    let nearest = nearest.min_by(|a, b| distance(a).total_cmp(&distance(b)));
+    nearest.filter(|nearest| distance(nearest) <= GRIP * scale)
+}
+
 /// The square or ring that the pointer is on.
 pub fn size_handle_under(handles: &[SizeHandle], cursor: DVec2, scale: f64) -> Option<SizeHandle> {
     let distance = |handle: &SizeHandle| handle.at.distance(cursor);
@@ -180,6 +229,49 @@ mod tests {
     fn axes(camera: &Camera) -> Vec<Axis> {
         let handles = handles(camera, VIEWPORT, BOUNDS, 1.0);
         handles.iter().map(|handle| handle.axis).collect()
+    }
+
+    /// Which edges of the end that looks along X have a square.
+    fn sides_seen(camera: &Camera, degrees: f64) -> Vec<Facing> {
+        let mitre = Mitre {
+            along: Axis::X,
+            end: End::Max,
+            short: (Axis::Y, End::Min),
+            degrees,
+        };
+        let own = OwnBox::upright(BOUNDS).mitred(mitre).expect("a timber");
+        let squares = end_handles(camera, VIEWPORT, &own, mitre);
+        for square in &squares {
+            let found = end_handle_under(&squares, square.at, 1.0).expect("on it");
+            assert_eq!(found.side, square.side);
+            // On the edge as it slopes now.
+            let back = (20.0 - square.place.y) * degrees.to_radians().tan();
+            assert!((square.place.x - (30.0 - back)).abs() < 1e-9, "{square:?}");
+        }
+        squares.into_iter().map(|square| square.side).collect()
+    }
+
+    #[test]
+    fn an_end_has_a_square_on_each_edge_that_can_be_seen() {
+        const NEAR: Facing = (Axis::Y, End::Min);
+        const FAR: Facing = (Axis::Y, End::Max);
+        const UNDER: Facing = (Axis::Z, End::Min);
+        const TOP: Facing = (Axis::Z, End::Max);
+        for degrees in [0.0, 30.0] {
+            let all = [NEAR, FAR, UNDER, TOP];
+            assert_eq!(sides_seen(&seen_from(StandardView::Right), degrees), all);
+            let from_above = sides_seen(&seen_from(StandardView::Top), degrees);
+            assert_eq!(from_above, [NEAR, FAR, TOP], "{degrees}");
+        }
+        // Behind the timber are only the edges that its near sides end in.
+        let from_behind = sides_seen(&seen_from(StandardView::Left), 0.0);
+        assert!(!from_behind.contains(&UNDER), "{from_behind:?}");
+    }
+
+    #[test]
+    fn the_square_of_the_short_side_is_there_even_behind_the_timber() {
+        let camera = seen_from(StandardView::Back);
+        assert!(sides_seen(&camera, 30.0).contains(&(Axis::Y, End::Min)));
     }
 
     #[test]

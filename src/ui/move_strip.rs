@@ -7,7 +7,7 @@ use egui::{Align, Button, Grid, Id, Layout, Rect, Response, RichText, Ui, UiBuil
 use glam::DVec3;
 
 use super::strip::{self, Numbers};
-use super::{length_box, to_color};
+use super::{length_box, mitre_strip, to_color};
 use crate::mover::REACH;
 use crate::selection::Edit;
 use crate::units::LengthUnit;
@@ -31,6 +31,8 @@ pub struct Place {
     pub sizes: [Option<Listed>; 3],
     pub scale: f64,
     pub turning: Turning,
+    /// What the saw is set to for the end being mitred, in degrees.
+    pub cut: f64,
 }
 
 /// What a body is being turned about, and how far.
@@ -51,6 +53,7 @@ pub enum Entry {
     Turn(Axis, f64),
     /// Where to turn it about, unless that is the middle.
     Pivot(Option<DVec3>),
+    Mitre(mitre_strip::Entered),
 }
 
 /// Draws the strip above `toolbar` with only the numbers that `edit` is about, and returns the space
@@ -99,6 +102,10 @@ pub fn show(
                     return Some(Entry::Pivot(None));
                 }
                 turned.or((by != DVec3::ZERO).then_some(Entry::Pivot(Some(pivot + by))))
+            }
+            Edit::Mitre => {
+                let takes_typing = |ui: &Ui| takes_typing(ui, enter_sizes);
+                mitre_strip::show(ui, numbers, place.cut, takes_typing).map(Entry::Mitre)
             }
         });
         rows.inner
@@ -205,7 +212,7 @@ fn takes_typing(ui: &Ui, enter: &mut bool) -> bool {
 }
 
 /// Starts typing in the number that is about to be drawn, over what it says.
-fn type_in_next(ui: &Ui) {
+pub(super) fn type_in_next(ui: &Ui) {
     let number = ui.next_auto_id();
     ui.memory_mut(|memory| memory.request_focus(number));
 }
@@ -255,6 +262,9 @@ mod tests {
         moved: Vec<BodyId>,
         dragged_by: DVec3,
         turning: Turning,
+        cut: f64,
+        /// How many times it was said to keep that.
+        kept: usize,
         /// Every angle and pivot asked for.
         turns: Vec<Entry>,
         unit: LengthUnit,
@@ -287,6 +297,8 @@ mod tests {
                     axis: Axis::X,
                     degrees: 0.0,
                 },
+                cut: 45.0,
+                kept: 0,
                 turns: Vec::new(),
                 unit: LengthUnit::Millimetre,
                 failure: None,
@@ -317,6 +329,7 @@ mod tests {
                     sizes: self.sizes.listed(),
                     scale: self.scale,
                     turning: self.turning,
+                    cut: self.cut,
                 };
                 let enter = &mut self.enter_sizes;
                 let (strip, change) =
@@ -326,6 +339,10 @@ mod tests {
                         self.moved.push(self.body);
                         self.moves.push(by);
                         self.position += by;
+                    }
+                    Some(Entry::Mitre(entered)) => {
+                        self.cut = entered.cut.unwrap_or(self.cut);
+                        self.kept += usize::from(entered.is_done);
                     }
                     Some(turn @ (Entry::Turn(..) | Entry::Pivot(_))) => self.turns.push(turn),
                     Some(Entry::Change(change)) => {
@@ -408,6 +425,79 @@ mod tests {
             rig.with(|screen, ui| screen.click("Centre", 0, ui));
             assert_eq!(rig.turns, expected);
         }
+    }
+
+    fn mitring() -> Rig {
+        let mut rig = Rig::new(START);
+        rig.enter_sizes = true;
+        rig.change_to(Edit::Mitre);
+        rig
+    }
+
+    #[test]
+    fn the_cut_and_the_corner_go_together_as_they_are_typed() {
+        let mut rig = mitring();
+        for words in ["Mitre end", "Cut", "45", "Corner", "90", "Keep"] {
+            assert!(rig.screen.shows(words), "{words} in {:?}", rig.screen.words);
+        }
+        // Typing goes to the first at once.
+        rig.with(|screen, ui| screen.type_in("30", ui));
+        rig.settle();
+        assert_eq!((rig.cut, rig.kept), (30.0, 0));
+        assert!(rig.screen.shows("120"), "{:?}", rig.screen.words);
+        rig.press(Key::Tab);
+        rig.with(|screen, ui| screen.type_in("135", ui));
+        rig.settle();
+        assert_eq!((rig.cut, rig.kept), (22.5, 0));
+        assert!(rig.screen.shows("22.5"), "{:?}", rig.screen.words);
+    }
+
+    #[test]
+    fn a_reason_that_comes_and_goes_does_not_interrupt_typing() {
+        let mut rig = mitring();
+        rig.press(Key::Tab);
+        for (text, cut, failure) in [
+            // On its own this is far too sharp a corner.
+            ("1", 89.5, Some("The object is too short for that.")),
+            ("2", 84.0, Some("The object is too short for that.")),
+            ("0", 30.0, None),
+        ] {
+            rig.with(|screen, ui| screen.type_in(text, ui));
+            assert_eq!(rig.cut, cut, "{text}");
+            rig.failure = failure;
+            rig.settle();
+        }
+        rig.press(Key::Enter);
+        rig.settle();
+        assert_eq!((rig.cut, rig.kept), (30.0, 1));
+    }
+
+    #[test]
+    fn enter_or_the_button_keeps_a_mitre_once() {
+        for is_typing in [true, false] {
+            let mut rig = mitring();
+            if is_typing {
+                rig.with(|screen, ui| screen.type_in("30", ui));
+            } else {
+                rig.press(Key::Escape);
+            }
+            rig.press(Key::Enter);
+            rig.settle();
+            let expected = if is_typing { 30.0 } else { 45.0 };
+            assert_eq!((rig.cut, rig.kept), (expected, 1), "{is_typing}");
+        }
+        let mut rig = mitring();
+        rig.with(|screen, ui| screen.click("Keep", 0, ui));
+        rig.settle();
+        assert_eq!((rig.cut, rig.kept), (45.0, 1));
+    }
+
+    #[test]
+    fn escape_while_typing_does_not_keep_a_mitre() {
+        let mut rig = mitring();
+        rig.press(Key::Escape);
+        rig.settle();
+        assert_eq!((rig.cut, rig.kept), (45.0, 0));
     }
 
     #[test]

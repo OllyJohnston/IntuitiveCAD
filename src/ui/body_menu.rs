@@ -22,6 +22,8 @@ pub enum Choice {
     ChangeSize,
     Move,
     Rotate,
+    /// Slope the end of a timber that was right-clicked.
+    Mitre(u32),
     Delete,
     /// Make one body of all those selected.
     Merge,
@@ -43,6 +45,8 @@ pub struct BodyMenu {
     at: Pos2,
     /// The face there.
     face: Option<u32>,
+    /// Whether that is an end that can be mitred.
+    is_end: bool,
 }
 
 impl BodyMenu {
@@ -50,10 +54,12 @@ impl BodyMenu {
         Id::unique("body menu")
     }
 
-    /// Opens the menu at a position in points, or moves it there. `face` is what is under it.
-    pub fn open(&mut self, ctx: &egui::Context, at: Pos2, face: Option<u32>) {
+    /// Opens the menu at a position in points, or moves it there. `face` is what is under it, and
+    /// `is_end` whether that can be mitred.
+    pub fn open(&mut self, ctx: &egui::Context, at: Pos2, face: Option<u32>, is_end: bool) {
         self.at = at;
         self.face = face;
+        self.is_end = is_end;
         Popup::open_id(ctx, Self::id());
     }
 
@@ -75,12 +81,18 @@ impl BodyMenu {
             .open_memory(None)
             .close_behavior(PopupCloseBehavior::CloseOnClick)
             .width(WIDTH)
-            .show(|ui| rows(ui, target, self.face, unit));
+            .show(|ui| rows(ui, target, self.face, self.is_end, unit));
         shown.and_then(|shown| shown.inner)
     }
 }
 
-fn rows(ui: &mut Ui, target: Target<'_>, face: Option<u32>, unit: LengthUnit) -> Option<Choice> {
+fn rows(
+    ui: &mut Ui,
+    target: Target<'_>,
+    face: Option<u32>,
+    is_end: bool,
+    unit: LengthUnit,
+) -> Option<Choice> {
     pad_rows(ui);
     // Rather a wider menu than a row on two lines.
     ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
@@ -120,6 +132,9 @@ fn rows(ui: &mut Ui, target: Target<'_>, face: Option<u32>, unit: LengthUnit) ->
     row(Some(Choice::Move), "Move", "");
     row(Some(Choice::Rotate), "Rotate", "");
     row(Some(Choice::ChangeSize), "Change size", "");
+    if let Some(face) = face.filter(|_| is_end) {
+        row(Some(Choice::Mitre(face)), "Mitre end", "");
+    }
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
 }
@@ -150,7 +165,7 @@ mod tests {
                 chosen: Vec::new(),
             };
             rig.settle();
-            rig.menu.open(&rig.screen.ctx, at, Some(3));
+            rig.menu.open(&rig.screen.ctx, at, Some(3), false);
             rig.settle();
             rig
         }
@@ -191,7 +206,7 @@ mod tests {
         rig.settle();
         rig.with(|screen, ui| screen.click("Single face", 0, ui));
         assert_eq!(rig.chosen, [Choice::SelectFace(3)]);
-        rig.menu.open(&rig.screen.ctx, AT, None);
+        rig.menu.open(&rig.screen.ctx, AT, None, false);
         rig.settle();
         assert!(rig.screen.shows("Move") && !rig.screen.shows("Single face"));
     }
@@ -264,6 +279,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_end_of_a_timber_can_be_mitred() {
+        for target in [Target::Part, Target::Whole(Standing::Touching)] {
+            let mut rig = Rig::opened_at(AT);
+            rig.target = target;
+            rig.settle();
+            assert!(!rig.screen.shows("Mitre end"), "{target:?}");
+            rig.menu.open(&rig.screen.ctx, AT, Some(3), true);
+            rig.settle();
+            rig.with(|screen, ui| screen.click("Mitre end", 0, ui));
+            assert_eq!(rig.chosen, [Choice::Mitre(3)], "{target:?}");
+        }
+    }
+
+    #[test]
     fn choosing_with_the_keyboard_closes_the_menu_too() {
         let mut rig = Rig::opened_at(AT);
         for key in [Key::ArrowDown, Key::Enter] {
@@ -310,7 +339,8 @@ mod tests {
     #[test]
     fn the_menu_moves_when_it_is_opened_again_somewhere_else() {
         let mut rig = Rig::opened_at(AT);
-        rig.menu.open(&rig.screen.ctx, pos2(100.0, 100.0), None);
+        rig.menu
+            .open(&rig.screen.ctx, pos2(100.0, 100.0), None, false);
         rig.settle();
         let area = rig.screen.area(BodyMenu::id());
         assert!(area.min.distance(pos2(100.0, 100.0)) < 4.0, "{area}");
