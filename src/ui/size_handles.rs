@@ -21,6 +21,8 @@ const EDGE_WIDTH: f32 = 1.5;
 const LIT_EDGE_WIDTH: f32 = 3.0;
 /// How far across the space around each one is.
 const ROOM: f32 = 24.0;
+/// How much around a corner its angle takes up.
+const ANGLE_ROOM: f32 = 30.0;
 const DARK: Color32 = Color32::from_black_alpha(200);
 const BEFORE: Color32 = Color32::from_rgba_premultiplied(190, 190, 190, 190);
 const DASH: f32 = 5.0;
@@ -59,11 +61,13 @@ pub fn show(ctx: &egui::Context, handles: &[SizeHandle], lit: Option<Pull>) {
     }
 }
 
-/// Says beside the handle what the size has come to.
+/// Says beside the handle what the size has come to, clear of the corners that have an angle if it
+/// can be. They are in points.
 pub fn change_label(
     ctx: &egui::Context,
     handle: &SizeHandle,
     carried: &Carried,
+    corners: &[Pos2],
     unit: LengthUnit,
     room: Rect,
 ) -> Option<DragLabel> {
@@ -73,8 +77,18 @@ pub fn change_label(
     };
     let beside = to_point(handle.at, ctx.pixels_per_point());
     let text = wording(carried, unit)?;
-    let side = Align2::LEFT_CENTER;
-    Some(DragLabel::place(ctx, beside, side, color, text, room))
+    let place = |side| DragLabel::place(ctx, beside, side, color, text.clone(), room);
+    let is_clear = |label: &DragLabel| {
+        let mut distances = corners.iter().map(|at| label.space.distance_to_pos(*at));
+        distances.all(|distance| distance > ANGLE_ROOM)
+    };
+    let right = place(Align2::LEFT_CENTER);
+    if is_clear(&right) {
+        return Some(right);
+    }
+    Some(place(Align2::RIGHT_CENTER))
+        .filter(is_clear)
+        .or(Some(right))
 }
 
 fn wording(carried: &Carried, unit: LengthUnit) -> Option<String> {
@@ -123,7 +137,7 @@ pub fn show_before(
         if (is_turned || has_left(ends, moves))
             && let [Some(from), Some(to)] = ends.map(|end| camera.pixel_of(end, viewport))
         {
-            dashed(&painter, [from, to].map(|end| to_point(end, scale)));
+            dashed(&painter, [from, to].map(|end| to_point(end, scale)), BEFORE);
         }
     }
 }
@@ -137,8 +151,8 @@ fn has_left([from, to]: [DVec3; 2], moves: [DVec3; 2]) -> bool {
     moves.into_iter().all(has_moved) || moves.into_iter().any(is_off)
 }
 
-fn dashed(painter: &Painter, ends: [Pos2; 2]) {
-    let stroke = Stroke::new(1.5, BEFORE);
+pub(super) fn dashed(painter: &Painter, ends: [Pos2; 2], color: Color32) {
+    let stroke = Stroke::new(1.5, color);
     painter.extend(Shape::dashed_line(&ends, stroke, DASH, DASH));
 }
 
@@ -234,13 +248,40 @@ mod tests {
             let carried = carried(RING, Some(Change::Scale(0.5)));
             let mut label = None;
             screen.settle(&mut |ctx| {
-                label =
-                    change_label(ctx, &handle, &carried, UNIT, room).map(|label| label.show(ctx));
+                let placed = change_label(ctx, &handle, &carried, &[], UNIT, room);
+                label = placed.map(|label| label.show(ctx));
             });
             let label = label.expect("shown");
             assert!(screen.shows("50%") && room.contains_rect(label), "{label}");
             let at = pos2(at.x as f32, at.y as f32);
             assert!(label.distance_to_pos(at) <= GAP + 0.5);
+        }
+    }
+
+    #[test]
+    fn the_label_goes_to_the_left_if_that_keeps_it_off_a_corner_with_an_angle() {
+        let mut screen = Screen::new(vec2(640.0, 400.0));
+        let room = Rect::from_min_size(Pos2::ZERO, screen.size);
+        let handle = SizeHandle {
+            pull: RING,
+            place: DVec3::ZERO,
+            at: DVec2::new(300.0, 100.0),
+        };
+        let (left, right) = (pos2(230.0, 105.0), pos2(370.0, 105.0));
+        let carried = carried(RING, Some(Change::Scale(0.5)));
+        for (corners, is_left) in [
+            (&[][..], false),
+            (&[left], false),
+            (&[right], true),
+            (&[left, right], false),
+            (&[pos2(370.0, 300.0)], false),
+        ] {
+            let mut label = None;
+            screen.settle(&mut |ctx| {
+                label = change_label(ctx, &handle, &carried, corners, UNIT, room);
+            });
+            let label = label.expect("shown").space;
+            assert_eq!(label.right() < 300.0, is_left, "{label} for {corners:?}");
         }
     }
 

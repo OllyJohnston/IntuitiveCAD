@@ -27,6 +27,7 @@ use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::snap::Snap;
 use crate::ui;
+use crate::ui::angle_marks::corners_shown;
 use crate::ui::body_menu::{BodyMenu, Choice, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::drag_label::DragLabel;
@@ -901,13 +902,17 @@ impl Session {
                 taken: size_handles::spaces(&pulls, ctx.pixels_per_point()),
             };
             let label = edited.zip(carried).and_then(|(edited, carried)| {
-                let sizes = sizes_of(&self.bodies, edited.index);
+                // Without the sizes there are no angles to keep clear of.
+                let corners = sized.filter(|body| *body == edited.index).map(|body| {
+                    let body = &self.bodies.meshes()[body];
+                    corners_shown(camera, viewport, body, ctx.pixels_per_point())
+                });
                 drag_label_of(
                     ctx,
                     seen,
-                    &sizes,
-                    &pulls,
-                    (edited.edit, carried, &met),
+                    &self.bodies,
+                    (&pulls, &corners.unwrap_or_default()),
+                    (edited, carried, &met),
                     unit,
                     room,
                 )
@@ -1424,20 +1429,22 @@ fn pulls_shown(
     }
 }
 
-/// Says beside whatever a body with these sizes is `carried` by what has come of that so far.
+/// Says beside whatever a body is `carried` by what has come of that so far, clear of any corners
+/// that have an angle.
 fn drag_label_of(
     ctx: &egui::Context,
     seen: Seen<'_>,
-    sizes: &Sizes,
-    pulls: &[SizeHandle],
-    (edit, carried, met): (Edit, &Carried, &[Met]),
+    bodies: &Bodies<GpuMesh>,
+    (pulls, corners): (&[SizeHandle], &[egui::Pos2]),
+    (edited, carried, met): (Edited, &Carried, &[Met]),
     unit: LengthUnit,
     room: egui::Rect,
 ) -> Option<DragLabel> {
     if let Some(held) = pulls.first() {
-        return size_handles::change_label(ctx, held, carried, unit, room);
+        return size_handles::change_label(ctx, held, carried, corners, unit, room);
     }
-    let arrows = arrows_shown(seen, sizes, edit, ctx);
+    let sizes = sizes_of(bodies, edited.index);
+    let arrows = arrows_shown(seen, &sizes, edited.edit, ctx);
     let origin = seen.camera.pixel_of(sizes.position, seen.viewport);
     let moved = (carried.grip, carried.change);
     move_arrows::distance_label(ctx, &arrows, origin, moved, met, unit, room)

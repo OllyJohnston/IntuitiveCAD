@@ -166,11 +166,13 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::f64::consts::PI;
 
-    use glam::DMat3;
+    use glam::{DMat3, DVec2};
 
     use super::super::protocol::{Boolean, Fit};
     use super::super::shape::test_support::*;
     use super::*;
+    use crate::ui::angle_marks::angle_marks;
+    use crate::viewport::camera::Camera;
     use crate::viewport::corners::Corner;
     use crate::viewport::floor_contact::{FloorContact, drops};
     use crate::viewport::joins::{self, Alignment, Join};
@@ -410,12 +412,12 @@ mod tests {
     }
 
     fn angles(mesh: &Mesh) -> Vec<f64> {
-        let edges: Vec<_> = mesh.edges.iter().chain(&mesh.hollows).collect();
-        let corners = Corner::among(&edges);
-        let mut angles: Vec<_> = corners
-            .iter()
-            .map(|corner| corner.degrees().round())
-            .collect();
+        angles_where(mesh, |_| true)
+    }
+
+    fn angles_where(mesh: &Mesh, is_wanted: impl Fn(&Corner) -> bool) -> Vec<f64> {
+        let corners = Corner::of(mesh).into_iter().filter(is_wanted);
+        let mut angles: Vec<_> = corners.map(|corner| corner.degrees().round()).collect();
         angles.sort_by(f64::total_cmp);
         angles
     }
@@ -437,6 +439,47 @@ mod tests {
                 [37.0, 37.0, 53.0, 53.0],
                 "on both sides of the rib"
             );
+        }
+    }
+
+    #[test]
+    fn only_a_corner_with_the_body_all_around_it_is_inward() {
+        let flush = bracket(0.0);
+        assert_eq!(
+            angles_where(&flush, |corner| corner.is_inward),
+            [127.0, 143.0]
+        );
+        let set_in = bracket(15.0);
+        let turned = set_in.turned(DMat3::from_rotation_z(0.5), DVec3::ONE);
+        for mesh in [set_in, turned] {
+            assert!(Corner::of(&mesh).iter().all(|corner| !corner.is_inward));
+        }
+    }
+
+    #[test]
+    fn a_rib_has_its_angles_and_saw_settings_shown_against_what_it_is_joined_to() {
+        let outside = [("126.87°", "saw 36.87°"), ("143.13°", "saw 53.13°")];
+        for (rib_start, look, inside) in [
+            (15.0, DVec3::X, vec!["36.87°", "53.13°"]),
+            (15.0, -DVec3::X, vec!["36.87°", "53.13°"]),
+            (0.0, -DVec3::X, vec![]),
+        ] {
+            let mut bracket = bracket(rib_start);
+            bracket.sort_triangles();
+            let middle = DVec3::new(rib_start + 5.0, 30.0, 12.0);
+            let camera = Camera::looking_at(middle, middle + look * 130.0 + DVec3::Z * 25.0);
+            let marks = angle_marks(&camera, DVec2::new(1280.0, 800.0), &[bracket], 0, 1.0);
+            let place = format!("{rib_start} mm in, from {look}");
+            assert!(marks.iter().all(|mark| !mark.arcs.is_empty()), "{place}");
+            let mut shown: Vec<_> = marks
+                .iter()
+                .map(|mark| (mark.text.as_str(), mark.saw.as_deref()))
+                .collect();
+            shown.sort_unstable();
+            let outside = outside.map(|(text, saw)| (text, Some(saw)));
+            let inside = inside.into_iter().map(|text| (text, None));
+            let expected: Vec<_> = outside.into_iter().chain(inside).collect();
+            assert_eq!(shown, expected, "{place}");
         }
     }
 
