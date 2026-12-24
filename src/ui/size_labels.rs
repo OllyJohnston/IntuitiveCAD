@@ -317,6 +317,11 @@ impl SizeLabels {
         sizes.chain(self.angles.iter().map(|angle| angle.label))
     }
 
+    /// The arc that each angle shown is of.
+    pub fn arcs(&self) -> impl Iterator<Item = &AngleArc> {
+        self.angles.iter().map(|angle| &angle.arc)
+    }
+
     /// Draws the line or arc that each label belongs to, beneath whatever a body is resized by.
     pub fn draw_lines(&self, ctx: &egui::Context) {
         // Beneath the panels, and out of the way of the pointer.

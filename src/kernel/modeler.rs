@@ -222,6 +222,7 @@ mod tests {
     use crate::viewport::mesh::Mesh;
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::{Mitre, Timber};
+    use crate::viewport::wedge::Slope;
 
     const BLOCK: BodyId = BodyId(1);
     const DRILL: BodyId = BodyId(2);
@@ -647,6 +648,56 @@ mod tests {
                 assert_eq!(rows[2].state, RowState::InEffect);
             }
         }
+    }
+
+    #[test]
+    fn a_typed_angle_holds_whatever_becomes_of_the_size_before_it() {
+        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]];
+        let size = Size::Stretched(Axis::Y, End::Min);
+        let slope = Slope {
+            along: Axis::Y,
+            side: (Axis::Z, End::Max),
+            degrees: 45.0,
+        };
+        let mut modeler = Modeler::default();
+        for command in [
+            KernelCommand::CreatePrism {
+                body: BLOCK,
+                outline: outline.map(|[y, z]| DVec3::new(0.0, y, z)).into(),
+                sweep: DVec3::X * 20.0,
+                color: Vec3::ONE,
+            },
+            KernelCommand::ResizeBody {
+                body: BLOCK,
+                size,
+                called: Axis::Y,
+                length: 100.0,
+            },
+            KernelCommand::SlopeBody { body: BLOCK, slope },
+        ] {
+            updated(modeler.execute(command));
+        }
+        let height_and_depth = |modeler: &Modeler| {
+            let [min, max] = modeler.bodies[&BLOCK].contact.bounds;
+            [(max - min).y, (max - min).z].map(f64::round)
+        };
+        assert_eq!(height_and_depth(&modeler), [100.0, 100.0]);
+        switch(&mut modeler, 1, false);
+        assert_eq!(height_and_depth(&modeler), [40.0, 40.0]);
+        switch(&mut modeler, 1, true);
+        switch(&mut modeler, 2, false);
+        assert_eq!(height_and_depth(&modeler), [100.0, 30.0]);
+    }
+
+    #[test]
+    fn only_a_wedge_can_be_given_an_angle() {
+        let mut modeler = modeler();
+        let slope = Slope {
+            along: Axis::Y,
+            side: (Axis::Z, End::Max),
+            degrees: 45.0,
+        };
+        assert_refused(modeler.execute(KernelCommand::SlopeBody { body: BLOCK, slope }));
     }
 
     #[test]

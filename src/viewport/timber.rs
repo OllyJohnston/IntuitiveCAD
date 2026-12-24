@@ -56,7 +56,7 @@ impl Mitres {
     /// Those of a body that just fits inside a box of its own, if it is a timber at all. A plain
     /// block is one along any of its axes.
     pub fn of(mesh: &Mesh, frame: Frame, reach: [DVec3; 2]) -> Option<Self> {
-        let corners = corners_of(mesh, frame, reach)?;
+        let corners = corners_of(mesh, frame, reach, [12, 8])?;
         let mut axes = Axis::ALL.into_iter();
         axes.find_map(|along| Self::from_corners(&corners, reach, along))
     }
@@ -113,14 +113,20 @@ impl Mitres {
 }
 
 /// Which sides each of the four long edges of a timber is between.
-fn long_edges([first, second]: [Axis; 2]) -> [[Facing; 2]; 4] {
+pub(super) fn long_edges([first, second]: [Axis; 2]) -> [[Facing; 2]; 4] {
     let [a, b] = End::ALL;
     [[a, a], [b, a], [a, b], [b, b]].map(|[one, other]| [(first, one), (second, other)])
 }
 
-/// The eight corners of a body with six flat sides, as seen in its frame, and none for any other.
-fn corners_of(mesh: &Mesh, frame: Frame, reach: [DVec3; 2]) -> Option<Vec<DVec3>> {
-    if mesh.edges.len() != 12 || !mesh.hollows.is_empty() || !mesh.rounds.is_empty() {
+/// The corners of a body with flat sides, as seen in its frame, if it has just so many edges and
+/// corners.
+pub(super) fn corners_of(
+    mesh: &Mesh,
+    frame: Frame,
+    reach: [DVec3; 2],
+    [edges, count]: [usize; 2],
+) -> Option<Vec<DVec3>> {
+    if mesh.edges.len() != edges || !mesh.hollows.is_empty() || !mesh.rounds.is_empty() {
         return None;
     }
     let mut corners: Vec<DVec3> = Vec::new();
@@ -141,7 +147,7 @@ fn corners_of(mesh: &Mesh, frame: Frame, reach: [DVec3; 2]) -> Option<Vec<DVec3>
         let at = frame.to_own(vertex.position.as_dvec3());
         corners.iter().any(|corner| corner.abs_diff_eq(at, slack))
     });
-    (corners.len() == 8 && is_plain).then_some(corners)
+    (corners.len() == count && is_plain).then_some(corners)
 }
 
 /// How to slope one end, whatever it was like before.

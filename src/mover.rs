@@ -290,6 +290,7 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
             }
             (least..=most).contains(&length)
         }
+        Change::Slope(slope) => return objection(slope.as_resize(&sizes.own), sizes, unit),
         Change::Scale(factor) => {
             let [least, most] = scale_limits(&sizes.own);
             (least..=most).contains(&factor)
@@ -376,6 +377,11 @@ impl Mover {
     ) -> Option<KernelCommand> {
         self.failure = objection(change, sizes, unit).map(|reason| (body, reason));
         self.failure.is_none().then(|| self.expect(body, change))
+    }
+
+    /// Takes note of why what was asked for a body is not possible.
+    pub fn refuse(&mut self, body: BodyId, reason: &str) {
+        self.failure = Some((body, reason.to_owned()));
     }
 
     /// Works out what to ask of the kernel to put a body on the floor, which is this far away.
@@ -490,6 +496,7 @@ mod tests {
     use crate::viewport::mesh::Mesh;
     use crate::viewport::test_scene;
     use crate::viewport::timber::Mitre;
+    use crate::viewport::wedge::Slope;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const BODY: BodyId = BodyId(4);
@@ -1174,6 +1181,13 @@ mod tests {
         for factor in [0.0, -1.0, 1e-4, 1e6] {
             assert!(refused(Change::Scale(factor), &sizes).starts_with("Sizes can be"));
         }
+        // So steep that it would be higher than anything can be.
+        let slope = Change::Slope(Slope {
+            along: Axis::X,
+            side: (Axis::Z, End::Max),
+            degrees: 89.999_99,
+        });
+        assert!(refused(slope, &sizes).starts_with("Sizes can be"));
         for side in &mut sizes.sides {
             side.least = 15.0;
         }

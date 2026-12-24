@@ -31,3 +31,4 @@ pub mod targets;
 pub mod test_scene;
 pub mod timber;
 pub mod triangle_tree;
+pub mod wedge;

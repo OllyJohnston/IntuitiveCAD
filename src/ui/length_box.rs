@@ -63,6 +63,12 @@ pub fn degrees(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
     typed(ui, shown, -MOST_DEGREES..=MOST_DEGREES, &Degrees)
 }
 
+/// How wide a corner of a body is, in degrees, as exactly as its label says. It takes effect once it
+/// is finished.
+pub fn corner(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
+    typed(ui, shown, -MOST_DEGREES..=MOST_DEGREES, &Corner)
+}
+
 /// An angle in degrees that takes effect as it is typed.
 pub fn live_degrees(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
     let range = -MOST_DEGREES..=MOST_DEGREES;
@@ -174,6 +180,22 @@ impl Kind for Degrees {
 
     fn suffix(&self) -> String {
         "°".into()
+    }
+}
+
+struct Corner;
+
+impl Kind for Corner {
+    fn one(&self) -> f64 {
+        1.0
+    }
+
+    fn figure(&self, angle: f64) -> String {
+        units::corner_figure(angle)
+    }
+
+    fn suffix(&self) -> String {
+        Degrees.suffix()
     }
 }
 

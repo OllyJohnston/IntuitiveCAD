@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 use glam::{DVec3, Vec3};
 
 use super::axes::Axis;
-use super::changes::{End, Size, slope};
+use super::changes::{Change, End, Size, slope};
 use super::floor_contact::FloorContact;
 use super::frame::{Frame, OwnBox};
 use super::mesh::{Mesh, Vertex};
 use super::round::Round;
 use super::timber::Timber;
+use super::wedge::{NOT_A_WEDGE, Steepness, Wedge};
 
 /// How many millimetres apart two sums of the same lengths may come out.
 const ROUNDING: f64 = 1e-6;
@@ -110,6 +111,8 @@ pub struct Sizes {
     /// The point that it is placed by.
     pub position: DVec3,
     pub sides: Vec<Side>,
+    /// The triangle that it is, if it is one with a slope to set the angle of.
+    pub wedge: Option<Wedge>,
     /// Which of its own axes it is round about, if any.
     round_about: Option<Axis>,
     /// What to call each of its own axes.
@@ -138,6 +141,7 @@ impl Sizes {
             own,
             position: position_of(mesh, contact),
             sides: sides.collect(),
+            wedge: Wedge::of(mesh, &own).filter(|_| is_flat),
             round_about,
             called,
         }
@@ -166,6 +170,7 @@ impl Sizes {
             sides: sides
                 .flat_map(|axis| End::ALL.map(|end| side(axis, end)))
                 .collect(),
+            wedge: None,
             round_about: None,
             called: Axis::ALL,
         }
@@ -195,6 +200,15 @@ impl Sizes {
                 can_change: self.sides.iter().any(|side| side.size == size),
             })
         })
+    }
+
+    /// How to give the slope of a wedge a new angle, or else why that cannot be done, in words for
+    /// the user. The bottom side keeps its length, and what is on the floor stays there.
+    pub fn sloped(&self, to: Steepness) -> Result<Change, &'static str> {
+        let wedge = self.wedge.ok_or(NOT_A_WEDGE)?;
+        let [_, across] = wedge.axes();
+        let slope = wedge.sloped(to, self.upper_end(across))?;
+        Ok(Change::Slope(slope))
     }
 
     /// Which of the body's own axes goes by this name.

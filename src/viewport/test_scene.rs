@@ -26,19 +26,25 @@ pub fn bodies() -> Vec<Mesh> {
 
 /// A slice of a triangle with sides of 30, 40 and 50 mm, none of them alike.
 fn ramp() -> Mesh {
-    let [left, right] = [-90.0, -70.0];
-    // Counter-clockwise as seen from the right.
-    let profile = [[20.0, 0.0], [60.0, 0.0], [60.0, 30.0]];
-    let side = |x: f32| profile.map(|[y, z]| Vec3::new(x, y, z));
+    profiled([[20.0, 0.0], [60.0, 0.0], [60.0, 30.0]], [-90.0, -70.0])
+}
+
+/// A body with exact edges that is the same all along X. The corners of its outline are at a Y and a
+/// Z, and go counter-clockwise as seen from the right.
+pub fn profiled<const N: usize>(outline: [[f32; 2]; N], [left, right]: [f32; 2]) -> Mesh {
+    let side = |x: f32| outline.map(|[y, z]| Vec3::new(x, y, z));
     let (near, far) = (side(right), side(left));
     let mut mesh = Mesh::default();
     mesh.push_face(&near, BLOCK_COLOR);
-    mesh.push_face(&[far[2], far[1], far[0]], BLOCK_COLOR);
+    let mut behind = far;
+    behind.reverse();
+    mesh.push_face(&behind, BLOCK_COLOR);
     let outwards = |corner: usize| {
-        let along = (near[(corner + 1) % 3] - near[corner]).as_dvec3();
+        let along = (near[(corner + 1) % N] - near[corner]).as_dvec3();
         along.cross(DVec3::X).normalize()
     };
-    for (corner, next) in [(0, 1), (1, 2), (2, 0)] {
+    for corner in 0..N {
+        let next = (corner + 1) % N;
         mesh.push_face(
             &[far[corner], far[next], near[next], near[corner]],
             BLOCK_COLOR,

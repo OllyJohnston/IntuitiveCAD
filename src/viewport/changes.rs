@@ -12,6 +12,7 @@ use super::round::Round;
 use super::sizes::position_of;
 use super::stretch::{Remake, Stretch};
 use super::timber::{Mitre, Reseat, Timber};
+use super::wedge::Slope;
 
 /// Exact lengths that are closer than this many millimetres are the same.
 const TOLERANCE: f64 = 1e-5;
@@ -87,6 +88,8 @@ pub enum Change {
     Rotate(Rotation),
     /// Slopes one end of a timber, whatever it was like before.
     Mitre(Mitre),
+    /// Gives the slope of a wedge a new angle.
+    Slope(Slope),
 }
 
 impl Change {
@@ -97,6 +100,7 @@ impl Change {
         match self {
             Self::Rotate(_) => own,
             Self::Mitre(mitre) => own.mitred(mitre).unwrap_or(own),
+            Self::Slope(slope) => slope.as_resize(&own).own_box(own, position),
             Self::Move(by) => OwnBox {
                 frame: frame.moved(by),
                 ..own
@@ -126,6 +130,10 @@ impl Change {
     /// The same body after the change, unless nothing is left of it.
     pub fn apply(self, mesh: &Mesh, contact: &FloorContact) -> Option<(Mesh, FloorContact)> {
         let (own, position) = (OwnBox::of(mesh, contact), position_of(mesh, contact));
+        if let Self::Slope(slope) = self {
+            slope.applied(mesh, &own)?;
+            return slope.as_resize(&own).apply(mesh, contact);
+        }
         let goes_to = |point| self.goes_to(point, &own, position);
         let after = self.own_box(own, position);
         if let Some(mitres) = after.mitres
@@ -135,6 +143,7 @@ impl Change {
         }
         let mut changed = match self {
             Self::Rotate(rotation) => return rotation.apply(mesh, contact),
+            Self::Slope(_) => return None,
             Self::Move(by) => mesh.moved(by),
             Self::Scale(_) => mesh.reshaped(goes_to),
             Self::Resize { .. } => mesh.with_points(goes_to),
@@ -185,6 +194,7 @@ impl Change {
             Self::Move(by) => point + by,
             // Where a turn takes a point depends on more than these.
             Self::Rotate(_) | Self::Mitre(_) => point,
+            Self::Slope(slope) => slope.as_resize(own).goes_to(point, own, position),
             Self::Scale(factor) => position + (point - position) * factor,
             Self::Resize { size, length, .. } => {
                 let grown = length - size.within(own);
@@ -222,7 +232,11 @@ impl Change {
                 length,
                 ..
             } if (round.radius - size.within(own) / 2.0).abs() < TOLERANCE => length / 2.0,
-            Self::Move(_) | Self::Resize { .. } | Self::Rotate(_) | Self::Mitre(_) => round.radius,
+            Self::Move(_)
+            | Self::Resize { .. }
+            | Self::Rotate(_)
+            | Self::Mitre(_)
+            | Self::Slope(_) => round.radius,
         }
     }
 }

@@ -1,11 +1,12 @@
 //! How wide the corners beside a slope are, inside and out, each with an arc across it.
 
 use egui::emath::Rot2;
-use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, Vec2};
-use glam::DVec2;
+use egui::{Color32, LayerId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
+use glam::{DVec2, DVec3};
 
 use super::size_handles::dashed;
 use super::size_labels::{LINE_WIDTH, OUTLINE_WIDTH, SLOPE_COLOR};
+use super::turn_rings::Seen;
 use super::{BACKDROP, to_point};
 use crate::units;
 use crate::viewport::camera::{Camera, millimetres_per_pixel_at_unit_depth};
@@ -25,9 +26,20 @@ const LEAST_RADIUS: f32 = 8.0;
 /// How much a side must look towards the eye for its corners to be told apart.
 const LEAST_FACING: f64 = 0.15;
 const PIECES: u32 = 16;
+/// How many millimetres apart two ways to work out the same corner may put it.
+const SAME_PLACE: f64 = 1e-3;
+/// The same in the view, in points.
+const SAME_PIXEL: f32 = 0.5;
 /// How far an edge is carried on past its corner, as a multiple of how far out the arc is.
 const CARRIED_ON: f64 = 1.4;
 pub(super) const OUTSIDE_COLOR: Color32 = Color32::from_rgb(255, 165, 80);
+/// Of the corner that the angle being typed is of.
+pub(super) const LIT_COLOR: Color32 = Color32::WHITE;
+/// Enough to stand out from the color of what is selected, with the body still in view beneath it.
+const LIT_TINT: u8 = 90;
+/// How far from the corner that goes, in points, which is past the square there to drag. The second
+/// is for when something is in the way.
+const LIT_RADII: [f64; 2] = [52.0, 26.0];
 /// How wide the space along an arc is, in points.
 const ROOM: f32 = 6.0;
 /// Between an arc, or its corner, and the label.
@@ -39,6 +51,7 @@ const FROM_MIDDLE: [isize; 7] = [0, 2, -2, 4, -4, 6, -6];
 /// Which ways from straight behind its corner a label may go, in radians.
 const ASIDE: [f32; 5] = [0.0, 0.6, -0.6, 1.2, -1.2];
 
+#[derive(Clone)]
 pub struct AngleMark {
     pub text: String,
     /// Where the arc may go, best first.
@@ -50,6 +63,8 @@ pub struct AngleMark {
 enum Kind {
     /// The body.
     Inside,
+    /// The same, for the corner whose angle is being typed.
+    Lit,
     /// What is left between one edge and the other carried on past the corner.
     Outside,
     /// The empty part of a corner that the body is all around.
@@ -77,37 +92,17 @@ pub fn angle_marks(
     scale: f32,
 ) -> [Vec<AngleMark>; 2] {
     let corners = facing_corners(camera, &bodies[measured]);
-    let to_screen = |point| Some(to_point(camera.pixel_of(point, viewport)?, scale));
-    let seen = |point| {
-        let is_seen = is_seen(camera, viewport, point, bodies);
-        is_seen.then(|| to_screen(point)).flatten()
-    };
-    let arc = |corner: &Corner, kind: Kind, radius: f64| {
-        let pixel = camera.sight_to(corner.at).length()
-            * millimetres_per_pixel_at_unit_depth(viewport)
-            * f64::from(scale);
-        let radius = radius.max(SHORTEST / corner.degrees().to_radians()) * pixel;
-        let radius = radius.min(corner.reach * LARGEST_SHARE);
-        let share = |piece| f64::from(piece) / f64::from(PIECES);
-        let points =
-            (0..=PIECES).map(|piece| seen(corner.at + corner.towards(share(piece)) * radius));
-        let carried_on = match kind {
-            Kind::Outside => Some(seen(corner.at + corner.towards(0.0) * radius * CARRIED_ON)?),
-            Kind::Inside | Kind::Inward => None,
-        };
-        let arc = Arc {
-            kind,
-            corner: to_screen(corner.at)?,
-            carried_on,
-            points: points.collect::<Option<_>>()?,
-        };
-        arc.is_large_enough().then_some(arc)
+    let view = View {
+        camera,
+        viewport,
+        bodies,
+        scale,
     };
     let mark = |corner: &Corner, kind: Kind| AngleMark {
         text: units::corner_angle(corner.degrees()),
         arcs: RADII
             .into_iter()
-            .filter_map(|radius| arc(corner, kind, radius))
+            .filter_map(|radius| view.arc(corner, kind, radius))
             .collect(),
     };
     let outside = corners.iter().map(|corner| {
@@ -121,6 +116,95 @@ pub fn angle_marks(
     let inside = corners.iter().filter(|corner| !corner.is_inward);
     let inside = inside.map(|corner| mark(corner, Kind::Inside));
     [outside.collect(), inside.collect()]
+}
+
+/// How the bodies are looked at.
+struct View<'a> {
+    camera: &'a Camera,
+    /// In pixels, of which there are `scale` to a point.
+    viewport: DVec2,
+    bodies: &'a [Mesh],
+    scale: f32,
+}
+
+impl View<'_> {
+    fn to_screen(&self, point: DVec3) -> Option<Pos2> {
+        Some(to_point(
+            self.camera.pixel_of(point, self.viewport)?,
+            self.scale,
+        ))
+    }
+
+    /// Where a point is, if nothing is in front of it.
+    fn seen(&self, point: DVec3) -> Option<Pos2> {
+        let is_seen = is_seen(self.camera, self.viewport, point, self.bodies);
+        is_seen.then(|| self.to_screen(point)).flatten()
+    }
+
+    /// The arc this far from a corner, in points, if all of it is in sight.
+    fn arc(&self, corner: &Corner, kind: Kind, radius: f64) -> Option<Arc> {
+        let pixel = self.camera.sight_to(corner.at).length()
+            * millimetres_per_pixel_at_unit_depth(self.viewport)
+            * f64::from(self.scale);
+        let radius = radius.max(SHORTEST / corner.degrees().to_radians()) * pixel;
+        let radius = radius.min(corner.reach * LARGEST_SHARE);
+        let share = |piece| f64::from(piece) / f64::from(PIECES);
+        let points =
+            (0..=PIECES).map(|piece| self.seen(corner.at + corner.towards(share(piece)) * radius));
+        let past = || corner.at + corner.towards(0.0) * radius * CARRIED_ON;
+        let carried_on = match kind {
+            Kind::Outside => Some(self.seen(past())?),
+            Kind::Inside | Kind::Lit | Kind::Inward => None,
+        };
+        let arc = Arc {
+            kind,
+            corner: self.to_screen(corner.at)?,
+            carried_on,
+            points: points.collect::<Option<_>>()?,
+        };
+        arc.is_large_enough().then_some(arc)
+    }
+
+    /// The one to light up out of those at the ends of an edge.
+    fn lit_arc(&self, measured: usize, edge: [DVec3; 2]) -> Option<Arc> {
+        let mut corners = facing_corners(self.camera, &self.bodies[measured]);
+        corners.retain(|corner| {
+            let is_at = |end: &DVec3| end.abs_diff_eq(corner.at, SAME_PLACE);
+            !corner.is_inward && edge.iter().any(is_at)
+        });
+        let arcs = LIT_RADII.into_iter().flat_map(|radius| {
+            let arc = move |corner| self.arc(corner, Kind::Lit, radius);
+            corners.iter().filter_map(arc)
+        });
+        arcs.into_iter().next()
+    }
+}
+
+/// Lights up the corner at either end of `edge` on the body at index `measured`, on the side that is
+/// seen best, if one is in sight. If one of the arcs `shown` is there already, that one lights up.
+pub fn light_corner<'a>(
+    ctx: &egui::Context,
+    Seen { camera, viewport }: Seen<'_>,
+    bodies: &[Mesh],
+    measured: usize,
+    edge: [DVec3; 2],
+    shown: impl Iterator<Item = &'a Arc>,
+) {
+    let view = View {
+        camera,
+        viewport,
+        bodies,
+        scale: ctx.pixels_per_point(),
+    };
+    let Some(arc) = view.lit_arc(measured, edge) else {
+        return;
+    };
+    let arc = arc.in_place_of(shown);
+    let painter = ctx.layer_painter(LayerId::background());
+    let tint = Color32::from_white_alpha(LIT_TINT);
+    let within = [vec![arc.corner], arc.points.clone()].concat();
+    painter.add(Shape::convex_polygon(within, tint, Stroke::NONE));
+    arc.draw(&painter);
 }
 
 /// Where in the view the corners are that have an angle to show, in points.
@@ -143,7 +227,22 @@ impl Arc {
     pub fn color(&self) -> Color32 {
         match self.kind {
             Kind::Inside => SLOPE_COLOR,
+            Kind::Lit => LIT_COLOR,
             Kind::Outside | Kind::Inward => OUTSIDE_COLOR,
+        }
+    }
+
+    /// The same, but along whichever of these goes across the inside of its corner.
+    fn in_place_of<'a>(self, mut shown: impl Iterator<Item = &'a Self>) -> Self {
+        let is_same = |other: &&Self| {
+            other.kind == Kind::Inside && other.corner.distance(self.corner) < SAME_PIXEL
+        };
+        match shown.find(is_same) {
+            Some(other) => Self {
+                points: other.points.clone(),
+                ..self
+            },
+            None => self,
         }
     }
 
@@ -206,10 +305,10 @@ fn square(center: Pos2) -> Rect {
 
 #[cfg(test)]
 mod tests {
-    use glam::DVec3;
-
     use super::*;
     use crate::viewport::box_edges::Edge;
+    use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::sizes::Sizes;
     use crate::viewport::test_scene;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
@@ -229,6 +328,52 @@ mod tests {
             words
         });
         assert_eq!(words, [["126.87°", "143.13°"], ["36.87°", "53.13°"]]);
+    }
+
+    #[test]
+    fn the_corner_at_the_foot_of_a_slope_lights_up_from_wherever_a_side_of_it_is_seen() {
+        let ramp = test_scene::bodies().remove(4);
+        let contact = FloorContact::of(&ramp).expect("not empty");
+        let wedge = Sizes::of(&ramp, &contact).wedge.expect("a triangle");
+        let middle = DVec3::new(-80.0, 45.0, 12.0);
+        let arc_from = |towards: DVec3, bodies: &[Mesh]| {
+            let camera = Camera::looking_at(middle, middle + towards * 120.0);
+            let view = View {
+                camera: &camera,
+                viewport: VIEWPORT,
+                bodies,
+                scale: 1.0,
+            };
+            let arc = view.lit_arc(0, wedge.foot())?;
+            let foot = wedge.foot().map(|at| camera.pixel_of(at, VIEWPORT));
+            Some((arc, foot.map(|at| to_point(at.expect("in view"), 1.0))))
+        };
+        let only = std::slice::from_ref(&ramp);
+        for (towards, end) in [
+            (DVec3::X, 1),
+            (-DVec3::X, 0),
+            (DVec3::new(1.0, 0.5, 0.5), 1),
+        ] {
+            let (arc, foot) = arc_from(towards, only).expect("in sight");
+            assert_eq!(arc.color(), LIT_COLOR);
+            assert!(arc.corner.distance(foot[end]) < 0.1, "{towards}");
+            let reach = arc.points[0].distance(arc.corner);
+            assert!((30.0..60.0).contains(&reach), "{reach} from {towards}");
+        }
+        let camera = Camera::looking_at(middle, middle + DVec3::X * 120.0);
+        let shown = angle_marks(&camera, VIEWPORT, only, 0, 1.0).concat();
+        let shown = || shown.iter().map(|mark| &mark.arcs[0]);
+        let (arc, _) = arc_from(DVec3::X, only).expect("in sight");
+        let inside = shown()
+            .find(|other| other.kind == Kind::Inside && other.corner.distance(arc.corner) < 0.1);
+        let inside = inside.expect("the angle there").points.clone();
+        assert_ne!(arc.points, inside);
+        let in_place = arc.in_place_of(shown());
+        assert_eq!((in_place.kind, in_place.points), (Kind::Lit, inside));
+        assert!(arc_from(-DVec3::Y, only).is_none(), "seen edge on");
+        let wall = test_scene::block([[-60.0, 0.0, 0.0], [5.0, 100.0, 60.0]]);
+        let hidden = [ramp.clone(), wall];
+        assert!(arc_from(DVec3::X, &hidden).is_none(), "behind a wall");
     }
 
     #[test]

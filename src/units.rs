@@ -142,7 +142,12 @@ pub fn degrees(angle: f64) -> String {
 /// How wide a corner is, in words. It is read off a body, so it is rounded further than an angle
 /// that somebody typed.
 pub fn corner_angle(degrees: f64) -> String {
-    format!("{}°", (degrees * 100.0).round() / 100.0)
+    format!("{}°", corner_figure(degrees))
+}
+
+/// The same without its sign.
+pub fn corner_figure(degrees: f64) -> String {
+    format!("{}", (degrees * 100.0).round() / 100.0)
 }
 
 #[cfg(test)]

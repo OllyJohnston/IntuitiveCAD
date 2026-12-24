@@ -3,9 +3,12 @@
 
 use std::mem;
 
-use egui::{Align, Button, Grid, Id, Layout, Rect, Response, RichText, Ui, UiBuilder, Vec2};
+use egui::{
+    Align, Button, Color32, Grid, Id, Layout, Rect, Response, RichText, Ui, UiBuilder, Vec2,
+};
 use glam::DVec3;
 
+use super::angle_marks::LIT_COLOR;
 use super::strip::{self, Numbers};
 use super::{length_box, mitre_strip, to_color};
 use crate::mover::REACH;
@@ -14,6 +17,7 @@ use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::Change;
 use crate::viewport::sizes::Listed;
+use crate::viewport::wedge::{Steepness, Wedge};
 
 const ROW_GAP: f32 = 6.0;
 /// Wide enough for the longest name, so that the boxes line up whatever is selected.
@@ -29,6 +33,8 @@ pub struct Place {
     pub position: DVec3,
     pub by: DVec3,
     pub sizes: [Option<Listed>; 3],
+    /// The triangle that it is, if its slope has an angle to set.
+    pub wedge: Option<Wedge>,
     pub scale: f64,
     pub turning: Turning,
     /// What the saw is set to for the end being mitred, in degrees.
@@ -54,6 +60,8 @@ pub enum Entry {
     /// Where to turn it about, unless that is the middle.
     Pivot(Option<DVec3>),
     Mitre(mitre_strip::Entered),
+    /// A new angle for the slope of a triangle.
+    Slope(Steepness),
 }
 
 /// Draws the strip above `toolbar` with only the numbers that `edit` is about, and returns the space
@@ -87,7 +95,13 @@ pub fn show(
                 }
                 let (number, factor) = length_box::percentage(ui, place.scale);
                 numbers.push(&number.labelled_by(name.id));
-                resized.or(factor.map(Change::Scale)).map(Entry::Change)
+                let resized = resized.or(factor.map(Change::Scale)).map(Entry::Change);
+                // Last, so that the boxes above are the same ones with it or without.
+                ui.end_row();
+                let sloped = place
+                    .wedge
+                    .and_then(|wedge| slope(ui, numbers, &wedge, unit));
+                resized.or(sloped.map(Entry::Slope))
             }
             Edit::Rotate => {
                 let turned = angles(ui, numbers, place.turning);
@@ -206,6 +220,24 @@ fn sizes(
     change
 }
 
+/// Shows how steep the slope of a triangle is, and returns what was typed.
+fn slope(ui: &mut Ui, numbers: &mut Numbers, wedge: &Wedge, unit: LengthUnit) -> Option<Steepness> {
+    ui.label("Slope");
+    let name = colored_name(ui, "Angle", LIT_COLOR);
+    let (number, angle) = length_box::corner(ui, wedge.degrees());
+    let bottom = unit.describe(wedge.bottom());
+    let number = number.labelled_by(name.id).on_hover_text(format!(
+        "The corner lit up on the object, between the {bottom} side and the slope. That side keeps its length."
+    ));
+    numbers.push(&number);
+    let name = colored_name(ui, "Cut", ui.visuals().text_color());
+    let (number, cut) = length_box::corner(ui, wedge.cut());
+    let number = number.labelled_by(name.id);
+    let number = number.on_hover_text("What to set the saw to. 0° is a square cut.");
+    numbers.push(&number);
+    angle.map(Steepness::Angle).or(cut.map(Steepness::Cut))
+}
+
 /// Whether to start typing now, which has to wait for a new strip to have been laid out.
 fn takes_typing(ui: &Ui, enter: &mut bool) -> bool {
     ui.is_visible() && mem::take(enter)
@@ -219,8 +251,13 @@ pub(super) fn type_in_next(ui: &Ui) {
 
 /// The name of a number, in the colour of its axis and up against its box.
 fn name_of(ui: &mut Ui, name: &str, axis: Axis) -> Response {
+    colored_name(ui, name, to_color(axis.color()))
+}
+
+/// The name of a number up against its box.
+fn colored_name(ui: &mut Ui, name: &str, color: Color32) -> Response {
     let space = Vec2::new(NAME_WIDTH, ui.spacing().interact_size.y);
-    let name = RichText::new(name).color(to_color(axis.color()));
+    let name = RichText::new(name).color(color);
     let (_, space) = ui.allocate_space(space);
     let beside_box = Layout::right_to_left(Align::Center);
     let space = UiBuilder::new().max_rect(space).layout(beside_box);
@@ -243,6 +280,7 @@ mod tests {
     use crate::viewport::floor_contact::FloorContact;
     use crate::viewport::mesh::Mesh;
     use crate::viewport::sizes::Sizes;
+    use crate::viewport::test_scene::profiled;
 
     struct Rig {
         screen: Screen,
@@ -250,12 +288,15 @@ mod tests {
         body: BodyId,
         /// What to show once a click has been dealt with.
         next_body: Option<BodyId>,
+        next_sizes: Option<Sizes>,
         position: DVec3,
         sizes: Sizes,
         scale: f64,
         enter_sizes: bool,
         /// Every new size and scale asked for.
         resized: Vec<Change>,
+        /// Every angle asked for for a slope, and for which body.
+        slopes: Vec<(BodyId, Steepness)>,
         /// Every move asked for.
         moves: Vec<DVec3>,
         /// The body that each was for.
@@ -283,11 +324,13 @@ mod tests {
                 edit: Edit::Move,
                 body: BodyId(1),
                 next_body: None,
+                next_sizes: None,
                 position,
                 sizes: Sizes::of_box([DVec3::ZERO, DVec3::new(30.0, 25.0, 17.0)]),
                 scale: 1.0,
                 enter_sizes: false,
                 resized: Vec::new(),
+                slopes: Vec::new(),
                 moves: Vec::new(),
                 moved: Vec::new(),
                 dragged_by: DVec3::ZERO,
@@ -327,6 +370,7 @@ mod tests {
                     position: self.position,
                     by: self.dragged_by,
                     sizes: self.sizes.listed(),
+                    wedge: self.sizes.wedge,
                     scale: self.scale,
                     turning: self.turning,
                     cut: self.cut,
@@ -344,6 +388,7 @@ mod tests {
                         self.cut = entered.cut.unwrap_or(self.cut);
                         self.kept += usize::from(entered.is_done);
                     }
+                    Some(Entry::Slope(to)) => self.slopes.push((self.body, to)),
                     Some(turn @ (Entry::Turn(..) | Entry::Pivot(_))) => self.turns.push(turn),
                     Some(Entry::Change(change)) => {
                         self.resized.push(change);
@@ -354,6 +399,9 @@ mod tests {
                 }
                 self.places = [bar, strip];
                 self.body = self.next_body.take().unwrap_or(self.body);
+                if let Some(sizes) = self.next_sizes.take() {
+                    self.sizes = sizes;
+                }
             });
         }
 
@@ -701,9 +749,7 @@ mod tests {
 
     /// One with sizes that nothing else has.
     fn ramp() -> Mesh {
-        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 33.0]];
-        let outline = outline.map(|[y, z]| DVec3::new(0.0, y, z));
-        Mesh::prism(&outline, DVec3::X * 21.0, Vec3::ONE)
+        profiled([[0.0, 0.0], [40.0, 0.0], [40.0, 33.0]], [0.0, 21.0])
     }
 
     #[test]
@@ -721,12 +767,101 @@ mod tests {
         assert_eq!(rig.resized, [higher]);
     }
 
+    fn resizing_a_ramp() -> Rig {
+        let mut rig = Rig::resizing();
+        rig.sizes = sizes_of(&ramp());
+        rig.settle();
+        rig
+    }
+
+    #[test]
+    fn a_triangle_has_its_angle_and_cut_to_type() {
+        for (number, typed, expected) in [
+            (4, "45", Steepness::Angle(45.0)),
+            (5, "30", Steepness::Cut(30.0)),
+            // Whether that makes sense is not for the box to say, which would only change it.
+            (5, "50", Steepness::Cut(50.0)),
+            (4, "-5", Steepness::Angle(-5.0)),
+        ] {
+            let mut rig = resizing_a_ramp();
+            // One decimal fewer than an angle that is typed.
+            for words in ["Angle", "39.52", "Cut", "°"] {
+                assert!(rig.screen.shows(words), "{words} in {:?}", rig.screen.words);
+            }
+            rig.type_at(number, typed);
+            assert_eq!(rig.slopes, [], "not until it is finished");
+            rig.press(Key::Enter);
+            rig.settle();
+            assert_eq!(rig.slopes, [(BodyId(1), expected)]);
+            assert_eq!(rig.resized, []);
+        }
+    }
+
+    #[test]
+    fn every_other_box_still_works_beside_an_angle() {
+        for (number, text, expected) in
+            [(0, "45", resized(Axis::X)), (3, "150", Change::Scale(1.5))]
+        {
+            let mut rig = resizing_a_ramp();
+            rig.type_at(number, text);
+            rig.press(Key::Enter);
+            rig.settle();
+            assert_eq!(rig.resized, [expected], "{:?}", rig.slopes);
+        }
+    }
+
+    #[test]
+    fn typing_the_same_angle_again_changes_nothing() {
+        for number in [4, 5] {
+            let mut rig = resizing_a_ramp();
+            rig.type_at(number, "39.52");
+            rig.press(Key::Enter);
+            rig.settle();
+            assert_eq!(rig.slopes, []);
+        }
+    }
+
+    #[test]
+    fn only_a_triangle_being_resized_has_an_angle_to_type() {
+        let mut rig = resizing_a_ramp();
+        rig.change_to(Edit::Move);
+        assert!(!rig.screen.shows("Angle"));
+        let rig = Rig::resizing();
+        assert!(!rig.screen.shows("Angle") && !rig.screen.shows("Cut"));
+    }
+
+    #[test]
+    fn what_was_typed_for_a_triangle_never_goes_to_the_next_body_nor_the_other_way() {
+        let block = || Sizes::of_box([DVec3::ZERO, DVec3::new(30.0, 25.0, 17.0)]);
+        let at = pos2(200.0, 200.0);
+        let click = [button(at, true), button(at, false)];
+        let mut rig = resizing_a_ramp();
+        rig.type_at(4, "50");
+        (rig.next_body, rig.next_sizes) = (Some(BodyId(2)), Some(block()));
+        rig.with(|screen, ui| screen.frame(click.to_vec(), ui));
+        rig.settle();
+        assert_eq!(rig.slopes, [(BodyId(1), Steepness::Angle(50.0))]);
+        assert_eq!((rig.body, &rig.resized[..]), (BodyId(2), &[][..]));
+
+        let mut rig = Rig::resizing();
+        rig.type_at(3, "150");
+        (rig.next_body, rig.next_sizes) = (Some(BodyId(2)), Some(sizes_of(&ramp())));
+        rig.with(|screen, ui| screen.frame(click.to_vec(), ui));
+        rig.settle();
+        assert_eq!(rig.resized, [Change::Scale(1.5)]);
+        assert_eq!((rig.body, &rig.slopes[..]), (BodyId(2), &[][..]));
+    }
+
     #[test]
     fn a_size_with_a_slope_and_a_round_part_cannot_be_typed() {
         let mut rig = Rig::resizing();
         let mut body = ramp();
-        // A side that is lit as if it bulged.
-        body.vertices[0].normal = Vec3::new(0.0, -0.8, 0.6);
+        // The side at the lower end of X is lit as if it bulged.
+        let bulging = body
+            .vertices
+            .iter_mut()
+            .find(|vertex| vertex.position.x == 0.0);
+        bulging.expect("a corner there").normal = Vec3::new(0.0, -0.8, 0.6);
         rig.sizes = sizes_of(&body);
         rig.settle();
         assert!(rig.screen.shows("40") && rig.screen.shows("33"));
@@ -738,6 +873,7 @@ mod tests {
         rig.type_at(1, "45");
         rig.press(Key::Enter);
         assert_eq!(rig.resized, [Change::Scale(0.45)]);
+        assert!(!rig.screen.shows("Angle"), "as the height cannot change");
     }
 
     #[test]

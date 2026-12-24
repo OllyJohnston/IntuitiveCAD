@@ -12,6 +12,7 @@ use crate::viewport::frame::OwnBox;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::position_of;
+use crate::viewport::wedge::NOT_A_WEDGE;
 
 /// Everything standing at some point in time. Bodies are shared with other points in time.
 pub type Bodies = HashMap<BodyId, Rc<Body>>;
@@ -89,6 +90,14 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
                 .map_err(Into::into)
                 .and_then(|to| body.shape.reseated(&own, &to))
         }
+        KernelCommand::SlopeBody { body, slope } => {
+            let body = there(body)?;
+            let own = OwnBox::of(&body.mesh, &body.contact);
+            match slope.applied(&body.mesh, &own) {
+                Some((size, length)) => body.shape.resize(&own, size, length),
+                None => Err(NOT_A_WEDGE.into()),
+            }
+        }
         KernelCommand::MoveBody { body, by } => shape(body)?.moved_by(*by),
         KernelCommand::SnapToFloor { body } => {
             let body = there(body)?;
@@ -164,6 +173,7 @@ mod tests {
     use crate::viewport::sizes::{Listed, Sizes};
     use crate::viewport::surroundings::Surroundings;
     use crate::viewport::timber::{Mitre, Mitres, TOO_SHORT, Timber};
+    use crate::viewport::wedge::Steepness;
 
     const BODY: BodyId = BodyId(1);
     const TOOL: BodyId = BodyId(2);
@@ -580,6 +590,21 @@ mod tests {
     }
 
     #[test]
+    fn a_triangle_can_be_given_an_angle_however_far_away_and_turned_it_is() {
+        let ramp = examples().swap_remove(2);
+        let far = Change::Move(DVec3::new(50_000.0, -30_000.0, 0.0));
+        for turns in tilts() {
+            let changes: Vec<_> = turns.into_iter().chain([far]).collect();
+            let body = made_of(&ramp, &changes);
+            let sizes = |body: &Body| Sizes::of(&body.mesh, &body.contact);
+            let slope = sizes(&body).sloped(Steepness::Angle(50.0));
+            let body = after(&body, &[slope.expect("a triangle")]);
+            let wedge = sizes(&body).wedge.expect("still a triangle");
+            assert!((wedge.degrees() - 50.0).abs() < 1e-6, "{changes:?}");
+        }
+    }
+
+    #[test]
     fn a_size_typed_for_a_body_on_the_floor_leaves_it_there() {
         let rod = |axis: Axis| {
             vec![KernelCommand::CreateCylinder {
@@ -737,6 +762,12 @@ mod tests {
                 length,
             })
         });
+        let slopes = [
+            Steepness::Angle(20.0),
+            Steepness::Angle(70.0),
+            Steepness::Cut(45.0),
+        ];
+        let sloped = slopes.into_iter().filter_map(|to| sizes.sloped(to).ok());
         let mitred = Mitres::of(&body.mesh, sizes.own.frame, sizes.own.reach);
         let mitres = mitred.into_iter().flat_map(|mitres| {
             let along = mitres.along;
@@ -764,7 +795,7 @@ mod tests {
             Change::Scale(1.75),
             Change::Scale(0.25),
         ];
-        resized.chain(mitres).chain(others).collect()
+        resized.chain(sloped).chain(mitres).chain(others).collect()
     }
 
     /// That every flat side is lit as it lies.

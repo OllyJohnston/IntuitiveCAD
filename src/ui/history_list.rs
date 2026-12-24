@@ -296,6 +296,10 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let cut = degrees(mitre.degrees);
             [format!("Mitre end of {name}"), format!("{cut}°")]
         }
+        KernelCommand::SlopeBody { slope, .. } => {
+            let angle = degrees(slope.degrees);
+            [format!("Resize {name}"), format!("Angle {angle}°")]
+        }
         KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
         KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
         KernelCommand::FilletEdges { radius, .. } => {
@@ -358,6 +362,7 @@ mod tests {
     use crate::viewport::changes::{End, Size};
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
+    use crate::viewport::wedge::Slope;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const ROOM: Rect = Rect::from_min_max(pos2(12.0, 12.0), pos2(400.0, 500.0));
@@ -408,6 +413,19 @@ mod tests {
             let row = row(0, command, RowState::InEffect);
             assert_eq!(describe(&row, UNIT), expected);
         }
+    }
+
+    #[test]
+    fn a_new_angle_says_what_it_is() {
+        let slope = Slope {
+            along: Axis::Y,
+            side: (Axis::Z, End::Max),
+            degrees: 22.5,
+        };
+        let body = BodyId(6);
+        let command = KernelCommand::SlopeBody { body, slope };
+        let row = row(0, command, RowState::InEffect);
+        assert_eq!(describe(&row, UNIT), ["Resize box 1", "Angle 22.5°"]);
     }
 
     fn block() -> KernelCommand {

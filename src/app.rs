@@ -28,7 +28,7 @@ use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::snap::Snap;
 use crate::ui;
-use crate::ui::angle_marks::corners_shown;
+use crate::ui::angle_marks::{corners_shown, light_corner};
 use crate::ui::body_menu::{BodyMenu, Choice, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::drag_label::DragLabel;
@@ -838,6 +838,7 @@ impl Session {
                         _ => DVec3::ZERO,
                     },
                     sizes: sizes.listed(),
+                    wedge: sizes.wedge,
                     scale: match change {
                         Some(Change::Scale(factor)) => factor,
                         _ => 1.0,
@@ -853,6 +854,13 @@ impl Session {
                 let offset = self.pivot.offset(middle);
                 let change = match entry {
                     Some(Entry::Change(change)) => Some(change),
+                    Some(Entry::Slope(to)) => match sizes.sloped(to) {
+                        Ok(change) => Some(change),
+                        Err(reason) => {
+                            self.mover.refuse(body, reason);
+                            None
+                        }
+                    },
                     Some(Entry::Turn(axis, degrees)) => {
                         Rotation::new(axis, degrees, offset).map(Change::Rotate)
                     }
@@ -1052,6 +1060,12 @@ impl Session {
                 )
             });
             sizes.draw_lines(ctx);
+            if let Some(Edited { index, .. }) = edited.filter(|edited| edited.edit == Edit::Size)
+                && let Some(wedge) = sizes_of(&self.bodies, index).wedge
+            {
+                let bodies = self.bodies.meshes();
+                light_corner(ctx, seen, bodies, index, wedge.foot(), sizes.arcs());
+            }
             marks.draw(ctx);
             sizes.taken.extend(list.map(|list| list.area));
             edge_numbers::show(
