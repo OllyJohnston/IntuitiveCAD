@@ -1,15 +1,16 @@
 //! Toolbar along the bottom, for the tools and switches used while working.
 
 use egui::{
-    Align2, Atom, Button, CornerRadius, Event, Key, Popup, PopupCloseBehavior, Rect, RectAlign,
-    Response, RichText, Sense, Ui, Vec2,
+    Align2, Atom, Button, CornerRadius, Event, Key, Modifiers, Popup, PopupCloseBehavior, Rect,
+    RectAlign, Response, RichText, Sense, Ui, Vec2,
 };
 
 use super::history_list::describe_turn;
 use super::icons::{Accent, Icon};
 use super::tool_button::{self, Hint, Tool, icon_list, switch, text_list};
-use super::{BACKDROP, is_pressed, length_box, owns_keyboard};
+use super::{BACKDROP, is_pressed, length_box, notices, owns_keyboard, went_down};
 use crate::kernel::protocol::{KernelCommand, Past, Turn};
+use crate::project::Wish;
 use crate::shape_maker::ShapeKind;
 use crate::snap::{STEP_LIMITS, Snap, Step};
 use crate::units::LengthUnit;
@@ -92,6 +93,8 @@ pub struct Bar {
     pub rect: Rect,
     /// Undo or Redo, once for each time.
     pub asked: Vec<KernelCommand>,
+    /// What is to happen to the whole project.
+    pub wish: Option<Wish>,
 }
 
 /// Draws the toolbar and applies any changes made with it. `followed` is the plane that suits the
@@ -104,6 +107,7 @@ pub fn show(
     unit: LengthUnit,
 ) -> Bar {
     let mut asked = turn_keys(ctx);
+    let mut wish = file_keys(ctx);
     if is_pressed(ctx, HISTORY_KEY) {
         tools.show_history = !tools.show_history;
     }
@@ -142,6 +146,8 @@ pub fn show(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = SPACING;
+                        wish = file_tools(ui).or(wish);
+                        divider(ui);
                         select_tool(ui, tools);
                         divider(ui);
                         asked.extend(history_tools(ui, tools, past, unit));
@@ -159,7 +165,56 @@ pub fn show(
     Bar {
         rect: shown.response.rect,
         asked,
+        wish,
     }
+}
+
+fn file_tools(ui: &mut Ui) -> Option<Wish> {
+    let new = Hint {
+        name: "New",
+        key: Some("Ctrl+N"),
+        purpose: "Starts a project with an empty sheet.",
+    };
+    let open = Hint {
+        name: "Open",
+        key: Some("Ctrl+O"),
+        purpose: "Opens a project from its file.",
+    };
+    let save = Hint {
+        name: "Save",
+        key: Some("Ctrl+S"),
+        purpose: "Keeps the project in its file. Ctrl+Shift+S keeps it under a new name.",
+    };
+    let mut wish = None;
+    for (tool, icon, hint, wanted) in [
+        (Tool::New, Icon::Paper, new, Wish::New),
+        (Tool::Open, Icon::Folder, open, Wish::Open),
+        (Tool::Save, Icon::Disk, save, Wish::Save),
+    ] {
+        if tool_button::action(ui, tool, icon, true, &hint).clicked() {
+            wish = Some(wanted);
+        }
+    }
+    wish
+}
+
+/// The keys for the same, which mean nothing to a text box, so typing does not stop them.
+fn file_keys(ctx: &egui::Context) -> Option<Wish> {
+    if notices::is_open(ctx) {
+        return None;
+    }
+    let with_shift = |modifiers: &Modifiers| modifiers.command && modifiers.shift && !modifiers.alt;
+    let keys = [
+        (Key::N, Wish::New),
+        (Key::O, Wish::Open),
+        (Key::S, Wish::Save),
+    ];
+    let mut pressed = keys
+        .into_iter()
+        .filter(|&(key, _)| went_down(ctx, key, Modifiers::command_only));
+    let is_renaming = went_down(ctx, Key::S, with_shift);
+    let wish = pressed.next().map(|(_, wish)| wish);
+    wish.or(is_renaming.then_some(Wish::SaveAs))
 }
 
 fn history_tools(
@@ -401,12 +456,12 @@ fn step_rows(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Modifiers, Shape, vec2};
+    use egui::{Shape, vec2};
 
     use super::*;
     use crate::kernel::protocol::{BodyId, Row, RowState, StepId};
     use crate::ui::test_support::{Screen, key_event};
-    use crate::ui::{owns_pointer, to_color};
+    use crate::ui::{SMALLEST_WINDOW, finish_typing, owns_pointer, to_color};
 
     /// A toolbar on a screen of its own, in a view that suits the front plane.
     struct Rig {
@@ -415,6 +470,7 @@ mod tests {
         unit: LengthUnit,
         past: Past,
         asked: Vec<KernelCommand>,
+        wishes: Vec<Wish>,
     }
 
     impl Rig {
@@ -429,6 +485,7 @@ mod tests {
                 unit,
                 past: Past::default(),
                 asked: Vec::new(),
+                wishes: Vec::new(),
             };
             rig.with(|screen, ui| screen.settle(ui));
             rig
@@ -438,6 +495,7 @@ mod tests {
             act(&mut self.screen, &mut |ctx| {
                 let bar = show(ctx, &mut self.tools, &self.past, WorkPlane::XZ, self.unit);
                 self.asked.extend(bar.asked);
+                self.wishes.extend(bar.wish);
             });
         }
 
@@ -575,6 +633,48 @@ mod tests {
             redo: Some(Turn::Edit(StepId(1))),
             ..Past::default()
         }
+    }
+
+    #[test]
+    fn the_project_has_three_buttons_and_the_usual_keys() {
+        let mut rig = Rig::new();
+        for tool in [Tool::New, Tool::Open, Tool::Save] {
+            rig.tap(tool);
+        }
+        assert_eq!(rig.wishes, [Wish::New, Wish::Open, Wish::Save]);
+        let ctrl = Modifiers::COMMAND;
+        for (key, modifiers, expected) in [
+            (Key::N, ctrl, Some(Wish::New)),
+            (Key::O, ctrl, Some(Wish::Open)),
+            (Key::S, ctrl, Some(Wish::Save)),
+            (Key::S, ctrl | Modifiers::SHIFT, Some(Wish::SaveAs)),
+            (Key::S, ctrl | Modifiers::ALT, None),
+            (Key::S, Modifiers::NONE, None),
+            (Key::O, Modifiers::NONE, None),
+        ] {
+            let mut rig = Rig::new();
+            rig.with(|screen, ui| screen.frame(vec![press(key, modifiers)], ui));
+            assert_eq!(rig.wishes, Vec::from_iter(expected), "{key:?}");
+            assert!(rig.tools.snap.is_on, "Ctrl+N is not N");
+        }
+    }
+
+    #[test]
+    fn a_project_can_be_saved_in_the_middle_of_typing() {
+        let mut rig = Rig::new();
+        rig.tap(Tool::Step);
+        let own = rig.screen.find("Your own", 0) + vec2(70.0, 0.0);
+        rig.with(|screen, ui| screen.click_at(own, ui));
+        assert!(owns_keyboard(&rig.screen.ctx));
+        let save = press(Key::S, Modifiers::COMMAND);
+        rig.with(|screen, ui| screen.frame(vec![save], ui));
+        assert_eq!(rig.wishes, [Wish::Save]);
+        // What was typed so far has to be entered first.
+        rig.type_in("0.5");
+        assert!(finish_typing(&rig.screen.ctx));
+        rig.with(|screen, ui| screen.frame(vec![], ui));
+        assert_eq!(rig.tools.snap.step, Step::Own(0.5));
+        assert!(!finish_typing(&rig.screen.ctx));
     }
 
     #[test]
@@ -839,7 +939,7 @@ mod tests {
 
     #[test]
     fn the_toolbar_sits_on_the_bottom_edge_of_every_window() {
-        for size in [vec2(640.0, 400.0), vec2(1280.0, 800.0)] {
+        for size in [SMALLEST_WINDOW, vec2(1280.0, 800.0)] {
             let mut rig = Rig::in_unit(LengthUnit::Metre);
             rig.tools.snap.step = Step::Own(1234.567);
             rig.screen.size = size;

@@ -122,7 +122,9 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
             there(body)?;
             return Ok(None);
         }
-        KernelCommand::StartHistory
+        KernelCommand::NewProject
+        | KernelCommand::OpenProject { .. }
+        | KernelCommand::SaveProject { .. }
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }

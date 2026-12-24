@@ -12,9 +12,11 @@ mod kernel;
 mod merger;
 mod mitring;
 mod mover;
-mod opening_scene;
 mod pivot;
+mod project;
 mod redraw;
+#[cfg(test)]
+mod sample_scene;
 mod selection;
 mod shape_maker;
 mod snap;
@@ -28,9 +30,8 @@ use std::time::Instant;
 
 use winit::event_loop::EventLoop;
 
-use crate::app::{App, KernelReady};
+use crate::app::{App, AppEvent};
 use crate::gpu::InitError;
-use crate::kernel::protocol::KernelCommand;
 use crate::kernel::worker::Kernel;
 
 const DEFAULT_LOG_FILTER: &str = "warn,IntuitiveCAD=info";
@@ -54,16 +55,12 @@ fn main() -> ExitCode {
 fn run(started: Instant, show_stats: bool) -> Result<(), InitError> {
     let event_loop = EventLoop::with_user_event().build()?;
     let waker = event_loop.create_proxy();
+    let app_waker = waker.clone();
     let kernel = Kernel::start(move || {
         // This only fails once the app has closed, when there is nothing left to show.
-        let _ = waker.send_event(KernelReady);
+        let _ = waker.send_event(AppEvent::KernelReady);
     })?;
-    // Asked for first, so that the kernel works on them while the window opens.
-    opening_scene::commands()
-        .into_iter()
-        .chain([KernelCommand::StartHistory])
-        .for_each(|command| kernel.send(command));
-    let mut app = App::new(started, show_stats, kernel);
+    let mut app = App::new(started, show_stats, kernel, app_waker);
     event_loop.run_app(&mut app)?;
     app.into_failure().map_or(Ok(()), Err)
 }

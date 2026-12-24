@@ -18,6 +18,7 @@ pub mod mitre_marks;
 mod mitre_strip;
 pub mod move_arrows;
 pub mod move_strip;
+pub mod notices;
 pub mod painter;
 pub mod point_dots;
 pub mod shape_strip;
@@ -35,6 +36,8 @@ pub mod workspace_panel;
 use egui::{Event, Key, Modifiers};
 use glam::DVec2;
 
+/// In points. The toolbar needs most of the width.
+pub const SMALLEST_WINDOW: egui::Vec2 = egui::vec2(760.0, 400.0);
 /// Between the panels and the sides of the window, in points.
 const MARGIN: f32 = 12.0;
 /// Between one panel and the next.
@@ -98,9 +101,24 @@ fn is_under_panel(ctx: &egui::Context, rect: egui::Rect) -> bool {
 
 /// Whether key presses belong to a panel rather than the viewport.
 ///
-/// Only typing counts: a focused button must not silence the viewport's keys.
+/// Only typing counts, and whatever has to be answered first: a focused button must not silence the
+/// viewport's keys.
 pub fn owns_keyboard(ctx: &egui::Context) -> bool {
-    ctx.text_edit_focused()
+    ctx.text_edit_focused() || notices::is_open(ctx)
+}
+
+/// Ends any typing as if with Enter, and reports whether there was some. What was typed is entered on
+/// the next frame.
+pub fn finish_typing(ctx: &egui::Context) -> bool {
+    let is_typing = ctx.text_edit_focused();
+    if is_typing {
+        ctx.memory_mut(|memory| {
+            if let Some(focused) = memory.focused() {
+                memory.surrender_focus(focused);
+            }
+        });
+    }
+    is_typing
 }
 
 /// Whether a key went down an odd number of times, not counting repeats from holding it, key

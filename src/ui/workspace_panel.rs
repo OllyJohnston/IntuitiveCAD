@@ -3,7 +3,7 @@
 use egui::{Align2, Key, Vec2};
 use glam::DVec2;
 
-use super::{BACKDROP, CORNER_WIDTH, MARGIN, PANEL_GAP, take_escape, to_color};
+use super::{BACKDROP, CORNER_WIDTH, MARGIN, PANEL_GAP, notices, take_escape, to_color};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::floor_contact::FloorContact;
@@ -53,8 +53,9 @@ impl WorkspacePanel {
         workspace: &mut Workspace,
         bodies: &[FloorContact],
     ) {
-        // Escape first abandons an edit or closes the list of units.
-        let escape_is_free = !self.is_editing() && !egui::Popup::is_any_open(ctx);
+        // Escape first answers a question, abandons an edit or closes the list of units.
+        let is_waiting = notices::is_open(ctx) || egui::Popup::is_any_open(ctx);
+        let escape_is_free = !self.is_editing() && !is_waiting;
         let escaped = self.is_open && escape_is_free && take_escape(ctx);
         if self.button(ctx).clicked() || escaped {
             self.is_open = !self.is_open;
@@ -184,6 +185,7 @@ mod tests {
 
     use super::*;
     use crate::kernel::protocol::Past;
+    use crate::project::{Notice, Reply};
     use crate::ui::test_support::{Screen, button};
     use crate::ui::{owns_keyboard, owns_pointer};
     use crate::viewport::guides::Squares;
@@ -461,6 +463,22 @@ mod tests {
     }
 
     #[test]
+    fn escape_is_for_a_question_before_it_closes_the_panel() {
+        let mut rig = Rig::new(Workspace::default());
+        let mut reply = None;
+        let question = Notice::Unsaved("Bench".into());
+        let mut ui = |ctx: &egui::Context| {
+            rig.panel.show(ctx, &mut rig.workspace, &rig.bodies);
+            reply = reply.or(notices::show(ctx, &question));
+        };
+        rig.screen.settle(&mut ui);
+        rig.screen.press(Key::Escape, &mut ui);
+        assert_eq!(reply, Some(Reply::Cancel));
+        rig.settle();
+        assert!(rig.is_open());
+    }
+
+    #[test]
     fn escape_abandons_an_edit_before_it_closes_the_panel() {
         let mut rig = Rig::new(Workspace::default());
         rig.click("250", 0);
@@ -519,7 +537,7 @@ mod tests {
         let camera = Camera::close_up();
         for unit in LengthUnit::ALL {
             let mut rig = Rig::sized(12345.678, 12345.678, unit, true);
-            rig.screen.size = vec2(640.0, 400.0);
+            rig.screen.size = crate::ui::SMALLEST_WINDOW;
             rig.bodies = vec![block([0.0; 3], [9000.0, 9.0, 9.0])];
             let screen = Rect::from_min_size(Pos2::ZERO, rig.screen.size);
             let status = compass::ViewStatus {

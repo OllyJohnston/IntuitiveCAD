@@ -7,6 +7,8 @@ use std::time::Duration;
 
 use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, FloatExt, Mat4};
 
+use super::axes::WorkPlane;
+
 use super::picking::Ray;
 
 /// The four sides of the window, and the plane in front of the camera.
@@ -71,6 +73,15 @@ impl StandardView {
             Self::Back => "Back",
             Self::Left => "Left",
             Self::Right => "Right",
+        }
+    }
+
+    /// The one that is seen face on.
+    pub fn plane(self) -> WorkPlane {
+        match self {
+            Self::Top | Self::Bottom => WorkPlane::XY,
+            Self::Front | Self::Back => WorkPlane::XZ,
+            Self::Left | Self::Right => WorkPlane::YZ,
         }
     }
 

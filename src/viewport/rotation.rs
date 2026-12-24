@@ -1,6 +1,7 @@
 //! Turning a body about a point.
 
 use glam::{DMat3, DVec3};
+use serde::{Deserialize, Serialize};
 
 use super::axes::Axis;
 use super::floor_contact::{FloorContact, Standing};
@@ -10,7 +11,7 @@ use super::mesh::Mesh;
 pub const FULL_TURN: f64 = 360.0;
 
 /// How far to turn a body, and about a line along which axis.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Rotation {
     pub axis: Axis,
     /// Anticlockwise, as seen from the end that the axis points towards.

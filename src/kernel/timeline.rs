@@ -1,6 +1,8 @@
 //! Every edit in the order it was made, and which of them are in effect.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
 
 use super::protocol::{BodyId, KernelCommand, Past, Row, RowState, StepId, Turn};
 
@@ -13,34 +15,55 @@ pub enum Trouble {
     Failed(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Step {
     pub id: StepId,
     pub command: KernelCommand,
     is_on: bool,
     is_undone: bool,
+    /// Found out by carrying them all out.
+    #[serde(skip)]
     trouble: Option<Trouble>,
 }
 
-/// The first steps make what was there to begin with, which stays out of the history.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Timeline {
     steps: Vec<Step>,
-    /// How many of the steps came before the history.
-    opening: usize,
     /// Everything done since then, including what has been undone and could be redone.
     turns: Vec<Turn>,
     /// How many of the turns have not been undone.
     here: usize,
+    /// Worked out anew for a history from a file.
+    #[serde(skip)]
     next: u32,
 }
 
 impl Timeline {
-    /// Makes everything so far the starting point.
-    pub fn start(&mut self) {
-        self.opening = self.steps.len();
-        self.turns.clear();
-        self.here = 0;
+    /// Gets a history from a file ready for use, unless that could not have come of any edits.
+    pub fn revived(mut self) -> Option<Self> {
+        let ids: HashSet<_> = self.steps.iter().map(|step| step.id).collect();
+        let is_known = |turn: &Turn| match turn {
+            Turn::Edit(step) | Turn::Switch { step, .. } => ids.contains(step),
+        };
+        let is_possible = |step: &Step| {
+            let mut numbers = step.command.numbers();
+            step.command.is_an_edit() && numbers.all(|BodyId(number)| number < u32::MAX)
+        };
+        let is_whole = ids.len() == self.steps.len()
+            && self.here <= self.turns.len()
+            && self.turns.iter().all(is_known)
+            && self.steps.iter().all(is_possible);
+        let last = ids.into_iter().map(|StepId(id)| id).max();
+        self.next = last.map_or(Some(0), |last| last.checked_add(1))?;
+        is_whole.then_some(self)
+    }
+
+    /// The first number that no body has had, whatever has become of those that did.
+    pub fn next_body(&self) -> BodyId {
+        let numbers = self.steps.iter().flat_map(|step| step.command.numbers());
+        numbers
+            .max()
+            .map_or(BodyId(0), |BodyId(last)| BodyId(last + 1))
     }
 
     /// Adds an edit, after which nothing that had been undone can be redone.
@@ -79,8 +102,8 @@ impl Timeline {
     /// Leaves an edit out or puts it back, which is itself something that can be undone. Whatever
     /// had been undone can still be redone.
     pub fn switch(&mut self, step: StepId, on: bool) {
-        let listed = self.steps.iter().skip(self.opening);
-        let mut switchable = listed.filter(|own| !own.is_undone && own.is_on != on);
+        let steps = self.steps.iter();
+        let mut switchable = steps.filter(|own| !own.is_undone && own.is_on != on);
         if !switchable.any(|own| own.id == step) {
             return;
         }
@@ -140,7 +163,7 @@ impl Timeline {
     pub fn past(&self) -> Past {
         let names = self.names();
         let name = |body: &BodyId| names.get(body).cloned().unwrap_or_default();
-        let rows = self.steps.iter().skip(self.opening).map(|step| {
+        let rows = self.steps.iter().map(|step| {
             let body = step.command.body();
             let used = step.command.tools().iter().copied();
             let others = used.chain(step.command.copied());
@@ -215,11 +238,9 @@ mod tests {
         }
     }
 
-    /// A block that was there to begin with, moved by 1, 2, 3 and so on.
+    /// A block moved by 1, 2, 3 and so on.
     fn timeline(moves: u32) -> (Timeline, Vec<StepId>) {
         let mut timeline = Timeline::default();
-        timeline.add(block(BLOCK.0));
-        timeline.start();
         let steps = (1..=moves).map(|by| timeline.add(slide(by.into())));
         let steps = steps.collect();
         (timeline, steps)
@@ -248,7 +269,6 @@ mod tests {
         for expected in [3.0, 1.0, 0.0, 0.0] {
             timeline.undo();
             assert_eq!(moved(&timeline), expected);
-            assert!(timeline.wanted().count() > 0, "the block itself stays");
         }
         assert_eq!(states(&timeline), [Undone, Undone, Undone]);
         for expected in [1.0, 3.0, 6.0, 6.0] {
@@ -256,16 +276,6 @@ mod tests {
             assert_eq!(moved(&timeline), expected);
         }
         assert_eq!(states(&timeline), [InEffect, InEffect, InEffect]);
-    }
-
-    #[test]
-    fn only_what_came_after_the_start_is_listed() {
-        let (timeline, steps) = timeline(2);
-        let past = timeline.past();
-        let listed: Vec<_> = past.rows.iter().map(|row| row.step).collect();
-        assert_eq!(listed, steps);
-        assert_eq!(past.rows[1].command, slide(2.0));
-        assert_eq!(past.names[&BLOCK], "box 1", "though made before the start");
     }
 
     #[test]
@@ -352,10 +362,7 @@ mod tests {
         timeline.switch(steps[0], true);
         timeline.switch(StepId(99), false);
         assert_eq!(timeline.past(), before);
-        // What came before the start is not listed, and what is undone is not there to switch.
-        let opening = timeline.wanted().next().expect("a block").id;
-        timeline.switch(opening, false);
-        assert_eq!(timeline.past(), before);
+        // What is undone is not there to switch.
         timeline.undo();
         let before = timeline.past();
         timeline.switch(steps[1], false);
@@ -418,7 +425,9 @@ mod tests {
 
     #[test]
     fn bodies_are_named_by_kind_in_the_order_they_were_made() {
-        let (mut timeline, _) = timeline(1);
+        let mut timeline = Timeline::default();
+        timeline.add(block(BLOCK.0));
+        timeline.add(slide(1.0));
         let round = KernelCommand::CreateCylinder {
             body: BodyId(8),
             base: DVec3::ZERO,
@@ -433,7 +442,7 @@ mod tests {
             let rows = timeline.past().rows.into_iter();
             rows.map(|row| row.name).collect()
         };
-        let expected = ["box 1", "cylinder 1", "box 2", "cylinder 1"];
+        let expected = ["box 1", "box 1", "cylinder 1", "box 2", "cylinder 1"];
         assert_eq!(names(&timeline), expected);
         timeline.undo();
         timeline.undo();

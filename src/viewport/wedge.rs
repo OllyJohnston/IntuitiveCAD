@@ -1,6 +1,7 @@
 //! Triangles with a square corner that are the same all along, and how steep the third side of one is.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use super::axes::{Axis, WorkPlane};
 use super::changes::{Change, End, Size};
@@ -40,7 +41,7 @@ pub enum Steepness {
 
 /// A new angle for the slope of a wedge. It says what is to stay as well, so that it comes to the
 /// same angle whatever size that has by then.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Slope {
     /// Which of the body's own axes the side that keeps its length goes along.
     pub along: Axis,

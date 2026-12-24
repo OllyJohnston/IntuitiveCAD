@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use glam::{DVec3, Vec3};
+use serde::{Deserialize, Serialize};
 
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{Change, Size};
@@ -12,23 +13,18 @@ use crate::viewport::mesh::Mesh;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::timber::Mitre;
 use crate::viewport::wedge::Slope;
+use crate::workspace::Workspace;
 
 /// Names a body. The app chooses these, so it can refer to a body before that has been made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BodyId(pub u32);
 
 /// Names one edit in the history.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct StepId(pub u32);
 
-#[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tools that send the rest come with chunks 3.2 to 5.2"
-    )
-)]
+/// Renaming any of these, or what is in them, would keep files that have them from being read.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum KernelCommand {
     CreateBox {
         body: BodyId,
@@ -109,8 +105,17 @@ pub enum KernelCommand {
     DeleteBody {
         body: BodyId,
     },
-    /// Makes everything so far the starting point, which cannot be undone.
-    StartHistory,
+    /// Leaves everything behind, for a project with nothing in it.
+    NewProject,
+    /// Leaves everything behind for what is in a file, if that can be read.
+    OpenProject {
+        path: PathBuf,
+    },
+    /// Puts the whole history in a file, along with the sheet that it is laid out on.
+    SaveProject {
+        path: PathBuf,
+        sheet: Workspace,
+    },
     Undo,
     Redo,
     /// Leaves one edit out, or puts it back, without undoing those after it.
@@ -157,7 +162,10 @@ impl Change {
 
 impl KernelCommand {
     pub fn saves_a_file(&self) -> bool {
-        matches!(self, Self::ExportStep { .. } | Self::ExportStl { .. })
+        matches!(
+            self,
+            Self::SaveProject { .. } | Self::ExportStep { .. } | Self::ExportStl { .. }
+        )
     }
 
     /// The body that this makes or changes, if it is about just one.
@@ -177,7 +185,9 @@ impl KernelCommand {
             | Self::FilletEdges { body, .. }
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body } => Some(*body),
-            Self::StartHistory
+            Self::NewProject
+            | Self::OpenProject { .. }
+            | Self::SaveProject { .. }
             | Self::Undo
             | Self::Redo
             | Self::SwitchStep { .. }
@@ -201,6 +211,17 @@ impl KernelCommand {
             Self::DuplicateBody { of, .. } => Some(*of),
             _ => None,
         }
+    }
+
+    /// Whether it goes down in the history.
+    pub fn is_an_edit(&self) -> bool {
+        self.body().is_some()
+    }
+
+    /// Every body that this has to do with.
+    pub fn numbers(&self) -> impl Iterator<Item = BodyId> {
+        let own = self.body().into_iter();
+        own.chain(self.tools().iter().copied()).chain(self.copied())
     }
 
     pub fn makes_a_new_body(&self) -> bool {
@@ -234,7 +255,9 @@ impl KernelCommand {
             Self::FilletEdges { .. } => "FilletEdges",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::DeleteBody { .. } => "DeleteBody",
-            Self::StartHistory => "StartHistory",
+            Self::NewProject => "NewProject",
+            Self::OpenProject { .. } => "OpenProject",
+            Self::SaveProject { .. } => "SaveProject",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::SwitchStep { .. } => "SwitchStep",
@@ -245,11 +268,7 @@ impl KernelCommand {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tools for the rest come with chunk 3.2")
-)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Boolean {
     Union,
     Subtract,
@@ -301,6 +320,19 @@ pub enum KernelResult {
     ExportComplete {
         path: PathBuf,
     },
+    /// All of a project that was left empty or came from a file, in place of what there was.
+    ProjectOpened {
+        path: Option<PathBuf>,
+        sheet: Workspace,
+        bodies: Vec<Updated>,
+        /// The first number that no body in its history has.
+        next: BodyId,
+    },
+    ProjectSaved {
+        path: PathBuf,
+        /// As it is in the file.
+        sheet: Workspace,
+    },
     /// The command changed nothing.
     KernelError {
         /// The body it was about.
@@ -321,7 +353,12 @@ impl KernelResult {
             }
             Self::KernelError { body, .. } => Vec::from_iter(*body),
             // Nothing about them has changed.
-            Self::FitChecked { .. } | Self::ExportComplete { .. } => Vec::new(),
+            Self::FitChecked { .. } | Self::ExportComplete { .. } | Self::ProjectSaved { .. } => {
+                Vec::new()
+            }
+            Self::ProjectOpened { bodies, .. } => {
+                bodies.iter().map(|updated| updated.body).collect()
+            }
         }
     }
 }
@@ -335,7 +372,7 @@ pub struct Updated {
 }
 
 /// One thing that Undo takes back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Turn {
     Edit(StepId),
     Switch { step: StepId, on: bool },

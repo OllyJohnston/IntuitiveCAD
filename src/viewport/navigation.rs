@@ -11,6 +11,7 @@ use super::camera::{Camera, Projection, StandardView};
 use super::mesh::{Mesh, center_of};
 use super::picking::{body_under, surface_under};
 use super::sheet::Sheet;
+use crate::workspace::Workspace;
 
 const ZOOM_PER_LINE: f64 = 0.85;
 const PIXELS_PER_LINE: f64 = 40.0;
@@ -82,6 +83,8 @@ pub struct Navigator {
     last_advance: Option<Instant>,
     /// Whether the whole workspace was in view before it last began to change.
     saw_workspace: bool,
+    /// What to look at while there is no body.
+    workspace: Workspace,
     /// Can be pointed at like a body, but unlike the endless floor.
     locked_sheet: Option<Sheet>,
 }
@@ -98,6 +101,7 @@ impl Navigator {
             modifiers: ModifiersState::empty(),
             last_advance: None,
             saw_workspace: false,
+            workspace: Workspace::default(),
             locked_sheet: None,
         }
     }
@@ -128,8 +132,22 @@ impl Navigator {
 
     /// Turns to a standard view of the model, or toggles its projection if already there.
     pub fn show(&mut self, view: StandardView, bodies: &[Mesh]) {
-        self.camera.center_on(self.view_center(bodies));
+        let center = if bodies.is_empty() {
+            let [low, high] = self.workspace.sheet(view.plane());
+            (low + high) / 2.0
+        } else {
+            self.view_center(bodies)
+        };
+        self.camera.center_on(center);
         self.camera.show(view);
+    }
+
+    /// Starts afresh with a view of everything between two corners, still kept above the floor if it
+    /// was.
+    pub fn frame(&mut self, min: DVec3, max: DVec3) {
+        let is_locked = self.camera.is_floor_locked();
+        self.camera = Camera::framing(min, max);
+        self.camera.lock_floor(is_locked);
     }
 
     /// Keeps the camera above the floor, or lets it pass through.
@@ -159,6 +177,10 @@ impl Navigator {
 
     pub fn set_viewport(&mut self, viewport: DVec2) {
         self.viewport = viewport;
+    }
+
+    pub fn set_workspace(&mut self, workspace: Workspace) {
+        self.workspace = workspace;
     }
 
     pub fn set_locked_sheet(&mut self, sheet: Option<Sheet>) {
@@ -509,7 +531,6 @@ mod tests {
 
     use super::super::axes::WorkPlane;
     use super::*;
-    use crate::workspace::Workspace;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const FRAME: Duration = Duration::from_millis(16);
@@ -1255,6 +1276,25 @@ mod tests {
             assert!(offset > 200.0, "only {offset} px away");
             rig.show(key);
             let shown = rig.pixel(BODY_CENTER);
+            assert!(shown.abs_diff_eq(VIEWPORT / 2.0, 0.5), "{key:?}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_view_key_shows_the_middle_of_the_sheet_while_there_is_no_model() {
+        let mut rig = Rig::new();
+        rig.bodies.clear();
+        let workspace = Workspace::default().resized(0, 300.0).resized(1, 200.0);
+        rig.navigator.set_workspace(workspace);
+        let middles = [0.0, 0.0, 150.0, 150.0, 100.0, 100.0];
+        // Back to the first, which has to come down to the floor again.
+        for (key, height) in VIEW_KEYS
+            .into_iter()
+            .zip(middles)
+            .chain([(KeyCode::Digit1, 0.0)])
+        {
+            rig.show(key);
+            let shown = rig.pixel(DVec3::Z * height);
             assert!(shown.abs_diff_eq(VIEWPORT / 2.0, 0.5), "{key:?}: {shown}");
         }
     }

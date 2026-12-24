@@ -4,6 +4,7 @@
 
 mod distance;
 pub mod modeler;
+mod project_file;
 pub mod protocol;
 mod remake;
 mod shape;

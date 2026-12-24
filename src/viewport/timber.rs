@@ -1,6 +1,7 @@
 //! Straight lengths of timber with square sides, and the mitres that slope their ends.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use super::axes::{Axis, WorkPlane};
 use super::changes::{End, rounding};
@@ -151,7 +152,7 @@ pub(super) fn corners_of(
 }
 
 /// How to slope one end, whatever it was like before.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Mitre {
     /// Which of the body's own axes the timber goes along, and at which end of it this is.
     pub along: Axis,

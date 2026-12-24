@@ -1,5 +1,6 @@
 //! Runs the kernel on a thread of its own.
 
+use std::cell::Cell;
 use std::io;
 use std::iter;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -18,6 +19,8 @@ use super::protocol::{Answer, KernelCommand, KernelResult};
 pub struct Kernel {
     commands: Option<Sender<KernelCommand>>,
     results: Receiver<Answer>,
+    /// How many of the commands have no answer yet that was taken in.
+    unanswered: Cell<usize>,
     closing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -67,6 +70,7 @@ impl Kernel {
         Ok(Self {
             commands: Some(commands),
             results,
+            unanswered: Cell::new(0),
             closing,
             thread: Some(thread),
         })
@@ -78,12 +82,20 @@ impl Kernel {
         let sent = self.commands.as_ref().map(|queue| queue.send(command));
         if !matches!(sent, Some(Ok(()))) {
             log::error!(command = name; "Kernel is not running");
+            return;
         }
+        self.unanswered.update(|count| count + 1);
+    }
+
+    /// Whether there is more to come of what was asked for.
+    pub fn is_busy(&self) -> bool {
+        self.unanswered.get() > 0
     }
 
     /// The results that are ready, without waiting for more.
     pub fn results(&self) -> impl Iterator<Item = Answer> {
-        self.results.try_iter()
+        let results = self.results.try_iter();
+        results.inspect(|_| self.unanswered.update(|count| count - 1))
     }
 }
 
@@ -166,7 +178,9 @@ mod tests {
         let kernel = Kernel::start(move || wake.send(()).expect("a listener")).expect("a thread");
         kernel.send(block(1, 20.0));
         woken.recv_timeout(PATIENCE).expect("woken");
+        assert!(kernel.is_busy(), "until it is taken in");
         let answers: Vec<_> = kernel.results().collect();
+        assert!(!kernel.is_busy());
         let past = answers[0].past.as_ref().expect("a history");
         assert_eq!(past.rows[0].command, block(1, 20.0));
         let results: Vec<_> = answers.into_iter().map(|answer| answer.result).collect();

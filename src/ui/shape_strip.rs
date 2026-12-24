@@ -62,9 +62,9 @@ mod tests {
 
     use super::*;
     use crate::kernel::protocol::Past;
-    use crate::ui::PANEL_GAP;
     use crate::ui::test_support::{Screen, key_event};
     use crate::ui::toolbar::{self, Tools};
+    use crate::ui::{PANEL_GAP, SMALLEST_WINDOW};
 
     struct Rig {
         screen: Screen,
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn the_strip_sits_just_above_the_toolbar_even_in_the_smallest_window() {
-        for size in [vec2(640.0, 400.0), vec2(1280.0, 800.0)] {
+        for size in [SMALLEST_WINDOW, vec2(1280.0, 800.0)] {
             let mut rig = Rig::with_window(ShapeKind::Box, size);
             rig.failure = Some("That is too small to make.");
             rig.settle();

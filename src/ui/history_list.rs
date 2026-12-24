@@ -319,7 +319,9 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             [what, format!("with {}", listed(&row.others))]
         }
         KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
-        KernelCommand::StartHistory
+        KernelCommand::NewProject
+        | KernelCommand::OpenProject { .. }
+        | KernelCommand::SaveProject { .. }
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }

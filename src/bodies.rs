@@ -131,6 +131,13 @@ impl<G> Bodies<G> {
                     self.insert(body, mesh, contact, &upload);
                 }
             }
+            KernelResult::ProjectOpened { bodies, .. } => {
+                *self = Self::default();
+                for body in bodies {
+                    self.insert(body.body, body.mesh, body.contact, &upload);
+                }
+            }
+            KernelResult::ProjectSaved { path, .. } => log::info!(path:?; "Project saved"),
             KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
             KernelResult::BodyDeleted { body } => self.remove(body),
             KernelResult::FitChecked { .. } => {}

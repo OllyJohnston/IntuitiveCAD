@@ -550,7 +550,9 @@ impl Mover {
             }
             KernelResult::KernelError { body: None, .. }
             | KernelResult::FitChecked { .. }
-            | KernelResult::ExportComplete { .. } => {}
+            | KernelResult::ExportComplete { .. }
+            | KernelResult::ProjectOpened { .. }
+            | KernelResult::ProjectSaved { .. } => {}
         }
     }
 

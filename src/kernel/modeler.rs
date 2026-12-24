@@ -9,10 +9,12 @@ use std::rc::Rc;
 
 use cadrum::{Solid, Tessellation};
 
+use super::project_file;
 use super::protocol::{BodyId, KernelCommand, KernelResult, Past, StepId, Updated};
 use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body, Made, apply, inputs, work_out};
 use super::timeline::{Step, Timeline, Trouble};
+use crate::workspace::Workspace;
 
 const GONE: &str = "That body is no longer there.";
 
@@ -84,7 +86,17 @@ impl Modeler {
                 let fit = Shape::fit(&self.shapes(&bodies)?)?;
                 Ok(KernelResult::FitChecked { bodies, fit })
             }
-            KernelCommand::StartHistory => Ok(self.rebuild(Timeline::start)),
+            KernelCommand::NewProject => {
+                Ok(self.replace(None, Workspace::default(), Timeline::default()))
+            }
+            KernelCommand::OpenProject { path } => {
+                let (sheet, timeline) = project_file::read(&path)?;
+                Ok(self.replace(Some(path), sheet, timeline))
+            }
+            KernelCommand::SaveProject { path, sheet } => {
+                project_file::write(&path, &sheet, &self.timeline)?;
+                Ok(KernelResult::ProjectSaved { path, sheet })
+            }
             KernelCommand::Undo => Ok(self.rebuild(Timeline::undo)),
             KernelCommand::Redo => Ok(self.rebuild(Timeline::redo)),
             KernelCommand::SwitchStep { step, on } => {
@@ -152,6 +164,30 @@ impl Modeler {
         changes(&before, &self.bodies)
     }
 
+    /// Leaves everything behind for another project, once all of that has been worked out.
+    fn replace(
+        &mut self,
+        path: Option<PathBuf>,
+        sheet: Workspace,
+        timeline: Timeline,
+    ) -> KernelResult {
+        // Steps of different projects can have the same numbers, so nothing done is kept either.
+        let mut opened = Self {
+            timeline,
+            ..Self::default()
+        };
+        opened.rebuild(|_| {});
+        let bodies = updated(&Bodies::new(), &opened.bodies);
+        let next = opened.timeline.next_body();
+        *self = opened;
+        KernelResult::ProjectOpened {
+            path,
+            sheet,
+            bodies,
+            next,
+        }
+    }
+
     /// What a step makes of these bodies, which is often what it made of them before.
     fn recall(&mut self, step: &Step, bodies: &Bodies) -> Made {
         let from = inputs(&step.command, bodies);
@@ -182,8 +218,16 @@ impl Modeler {
     }
 }
 
-/// What to tell the app about, in the order that the bodies were made.
 fn changes(before: &Bodies, after: &Bodies) -> KernelResult {
+    let updated = updated(before, after);
+    let removed = before.keys().filter(|&body| !after.contains_key(body));
+    let mut removed: Vec<_> = removed.copied().collect();
+    removed.sort();
+    KernelResult::Rebuilt { updated, removed }
+}
+
+/// The bodies that are new or no longer the same, in the order that they were made.
+fn updated(before: &Bodies, after: &Bodies) -> Vec<Updated> {
     let is_new = |(id, body): &(&BodyId, &Rc<Body>)| {
         let old = before.get(id);
         old.is_none_or(|old| !Rc::ptr_eq(old, body))
@@ -195,10 +239,7 @@ fn changes(before: &Bodies, after: &Bodies) -> KernelResult {
     });
     let mut updated: Vec<_> = updated.collect();
     updated.sort_by_key(|updated| updated.body);
-    let removed = before.keys().filter(|&body| !after.contains_key(body));
-    let mut removed: Vec<_> = removed.copied().collect();
-    removed.sort();
-    KernelResult::Rebuilt { updated, removed }
+    updated
 }
 
 fn save(path: PathBuf, file: &[u8]) -> Outcome<KernelResult> {
@@ -326,7 +367,6 @@ mod tests {
                 color: Vec3::ONE,
             }));
         }
-        modeler.execute(KernelCommand::StartHistory);
         modeler
     }
 
@@ -345,12 +385,12 @@ mod tests {
         let (body, _, consumed) = updated(modeler.execute(merge(&[LAST, NEXT])));
         assert_eq!((body, consumed), (BLOCK, vec![LAST, NEXT]));
         assert_eq!(modeler.bodies.len(), 1);
-        assert_eq!(modeler.past().rows.len(), 1);
+        assert_eq!(modeler.past().rows.len(), 4);
         modeler.execute(KernelCommand::Undo);
         assert_eq!(model(&modeler), before);
         modeler.execute(KernelCommand::Redo);
         assert_eq!(modeler.bodies.len(), 1);
-        rebuilt(switch(&mut modeler, 0, false));
+        rebuilt(switch(&mut modeler, 3, false));
         assert_eq!(model(&modeler), before);
     }
 
@@ -364,11 +404,11 @@ mod tests {
         ] {
             updated(modeler.execute(command));
         }
-        rebuilt(switch(&mut modeler, 1, false));
+        rebuilt(switch(&mut modeler, 4, false));
         assert_eq!(modeler.bodies.len(), 3);
-        let state = &modeler.past().rows[2].state;
+        let state = &modeler.past().rows[5].state;
         assert!(matches!(state, RowState::Failed(reason) if reason.contains("touch")));
-        rebuilt(switch(&mut modeler, 1, true));
+        rebuilt(switch(&mut modeler, 4, true));
         assert_eq!(modeler.bodies.len(), 2);
     }
 
@@ -399,7 +439,7 @@ mod tests {
             }
         ));
         assert_refused(check(&[BLOCK, BodyId(77)]));
-        assert!(modeler.past().rows.is_empty() && modeler.bodies.len() == 3);
+        assert!(modeler.past().rows.len() == 3 && modeler.bodies.len() == 3);
     }
 
     #[test]
@@ -772,7 +812,6 @@ mod tests {
     fn a_copy_is_undone_and_redone_in_one_step() {
         let mut modeler = Modeler::default();
         updated(modeler.execute(block()));
-        modeler.execute(KernelCommand::StartHistory);
         let before = model(&modeler);
         updated(modeler.execute(duplicate(BLOCK, NEXT, 30.0)));
         let after = model(&modeler);
@@ -1137,17 +1176,80 @@ mod tests {
         assert!(Rc::ptr_eq(&last, &modeler.bodies[&BLOCK]) && !Rc::ptr_eq(&last, &block));
     }
 
+    fn opened(result: KernelResult) -> (Option<PathBuf>, Workspace, Vec<BodyId>, BodyId) {
+        match result {
+            KernelResult::ProjectOpened {
+                path,
+                sheet,
+                bodies,
+                next,
+            } => {
+                let bodies = bodies.into_iter().map(|updated| updated.body);
+                (path, sheet, bodies.collect(), next)
+            }
+            other => panic!("not opened: {other:?}"),
+        }
+    }
+
     #[test]
-    fn what_was_there_to_begin_with_cannot_be_undone() {
-        let mut modeler = modeler();
-        modeler.execute(KernelCommand::StartHistory);
-        let past = modeler.past();
-        assert!(past.rows.is_empty() && past.undo.is_none() && past.redo.is_none());
-        assert_eq!(
-            rebuilt(modeler.execute(KernelCommand::Undo)),
-            (vec![], vec![])
+    fn a_project_is_opened_as_it_was_saved_whatever_was_there_before() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("Bench.icad");
+        let sheet = Workspace::default().resized(0, 1200.0);
+        let mut first = edited();
+        switch(&mut first, 3, false);
+        updated(first.execute(duplicate(BLOCK, LAST, 90.0)));
+        first.execute(KernelCommand::Undo);
+        let saved = first.execute(KernelCommand::SaveProject {
+            path: path.clone(),
+            sheet,
+        });
+        assert!(matches!(saved, KernelResult::ProjectSaved { sheet: own, .. } if own == sheet));
+
+        // Its first step has the same number as that of the project it replaces, and the same body.
+        let mut second = Modeler::default();
+        updated(second.execute(KernelCommand::CreateBox {
+            body: BLOCK,
+            min: DVec3::ZERO,
+            size: DVec3::splat(5.0),
+            color: Vec3::ONE,
+        }));
+        let open = || KernelCommand::OpenProject { path: path.clone() };
+        // What was undone keeps its number, as it can be done again.
+        let next = BodyId(LAST.0 + 1);
+        let expected = (Some(path.clone()), sheet, vec![BLOCK, DRILL], next);
+        assert_eq!(opened(second.execute(open())), expected);
+        for change in [
+            KernelCommand::CheckFit { bodies: vec![] },
+            KernelCommand::Redo,
+            KernelCommand::Undo,
+            KernelCommand::Undo,
+            KernelCommand::Undo,
+        ] {
+            first.execute(change.clone());
+            second.execute(change);
+            assert_eq!(model(&second), model(&first));
+            assert_eq!(second.past(), first.past());
+        }
+
+        let empty = opened(second.execute(KernelCommand::NewProject));
+        assert_eq!(empty, (None, Workspace::default(), vec![], BodyId(0)));
+        assert!(second.bodies.is_empty() && second.past() == Past::default());
+        assert!(
+            updated(second.execute(block())).0 == BLOCK,
+            "numbers are free again"
         );
-        assert_eq!(modeler.bodies.len(), 2);
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_opened_leaves_the_one_there_alone() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let path = folder.path().join("Bench.icad");
+        fs::write(&path, "half a file").expect("written");
+        let mut modeler = edited();
+        let (before, past) = (model(&modeler), modeler.past());
+        assert_refused(modeler.execute(KernelCommand::OpenProject { path }));
+        assert_eq!((model(&modeler), modeler.past()), (before, past));
     }
 
     #[test]

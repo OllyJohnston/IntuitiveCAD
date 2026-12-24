@@ -2,15 +2,18 @@
 
 use std::borrow::Cow;
 use std::mem;
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use glam::{DVec2, DVec3};
+use rfd::FileDialog;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, StartCause, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::bodies::Bodies;
@@ -22,8 +25,8 @@ use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
 use crate::mitring::Mitring;
 use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover};
-use crate::opening_scene;
 use crate::pivot::Pivot;
+use crate::project::{Errand, Now, Project, Reply, Wish};
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
@@ -45,7 +48,7 @@ use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
     edge_numbers, floor_tags, history_list, merge_strip, mitre_marks, move_arrows, move_strip,
-    shape_strip, size_handles, stats_readout, toolbar,
+    notices, shape_strip, size_handles, stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -75,7 +78,8 @@ use crate::viewport::timber::{Facing, Timber};
 use crate::workspace::Workspace;
 
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
-const MINIMUM_SIZE: LogicalSize<u32> = LogicalSize::new(640, 400);
+const MINIMUM_SIZE: LogicalSize<f32> =
+    LogicalSize::new(ui::SMALLEST_WINDOW.x, ui::SMALLEST_WINDOW.y);
 const STATS_WINDOW_FRAMES: usize = 240;
 const STATS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 /// How often to check whether a hidden window has become visible again.
@@ -90,9 +94,17 @@ const LANDMARK_REACH: f64 = 12.0;
 /// own accord.
 const PULL_REACH: f64 = 10.0;
 
-/// Wakes the app to take in what the kernel has finished.
+/// What the files of projects are called in the windows for choosing one, and their names end with.
+const PROJECT_FILES: (&str, &[&str]) = ("IntuitiveCAD project", &["icad"]);
+
+/// Wakes the app to go on with what was being done elsewhere.
 #[derive(Debug)]
-pub struct KernelReady;
+pub enum AppEvent {
+    /// The kernel has finished something.
+    KernelReady,
+    /// The window for choosing a file is closed again.
+    FileChosen(Option<PathBuf>),
+}
 
 /// The application before and after its window exists.
 pub struct App {
@@ -100,16 +112,23 @@ pub struct App {
     show_stats: bool,
     /// Handed over to the session once there is one.
     kernel: Option<Kernel>,
+    waker: EventLoopProxy<AppEvent>,
     session: Option<Session>,
     failure: Option<InitError>,
 }
 
 impl App {
-    pub fn new(started: Instant, show_stats: bool, kernel: Kernel) -> Self {
+    pub fn new(
+        started: Instant,
+        show_stats: bool,
+        kernel: Kernel,
+        waker: EventLoopProxy<AppEvent>,
+    ) -> Self {
         Self {
             started,
             show_stats,
             kernel: Some(kernel),
+            waker,
             session: None,
             failure: None,
         }
@@ -140,12 +159,13 @@ impl App {
     }
 }
 
-impl ApplicationHandler<KernelReady> for App {
+impl ApplicationHandler<AppEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         let Some(kernel) = self.kernel.take() else {
             return;
         };
-        match Session::start(event_loop, self.started, self.show_stats, kernel) {
+        let waker = self.waker.clone();
+        match Session::start(event_loop, self.started, self.show_stats, kernel, waker) {
             Ok(session) => {
                 session.window.request_redraw();
                 self.session = Some(session);
@@ -162,11 +182,25 @@ impl ApplicationHandler<KernelReady> for App {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, KernelReady: KernelReady) {
-        if let Some(session) = &mut self.session
-            && session.take_kernel_results()
-        {
+    fn user_event(&mut self, _: &ActiveEventLoop, event: AppEvent) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let needs_redraw = match event {
+            AppEvent::KernelReady => session.take_kernel_results(),
+            AppEvent::FileChosen(path) => {
+                session.file_chosen(path);
+                true
+            }
+        };
+        if needs_redraw {
             session.window.request_redraw();
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.session.as_ref().is_some_and(|session| session.is_over) {
+            event_loop.exit();
         }
     }
 
@@ -176,7 +210,7 @@ impl ApplicationHandler<KernelReady> for App {
         };
         session.handle_input(&event);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => session.close(),
             WindowEvent::Resized(_) => session.window.request_redraw(),
             WindowEvent::RedrawRequested => self.redraw(event_loop),
             _ => {}
@@ -246,6 +280,14 @@ struct Session {
     targets: RenderTargets,
     scene: SceneRenderer,
     kernel: Kernel,
+    waker: EventLoopProxy<AppEvent>,
+    project: Project,
+    /// What the window is called.
+    title: String,
+    /// Something for the whole project that waits until nothing is being typed or dragged.
+    wish: Option<Wish>,
+    /// Whether the app is to close.
+    is_over: bool,
     bodies: Bodies<GpuMesh>,
     tools: Tools,
     shapes: ShapeMaker,
@@ -292,6 +334,7 @@ impl Session {
         started: Instant,
         show_stats: bool,
         kernel: Kernel,
+        waker: EventLoopProxy<AppEvent>,
     ) -> Result<Self, InitError> {
         let window = Arc::new(
             event_loop.create_window(
@@ -321,9 +364,14 @@ impl Session {
             targets: RenderTargets::new(&gpu.device, size, surface.scene_format()),
             scene: SceneRenderer::new(&gpu.device, surface.scene_format()),
             kernel,
+            waker,
+            project: Project::default(),
+            title: String::new(),
+            wish: None,
+            is_over: false,
             bodies: Bodies::default(),
             tools: Tools::default(),
-            shapes: ShapeMaker::new(opening_scene::NEXT_BODY),
+            shapes: ShapeMaker::new(BodyId(0)),
             preview: None,
             selection: Selection::default(),
             mover: Mover::default(),
@@ -353,8 +401,6 @@ impl Session {
             gpu,
             window,
         };
-        // Asked for before the window was, so they are most likely ready by now.
-        session.take_kernel_results();
         session.redraw(event_loop)?;
         session.window.set_visible(true);
         Ok(session)
@@ -362,10 +408,24 @@ impl Session {
 
     /// Takes in whatever the kernel has finished, and reports whether there was anything.
     fn take_kernel_results(&mut self) -> bool {
-        let mut any = false;
-        for Answer { result, past } in self.kernel.results() {
+        let answers: Vec<_> = self.kernel.results().collect();
+        let any = !answers.is_empty();
+        for Answer { result, past } in answers {
             if let Some(past) = past {
                 self.past = past;
+            }
+            let opened = match &result {
+                KernelResult::ProjectOpened { sheet, next, .. } => Some((*sheet, *next)),
+                _ => None,
+            };
+            if let Some((sheet, next)) = opened {
+                self.start_over(sheet, next);
+            }
+            let errand = self
+                .project
+                .hear(&result, now(&self.past, self.workspace, &self.kernel));
+            if let Some(errand) = errand {
+                self.run_errand(errand);
             }
             match self.shapes.hear(&result) {
                 Some(Outcome::Made(body)) => {
@@ -413,7 +473,9 @@ impl Session {
                     }
                 }
             }
-            any = true;
+            if opened.is_some() {
+                self.show_everything();
+            }
         }
         let bodies = &self.bodies;
         self.selection.keep_if(|selected| {
@@ -423,6 +485,118 @@ impl Session {
             mesh.is_some_and(|mesh| mesh.has(selected.part))
         });
         any
+    }
+
+    /// Lets go of all that there was to do with the project before.
+    fn start_over(&mut self, sheet: Workspace, next: BodyId) {
+        self.workspace = sheet;
+        self.shapes = ShapeMaker::new(next);
+        self.tools.shape = None;
+        self.preview = None;
+        self.selection.clear();
+        self.mover = Mover::default();
+        self.anchor = None;
+        self.goals.clear();
+        self.pivot = Pivot::default();
+        self.mitring = None;
+        self.merger = Merger::default();
+        self.menu.close(self.egui.egui_ctx());
+        self.enter_sizes = false;
+        self.focus = None;
+    }
+
+    /// Turns to the whole sheet, and whatever hangs over it.
+    fn show_everything(&mut self) {
+        let bodies = self.bodies.contacts().iter().map(|contact| contact.bounds);
+        let [min, max] = bodies.fold(self.workspace.sheet(WorkPlane::XY), |all, body| {
+            [all[0].min(body[0]), all[1].max(body[1])]
+        });
+        self.navigator.frame(min, max);
+    }
+
+    /// Does something for the whole project, once nothing is being typed or dragged any more.
+    fn grant(&mut self, wish: Wish) {
+        self.window.request_redraw();
+        if self.navigator.is_gripping() || ui::finish_typing(self.egui.egui_ctx()) {
+            self.wish = Some(wish);
+            return;
+        }
+        self.wish = None;
+        self.keep_mitre();
+        egui::Popup::close_all(self.egui.egui_ctx());
+        let now = now(&self.past, self.workspace, &self.kernel);
+        if let Some(errand) = self.project.wish(wish, now) {
+            self.run_errand(errand);
+        }
+    }
+
+    /// Closes the app, unless there is something to ask first.
+    fn close(&mut self) {
+        self.grant(Wish::Close);
+        if !self.is_over {
+            // The question would not be seen.
+            self.window.set_minimized(false);
+        }
+    }
+
+    fn update_title(&mut self) {
+        let now = now(&self.past, self.workspace, &self.kernel);
+        let title = self.project.title(now);
+        if title != self.title {
+            self.window.set_title(&title);
+            self.title = title;
+        }
+    }
+
+    /// Goes on from whatever the user had to be told or asked.
+    fn reply(&mut self, reply: Reply) {
+        self.project.dismiss();
+        let now = now(&self.past, self.workspace, &self.kernel);
+        if let Some(errand) = self.project.reply(reply, now) {
+            self.run_errand(errand);
+        }
+        self.window.request_redraw();
+    }
+
+    fn file_chosen(&mut self, path: Option<PathBuf>) {
+        let now = now(&self.past, self.workspace, &self.kernel);
+        if let Some(errand) = self.project.chosen(path, now) {
+            self.run_errand(errand);
+        }
+    }
+
+    fn run_errand(&mut self, errand: Errand) {
+        match errand {
+            Errand::Send(command) => self.kernel.send(command),
+            Errand::CloseApp => self.is_over = true,
+            Errand::AskWhereToSave => {
+                let name = self.project.name();
+                self.ask_for_file(|dialog| dialog.set_file_name(name).save_file());
+            }
+            Errand::AskWhatToOpen => self.ask_for_file(FileDialog::pick_file),
+        }
+    }
+
+    /// Shows the usual window for choosing a file. It has a thread of its own, as it only returns
+    /// once it is closed.
+    fn ask_for_file(&mut self, ask: impl FnOnce(FileDialog) -> Option<PathBuf> + Send + 'static) {
+        let (kind, endings) = PROJECT_FILES;
+        let mut dialog = FileDialog::new()
+            .add_filter(kind, endings)
+            .set_parent(&*self.window);
+        if let Some(folder) = self.project.path().and_then(Path::parent) {
+            dialog = dialog.set_directory(folder);
+        }
+        let waker = self.waker.clone();
+        let work = move || {
+            // This only fails once the app has closed.
+            let _ = waker.send_event(AppEvent::FileChosen(ask(dialog)));
+        };
+        let thread = thread::Builder::new().name("file dialog".into());
+        if let Err(error) = thread.spawn(work) {
+            log::error!(error:%; "File dialog could not be opened");
+            self.file_chosen(None);
+        }
     }
 
     /// Offers an event to the panels first, then to the camera.
@@ -795,6 +969,8 @@ impl Session {
         let mut listed = None;
         let mut chosen = None;
         let mut is_mitre_done = false;
+        let (mut wish, mut reply) = (None, None);
+        let notice = self.project.notice();
         let is_carrying = self.navigator.is_carrying();
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
@@ -837,6 +1013,7 @@ impl Session {
             let unit = self.workspace.unit;
             let bar = toolbar::show(ctx, &mut self.tools, &self.past, followed, unit);
             asked = bar.asked;
+            wish = bar.wish;
             let bar = bar.rect;
             let is_measuring = self.panel.show_stats;
             let stats = is_measuring.then(|| stats_readout::show(ctx, summary));
@@ -1222,14 +1399,18 @@ impl Session {
             if let Some((cursor, point)) = cursor.zip(pointing.point()) {
                 self.marker.show(ctx, camera, viewport, cursor, point);
             }
+            reply = notice
+                .as_ref()
+                .and_then(|notice| notices::show(ctx, notice));
         });
         self.was_typing = ui::owns_keyboard(&ctx);
         let clicks = self.navigator.take_clicks();
         let has_new_clicks = !clicks.is_empty();
         for click in clicks {
             match click.button {
-                MouseButton::Right => self.open_menu(&ctx, click),
-                _ if self.press_closed_list => {}
+                MouseButton::Right if notice.is_none() => self.open_menu(&ctx, click),
+                // It was meant for the project that is about to go.
+                _ if self.press_closed_list || notice.is_some() => {}
                 _ => self.click(click, sheet, size.as_dvec2()),
             }
         }
@@ -1249,6 +1430,13 @@ impl Session {
         if let Some(choice) = chosen {
             self.choose(choice);
         }
+        if let Some(reply) = reply {
+            self.reply(reply);
+        }
+        if let Some(wish) = wish.or(self.wish.take()) {
+            self.grant(wish);
+        }
+        self.update_title();
         // Judged on the plane in use now, as choosing another must not move the view.
         self.navigator.follow_workspace(
             workspace_before.sheet(sheet.plane),
@@ -1258,6 +1446,7 @@ impl Session {
         );
         let locked_sheet = self.tools.locked_plane.map(|_| sheet);
         self.navigator.set_locked_sheet(locked_sheet);
+        self.navigator.set_workspace(self.workspace);
         if let Some(view) = chosen_view {
             self.navigator.show(view, self.bodies.meshes());
         }
@@ -1939,6 +2128,16 @@ fn show_rings(
         Held::Body(..) | Held::EndEdge(..) => None,
     });
     turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
+}
+
+/// How the project stands at the moment.
+fn now<'a>(past: &'a Past, sheet: Workspace, kernel: &Kernel) -> Now<'a> {
+    let is_busy = kernel.is_busy();
+    Now {
+        past,
+        sheet,
+        is_busy,
+    }
 }
 
 /// How every body stands on the floor, and the shape not yet in place as well.

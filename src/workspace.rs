@@ -1,13 +1,14 @@
 //! The sheet a project is laid out on, like graph paper, and the unit its lengths are shown in.
 
 use glam::{DVec2, DVec3};
+use serde::{Deserialize, Serialize};
 
 use crate::grid::Grid;
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 
 /// Lying on the floor and centred on the origin.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     /// Along X and Y, in millimetres.
     pub size: DVec2,
@@ -36,6 +37,16 @@ impl Default for Workspace {
 }
 
 impl Workspace {
+    /// Whether it is one that could have been chosen here, for one from a file.
+    pub fn is_usable(&self) -> bool {
+        let limits = SIDE_LIMITS.0 - TOLERANCE..=SIDE_LIMITS.1 + TOLERANCE;
+        self.size
+            .to_array()
+            .iter()
+            .all(|side| limits.contains(side))
+            && self.grid.is_usable()
+    }
+
     /// Two opposite corners of the sheet as it is shown in a plane. In an upright plane it stands
     /// on the floor, as tall as it is wide.
     pub fn sheet(&self, plane: WorkPlane) -> [DVec3; 2] {

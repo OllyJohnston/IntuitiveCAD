@@ -2,6 +2,8 @@
 
 use std::array;
 
+use serde::{Deserialize, Serialize};
+
 use crate::units::LengthUnit;
 
 /// How small and how large squares of the user's own may be, in millimetres.
@@ -10,7 +12,7 @@ pub const SIZE_LIMITS: (f64, f64) = (0.01, 10_000.0);
 /// very large squares. Graphics cards lose precision when counting in bigger steps.
 const COARSEST: f64 = 10_000.0;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Grid {
     /// Squares of every size in [`LengthUnit::grid_spacings`], each shown when it is easy to see.
     #[default]
@@ -35,6 +37,15 @@ impl Grid {
     pub fn typed(length: f64) -> Option<Self> {
         let is_usable = length.is_finite() && length >= SIZE_LIMITS.0;
         is_usable.then(|| Self::Own(length.min(SIZE_LIMITS.1)))
+    }
+
+    /// Whether it is one that could have been chosen here, for one from a file.
+    pub fn is_usable(self) -> bool {
+        match self {
+            Self::FollowsZoom => true,
+            Self::Preset(index) => index < LengthUnit::default().grid_spacings().len(),
+            Self::Own(size) => (SIZE_LIMITS.0..=SIZE_LIMITS.1).contains(&size),
+        }
     }
 
     /// Squares of a size, in millimetres, in words.

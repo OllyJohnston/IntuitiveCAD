@@ -1192,7 +1192,7 @@ mod tests {
                         let mut at_level = body(BLOCK);
                         at_level
                             .edges
-                            .retain(|edge| edge.ends.iter().all(|end| end.z == level.into()));
+                            .retain(|edge| edge.ends.iter().all(|end| end.z == f64::from(level)));
                         let mut lines = shown.lines.iter().filter(|(text, _)| text == length);
                         lines.any(|(text, line)| is_true_of(&camera, &at_level, text, *line))
                     };

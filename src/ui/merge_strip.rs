@@ -96,6 +96,7 @@ mod tests {
     use super::*;
     use crate::kernel::protocol::Past;
     use crate::shape_maker::Placed;
+    use crate::ui::SMALLEST_WINDOW;
     use crate::ui::test_support::Screen;
     use crate::ui::toolbar::{self, Tools};
     use crate::viewport::axes::WorkPlane;
@@ -219,7 +220,7 @@ mod tests {
 
     #[test]
     fn the_strip_stays_above_the_toolbar_and_on_the_screen() {
-        for size in [vec2(1280.0, 800.0), vec2(640.0, 400.0)] {
+        for size in [vec2(1280.0, 800.0), SMALLEST_WINDOW] {
             for fit in [Fit::Touching, Fit::Grazing, Fit::Apart(1234.567)] {
                 let mut rig = Rig::in_window(Verdict::Fits(fit), size);
                 rig.unit = LengthUnit::Inch;

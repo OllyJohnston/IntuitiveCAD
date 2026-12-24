@@ -1,11 +1,12 @@
 //! The three world axes and the planes between them, with one colour each used everywhere.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 /// Marks the floor as seen from below, the side a part is rarely worked on from.
 pub const UNDERSIDE_COLOR: [u8; 3] = [255, 150, 60];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Axis {
     X,
     Y,

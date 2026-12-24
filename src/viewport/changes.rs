@@ -2,6 +2,7 @@
 //! same changes out exactly, a moment later.
 
 use glam::DVec3;
+use serde::{Deserialize, Serialize};
 
 use super::axes::Axis;
 use super::floor_contact::FloorContact;
@@ -18,7 +19,7 @@ use super::wedge::Slope;
 const TOLERANCE: f64 = 1e-5;
 
 /// One of the two sides of a body along one of its own axes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum End {
     Min,
     Max,
@@ -37,7 +38,7 @@ impl End {
 
 /// One size of a body, along its own axes. Turning the body takes those along with it, so this is
 /// still the same size however it stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Size {
     /// How far it reaches along an axis. The side at that end moves to change it, and the opposite
     /// one stays where it is.

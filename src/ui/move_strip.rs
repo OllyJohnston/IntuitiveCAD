@@ -275,10 +275,10 @@ mod tests {
 
     use super::*;
     use crate::kernel::protocol::{BodyId, Past};
-    use crate::ui::PANEL_GAP;
     use crate::ui::test_support::Screen;
     use crate::ui::test_support::button;
     use crate::ui::toolbar::{self, Tools};
+    use crate::ui::{PANEL_GAP, SMALLEST_WINDOW};
     use crate::viewport::axes::WorkPlane;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::FloorContact;
@@ -700,7 +700,7 @@ mod tests {
 
     #[test]
     fn every_name_is_in_line_with_its_box() {
-        for size in [vec2(640.0, 400.0), vec2(1280.0, 800.0)] {
+        for size in [SMALLEST_WINDOW, vec2(1280.0, 800.0)] {
             let mut rig = Rig::with_window(DVec3::new(-120.5, 35.0, 15.0), size);
             let places = [("X", "-120.5"), ("Y", "35"), ("Height", "15")];
             let sizes = [
@@ -928,7 +928,7 @@ mod tests {
 
     #[test]
     fn the_strip_follows_a_drag_and_fits_the_smallest_window() {
-        for size in [vec2(640.0, 400.0), vec2(1280.0, 800.0)] {
+        for size in [SMALLEST_WINDOW, vec2(1280.0, 800.0)] {
             let mut rig = Rig::with_window(DVec3::new(-120.125, 35.0, 15.0), size);
             rig.dragged_by = DVec3::new(0.0, -7.0, 0.0);
             rig.failure = Some("That is too far away.");

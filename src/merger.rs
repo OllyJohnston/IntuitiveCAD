@@ -75,7 +75,9 @@ impl Merger {
             } => self.verdict = Verdict::Failed(message.clone()),
             KernelResult::KernelError { .. }
             | KernelResult::FitChecked { .. }
-            | KernelResult::ExportComplete { .. } => {}
+            | KernelResult::ExportComplete { .. }
+            | KernelResult::ProjectOpened { .. }
+            | KernelResult::ProjectSaved { .. } => {}
         }
     }
 }
@@ -116,7 +118,6 @@ mod tests {
                     color: Vec3::ONE,
                 });
             }
-            rig.modeler.execute(KernelCommand::StartHistory);
             rig.select(BOTH);
             rig
         }

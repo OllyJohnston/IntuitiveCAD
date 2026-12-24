@@ -1,4 +1,4 @@
-//! The bodies that are there when the app opens, until there are tools to make them with.
+//! A few bodies that stand on the floor, or do not quite, for trying things on.
 
 use glam::{DVec3, Vec3};
 
@@ -11,8 +11,6 @@ const VIOLET: Vec3 = Vec3::new(0.30, 0.22, 0.52);
 
 const JOINED: BodyId = BodyId(0);
 const UPRIGHT: BodyId = BodyId(1);
-/// The first number that none of these bodies has.
-pub const NEXT_BODY: BodyId = BodyId(6);
 
 /// One body of two parts on the floor, three blocks around it that are not quite, and a ramp that
 /// is.
@@ -79,12 +77,6 @@ mod tests {
     /// To the nearest tenth of a micrometre, so that it can be compared.
     fn rounded(point: DVec3) -> [i64; 3] {
         (point * 1e4).round().as_i64vec3().to_array()
-    }
-
-    #[test]
-    fn the_next_number_is_not_taken() {
-        let taken = commands().into_iter().filter_map(|command| command.body());
-        assert!(taken.into_iter().all(|BodyId(body)| body < NEXT_BODY.0));
     }
 
     #[test]
