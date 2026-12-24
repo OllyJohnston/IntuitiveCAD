@@ -1,13 +1,15 @@
-//! The strip above the toolbar that says where the selected body is and how big, and changes both.
+//! The strip above the toolbar that says where a body being moved is, or how big one being resized
+//! is, and changes that.
 
 use std::mem;
 
-use egui::{Align, Grid, Id, Label, Layout, Rect, Response, RichText, Ui, UiBuilder, Vec2};
+use egui::{Align, Grid, Id, Layout, Rect, Response, RichText, Ui, UiBuilder, Vec2};
 use glam::DVec3;
 
 use super::strip::{self, Numbers};
 use super::{length_box, to_color};
 use crate::mover::REACH;
+use crate::selection::Edit;
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::Change;
@@ -30,12 +32,13 @@ pub struct Place {
     pub scale: f64,
 }
 
-/// Draws the strip above `toolbar`, and returns the space it takes up and what to do to the body.
-/// `failure` says why the last change was not possible. `enter_sizes` starts typing a new size,
+/// Draws the strip above `toolbar` with only the numbers that `edit` is about, and returns the space
+/// it takes up and what to do to the body. `failure` says why the last change was not possible. `enter_sizes` starts typing a new size,
 /// and is cleared once that has happened.
 pub fn show(
     ctx: &egui::Context,
     toolbar: Rect,
+    edit: Edit,
     place: Place,
     unit: LengthUnit,
     failure: Option<&str>,
@@ -45,24 +48,32 @@ pub fn show(
         let rows = Grid::new("places")
             .spacing([strip::NAME_GAP, ROW_GAP])
             .min_col_width(0.0);
-        let rows = rows.show(ui, |ui| {
-            let to = distances(ui, numbers, "Position", place.position, unit);
-            ui.end_row();
-            let further = distances(ui, numbers, "Move by", place.by, unit);
-            let heading = ui.add_sized(ui.spacing().interact_size, Label::new("Scale"));
-            ui.end_row();
-            let resized = sizes(ui, numbers, place.sizes, unit, enter_sizes);
-            if takes_typing(ui, enter_sizes) {
-                type_in_next(ui);
+        let rows = rows.show(ui, |ui| match edit {
+            Edit::Move => {
+                let to = distances(ui, numbers, "Position", place.position, unit);
+                ui.end_row();
+                let by = to + distances(ui, numbers, "Move by", place.by, unit);
+                (by != DVec3::ZERO).then_some(Change::Move(by))
             }
-            let (number, factor) = length_box::percentage(ui, place.scale);
-            numbers.push(&number.labelled_by(heading.id));
-            let by = to + further;
-            let moved = (by != DVec3::ZERO).then_some(Change::Move(by));
-            moved.or(resized).or(factor.map(Change::Scale))
+            Edit::Size => {
+                let resized = sizes(ui, numbers, place.sizes, unit, enter_sizes);
+                let name = ui.label("Scale");
+                if takes_typing(ui, enter_sizes) {
+                    type_in_next(ui);
+                }
+                let (number, factor) = length_box::percentage(ui, place.scale);
+                numbers.push(&number.labelled_by(name.id));
+                resized.or(factor.map(Change::Scale))
+            }
         });
         rows.inner
     })
+}
+
+/// Draws the strip above `toolbar` with only the reason why the last change was not possible, and
+/// returns the space it takes up.
+pub fn show_failure(ctx: &egui::Context, toolbar: Rect, reason: &str) -> Rect {
+    strip::show(ctx, strip_id(), toolbar, Some(reason), |_, _| ()).0
 }
 
 /// Shows a length along each axis, and returns how much was added to each by typing.
@@ -172,6 +183,7 @@ mod tests {
 
     struct Rig {
         screen: Screen,
+        edit: Edit,
         body: BodyId,
         /// What to show once a click has been dealt with.
         next_body: Option<BodyId>,
@@ -199,6 +211,7 @@ mod tests {
         fn with_window(position: DVec3, size: Vec2) -> Self {
             let mut rig = Self {
                 screen: Screen::new(size),
+                edit: Edit::Move,
                 body: BodyId(1),
                 next_body: None,
                 position,
@@ -217,6 +230,17 @@ mod tests {
             rig
         }
 
+        fn resizing() -> Self {
+            let mut rig = Self::new(START);
+            rig.change_to(Edit::Size);
+            rig
+        }
+
+        fn change_to(&mut self, edit: Edit) {
+            self.edit = edit;
+            self.settle();
+        }
+
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
                 let (mut tools, past) = (Tools::default(), Past::default());
@@ -228,7 +252,8 @@ mod tests {
                     scale: self.scale,
                 };
                 let enter = &mut self.enter_sizes;
-                let (strip, change) = show(ctx, bar, place, self.unit, self.failure, enter);
+                let (strip, change) =
+                    show(ctx, bar, self.edit, place, self.unit, self.failure, enter);
                 match change {
                     Some(Change::Move(by)) => {
                         self.moved.push(self.body);
@@ -336,10 +361,12 @@ mod tests {
         for unit in LengthUnit::ALL {
             let mut rig = Rig::new(DVec3::new(1.0 / 3.0, -25.4, 77_777.777_7));
             rig.unit = unit;
-            rig.settle();
-            for _ in 0..12 {
-                rig.press(Key::Tab);
-                rig.settle();
+            for edit in [Edit::Move, Edit::Size] {
+                rig.change_to(edit);
+                for _ in 0..12 {
+                    rig.press(Key::Tab);
+                    rig.settle();
+                }
             }
             assert_eq!(rig.moves, [], "{unit:?}");
             assert_eq!(rig.resized, [], "{unit:?}");
@@ -353,12 +380,12 @@ mod tests {
             length: 45.0,
         };
         for (number, expected) in [
-            (6, resize(Axis::X)),
-            (7, resize(Axis::Y)),
-            (8, resize(Axis::Z)),
-            (9, Change::Scale(0.45)),
+            (0, resize(Axis::X)),
+            (1, resize(Axis::Y)),
+            (2, resize(Axis::Z)),
+            (3, Change::Scale(0.45)),
         ] {
-            let mut rig = Rig::new(START);
+            let mut rig = Rig::resizing();
             rig.type_at(number, "45");
             assert_eq!(rig.resized, [], "not until it is finished");
             rig.press(Key::Enter);
@@ -372,8 +399,8 @@ mod tests {
     #[test]
     fn nothing_and_less_than_nothing_are_passed_on_to_be_turned_down() {
         for text in ["0", "-3"] {
-            for number in [6, 9] {
-                let mut rig = Rig::new(START);
+            for number in [0, 3] {
+                let mut rig = Rig::resizing();
                 rig.type_at(number, text);
                 rig.press(Key::Enter);
                 let typed: f64 = text.parse().expect("a number");
@@ -388,42 +415,51 @@ mod tests {
     }
 
     #[test]
-    fn every_name_is_beside_its_box_and_the_rows_are_evenly_spaced() {
+    fn every_name_is_in_line_with_its_box() {
         for size in [vec2(640.0, 400.0), vec2(1280.0, 800.0)] {
-            let rig = Rig::with_window(DVec3::new(-120.5, 35.0, 15.0), size);
-            for (name, index, number) in [
-                ("X", 0, "-120.5"),
-                ("Y", 0, "35"),
-                ("Height", 0, "15"),
-                ("Width", 0, "30"),
-                ("Depth", 0, "25"),
-                ("Height", 2, "17"),
+            let mut rig = Rig::with_window(DVec3::new(-120.5, 35.0, 15.0), size);
+            let places = [("X", "-120.5"), ("Y", "35"), ("Height", "15")];
+            let sizes = [
+                ("Width", "30"),
+                ("Depth", "25"),
+                ("Height", "17"),
+                ("Scale", "100"),
+            ];
+            for (edit, title, numbers) in [
+                (Edit::Move, "Position", &places[..]),
+                (Edit::Size, "Size", &sizes),
             ] {
-                let name = rig.screen.space_of(name, index);
-                let (_, number) = rig.screen.box_around(number);
-                let gap = number.left() - name.right();
-                assert!((2.0..12.0).contains(&gap), "{gap} at {name}");
-                assert!((name.center().y - number.center().y).abs() < 2.0);
+                rig.change_to(edit);
+                let title = rig.screen.space_of(title, 0);
+                for (name, number) in numbers {
+                    let name = rig.screen.space_of(name, 0);
+                    let (_, number) = rig.screen.box_around(number);
+                    let gap = number.left() - name.right();
+                    assert!((2.0..12.0).contains(&gap), "{gap} at {name}");
+                    for beside in [name, title] {
+                        assert!((beside.center().y - number.center().y).abs() < 2.0);
+                    }
+                }
             }
-            let rows = ["Position", "Move by", "Size"].map(|name| rig.screen.space_of(name, 0));
-            let [first, second, third] = rows.map(|row| row.center().y);
-            assert!(
-                (second - first - (third - second)).abs() < 1.5,
-                "{first} {second} {third}"
-            );
-            let (heading, (_, scale)) = (
-                rig.screen.space_of("Scale", 0),
-                rig.screen.box_around("100"),
-            );
-            assert!((heading.center().x - scale.center().x).abs() < 2.0);
-            assert!((heading.center().y - second).abs() < 2.0);
+        }
+    }
+
+    #[test]
+    fn moving_shows_no_sizes_and_resizing_shows_no_places() {
+        let mut rig = Rig::new(START);
+        let places = ["Position", "Move by", "X", "Y"];
+        let sizes = ["Size", "Width", "Depth", "Scale"];
+        for (edit, there, elsewhere) in [(Edit::Move, places, sizes), (Edit::Size, sizes, places)] {
+            rig.change_to(edit);
+            assert!(there.iter().all(|words| rig.screen.shows(words)));
+            assert!(!elsewhere.iter().any(|words| rig.screen.shows(words)));
         }
     }
 
     #[test]
     fn typing_the_same_size_again_changes_nothing() {
-        for (number, text) in [(6, "30"), (9, "100")] {
-            let mut rig = Rig::new(START);
+        for (number, text) in [(0, "30"), (3, "100")] {
+            let mut rig = Rig::resizing();
             rig.type_at(number, text);
             rig.press(Key::Enter);
             rig.settle();
@@ -437,12 +473,12 @@ mod tests {
 
     #[test]
     fn a_cylinder_has_a_diameter_and_no_empty_box() {
-        let mut rig = Rig::new(START);
+        let mut rig = Rig::resizing();
         let rod = Mesh::rod([DVec3::ZERO, DVec3::Z * 25.0], 4.0, Vec3::ONE);
         rig.sizes = sizes_of(&rod);
         rig.settle();
         assert!(rig.screen.shows("Diameter") && !rig.screen.shows("Width"));
-        rig.type_at(7, "45");
+        rig.type_at(1, "45");
         rig.press(Key::Enter);
         let size = Size::Along(Axis::Z, End::Max);
         assert_eq!(rig.resized, [Change::Resize { size, length: 45.0 }]);
@@ -450,7 +486,7 @@ mod tests {
 
     #[test]
     fn a_size_with_a_slope_cannot_be_typed() {
-        let mut rig = Rig::new(START);
+        let mut rig = Rig::resizing();
         let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 33.0]];
         let outline = outline.map(|[y, z]| DVec3::new(0.0, y, z));
         rig.sizes = sizes_of(&Mesh::prism(&outline, DVec3::X * 21.0, Vec3::ONE));
@@ -461,7 +497,7 @@ mod tests {
         let reason = "There is a slope here, so only Scale can change it.";
         assert!(rig.screen.shows(reason));
         // Tab goes straight on to the scale.
-        rig.type_at(7, "45");
+        rig.type_at(1, "45");
         rig.press(Key::Enter);
         assert_eq!(rig.resized, [Change::Scale(0.45)]);
     }
@@ -469,7 +505,7 @@ mod tests {
     #[test]
     fn choosing_to_change_the_size_starts_typing_the_first_one() {
         for is_new in [false, true] {
-            let mut rig = Rig::new(START);
+            let mut rig = Rig::resizing();
             if is_new {
                 // The strip has not been there before.
                 rig.screen = Screen::new(rig.screen.size);

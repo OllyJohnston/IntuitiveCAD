@@ -21,6 +21,19 @@ const EDGE: Color32 = Color32::from_black_alpha(200);
 const TIP_ROOM: f32 = 30.0;
 const DOT_RADIUS: f32 = 4.0;
 
+/// The space along each arrow, for labels to keep clear of.
+pub fn spaces(handles: &[Handle], scale: f32) -> Vec<Rect> {
+    let steps = 0..=3_u8;
+    let along = handles.iter().flat_map(|handle| {
+        let [tail, tip] = handle.ends.map(|end| to_point(end, scale));
+        let steps = steps.clone().map(|step| f32::from(step) / 3.0);
+        steps.map(move |share| {
+            Rect::from_center_size(tail.lerp(tip, share), Vec2::splat(HEAD_WIDTH))
+        })
+    });
+    along.collect()
+}
+
 /// Draws the arrows, with the one that is `lit` standing out, and a dot at the pixel `origin`.
 /// Returns the space around the tips, for labels to keep clear of.
 pub fn show(
@@ -133,6 +146,22 @@ mod tests {
         let slide = said(Grip::Body(WorkPlane::XY), UNIT);
         assert_eq!(slide, "X +5 mm   Y -3.25 mm");
         assert_eq!(wording(Grip::Arrow(Axis::X), DVec3::ZERO, UNIT), "0 mm");
+    }
+
+    #[test]
+    fn no_label_fits_across_an_arrow() {
+        let ends = [DVec2::new(300.0, 160.0), DVec2::new(340.0, 100.0)];
+        let handle = Handle {
+            axis: Axis::Z,
+            base: DVec3::ZERO,
+            ends,
+        };
+        let spaces = spaces(&[handle], 1.0);
+        for share in 0..=20 {
+            let point = to_point(ends[0].lerp(ends[1], f64::from(share) / 20.0), 1.0);
+            let label = Rect::from_center_size(point, vec2(60.0, 20.0));
+            assert!(spaces.iter().any(|space| space.intersects(label)));
+        }
     }
 
     #[test]

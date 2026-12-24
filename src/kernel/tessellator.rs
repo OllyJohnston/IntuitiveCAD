@@ -10,7 +10,7 @@ use crate::viewport::round::Round;
 
 /// Fine enough for curves to look round close up. Lines and triangles must share it, or the edges
 /// of a round face would not lie on it.
-const DETAIL: Tessellation = Tessellation {
+pub const DETAIL: Tessellation = Tessellation {
     deflection_linear: 0.1,
     deflection_angular: 0.1,
     relative_linear: false,
@@ -155,10 +155,11 @@ mod tests {
     use std::collections::{BTreeMap, HashSet};
     use std::f64::consts::PI;
 
-    use super::super::protocol::Boolean;
+    use super::super::protocol::{Boolean, Fit};
     use super::super::shape::test_support::*;
     use super::*;
-    use crate::viewport::floor_contact::drops;
+    use crate::viewport::floor_contact::{FloorContact, drops};
+    use crate::viewport::joins::{self, Alignment, Join};
     use crate::viewport::picking::Ray;
 
     const ORANGE: Vec3 = Vec3::new(0.80, 0.32, 0.08);
@@ -180,7 +181,7 @@ mod tests {
         );
         let upright = upright.expect("a good box");
         cube(20.0)
-            .combine(&upright, Boolean::Union)
+            .combine(&[&upright], Boolean::Union)
             .expect("they overlap")
     }
 
@@ -268,7 +269,7 @@ mod tests {
             assert!(drops(&meshed(&block)).is_empty(), "{height}");
 
             let beam = Shape::cuboid(at(5.0, 5.0, 8.0), DVec3::new(40.0, 10.0, 5.0), GREY);
-            let joined = block.combine(&beam.expect("a good box"), Boolean::Union);
+            let joined = block.combine(&[&beam.expect("a good box")], Boolean::Union);
             let drops = drops(&meshed(&joined.expect("they overlap")));
             assert!(!drops.is_empty(), "{height}");
             for [end, _] in drops {
@@ -289,10 +290,10 @@ mod tests {
             shape.extrude(number, distance).expect("a good shape")
         };
         let slot = block([10.0, -5.0, 20.0], [20.0, 60.0, 40.0]);
-        let slotted = cube(50.0).combine(&slot, Boolean::Subtract);
+        let slotted = cube(50.0).combine(&[&slot], Boolean::Subtract);
         let slotted = slotted.expect("a slot");
         let step = block([0.0; 3], [50.0, 50.0, 20.0]);
-        let step = step.combine(&block([0.0; 3], [25.0, 50.0, 50.0]), Boolean::Union);
+        let step = step.combine(&[&block([0.0; 3], [25.0, 50.0, 50.0])], Boolean::Union);
         let step = step.expect("they overlap");
         for (shape, volume, faces) in [
             // The slot filled from one side, and then some.
@@ -420,7 +421,7 @@ mod tests {
         }
 
         let drill = Shape::cylinder(DVec3::new(10.0, 10.0, 5.0), DVec3::Z * 30.0, 4.0, GREY);
-        let drilled = cube(20.0).combine(&drill.expect("a good drill"), Boolean::Subtract);
+        let drilled = cube(20.0).combine(&[&drill.expect("a good drill")], Boolean::Subtract);
         let [hole] = meshed(&drilled.expect("a hole")).rounds[..] else {
             panic!("the hole is round");
         };
@@ -436,6 +437,71 @@ mod tests {
             meshed(&rounded).rounds.is_empty(),
             "only a quarter of the way"
         );
+    }
+
+    #[test]
+    fn where_bodies_are_shown_to_touch_is_where_they_can_be_joined() {
+        let block = |min: [f64; 3], size: [f64; 3]| {
+            Shape::cuboid(min.into(), size.into(), GREY).expect("a good box")
+        };
+        let rod = |base: [f64; 3], along: DVec3| {
+            Shape::cylinder(base.into(), along, 8.0, GREY).expect("a good rod")
+        };
+        let flat = block([0.1; 3], [100.0, 40.0, 10.0]);
+        let size = [50.0, 40.0, 10.0];
+        let bracket = block([0.1; 3], [10.0, 40.0, 60.0]);
+        let bracket = bracket.combine(&[&flat], Boolean::Union).expect("an L");
+        // What each is put against, how far apart they are if anything is shown, and how far out.
+        for (body, other, apart, out) in [
+            (&flat, block([0.1, 0.1, 10.1], size), Some(0.0), Some(0.0)),
+            (&flat, block([0.1, 1.1, 10.1], size), Some(0.0), Some(1.0)),
+            (&flat, block([20.0, 20.0, 10.1], size), Some(0.0), None),
+            (&flat, block([100.1, 0.1, 10.1], size), None, None),
+            (&flat, block([100.101, 0.1, 0.1], size), Some(0.001), None),
+            (&flat, block([102.1, 0.1, 0.1], size), Some(2.0), None),
+            (&flat, block([150.0, 0.1, 0.1], size), None, None),
+            (
+                &flat,
+                rod([50.0, 20.0, 10.1], DVec3::Z * 30.0),
+                Some(0.0),
+                None,
+            ),
+            (&flat, rod([30.0, 20.0, 18.1], DVec3::X * 40.0), None, None),
+            (&flat, rod([50.0, 48.1, -5.0], DVec3::Z * 40.0), None, None),
+            // Tight in the corner, where the side against the wall is not one that lines up.
+            (
+                &bracket,
+                block([10.1, 10.0, 10.1], [9.0; 3]),
+                Some(0.0),
+                None,
+            ),
+        ] {
+            let meshes = [body, &other].map(meshed);
+            let [one, two] = meshes.each_ref().map(|mesh| {
+                let contact = FloorContact::of(mesh).expect("not empty");
+                (mesh, contact)
+            });
+            let joins = joins::between((one.0, &one.1), (two.0, &two.1));
+            let found = joins.iter().map(|join| join.apart).reduce(f64::min);
+            assert_eq!(
+                found.is_some(),
+                apart.is_some(),
+                "{apart:?} {out:?} {found:?}"
+            );
+            let same = |a: Option<f64>, b: Option<f64>| match a.zip(b) {
+                Some((a, b)) => (a - b).abs() < 1e-9,
+                None => a == b,
+            };
+            assert!(same(found, apart), "{found:?} {apart:?}");
+            let furthest = joins::alignment(&joins).map(|alignment| match alignment {
+                Alignment::Out(out) => out,
+                Alignment::Full | Alignment::Partial => 0.0,
+            });
+            assert!(same(furthest, out), "{furthest:?} {out:?}");
+            let fit = Shape::fit(&[body, &other]).expect("good shapes");
+            let is_touching = joins.iter().any(Join::is_touching);
+            assert_eq!(is_touching, fit == Fit::Touching, "{fit:?}");
+        }
     }
 
     #[test]

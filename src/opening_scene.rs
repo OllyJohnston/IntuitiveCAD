@@ -38,7 +38,7 @@ pub fn commands() -> Vec<KernelCommand> {
         },
         KernelCommand::BooleanOp {
             body: JOINED,
-            tool: UPRIGHT,
+            tools: vec![UPRIGHT],
             operation: Boolean::Union,
         },
         block(2, 60.0, -70.0, 0.02),

@@ -1,8 +1,14 @@
 //! The menu that opens where a body is right-clicked.
 
-use egui::{Button, Id, LayerId, Popup, PopupCloseBehavior, PopupKind, Pos2, RichText, Ui};
+use egui::{
+    Button, Id, LayerId, Popup, PopupCloseBehavior, PopupKind, Pos2, RichText, TextWrapMode, Ui,
+};
 
 use super::length_box::pad_rows;
+use super::merge_strip;
+use crate::kernel::protocol::Fit;
+use crate::merger::Verdict;
+use crate::units::LengthUnit;
 use crate::viewport::floor_contact::Standing;
 
 const WIDTH: f32 = 170.0;
@@ -16,6 +22,19 @@ pub enum Choice {
     ChangeSize,
     Move,
     Delete,
+    /// Make one body of all those selected.
+    Merge,
+    ClearSelection,
+}
+
+/// What is selected as the menu opens.
+#[derive(Clone, Copy, Debug)]
+pub enum Target<'a> {
+    Part,
+    /// All of a body, which stands on the floor like this.
+    Whole(Standing),
+    /// So many bodies together.
+    Several(usize, &'a Verdict),
 }
 
 #[derive(Debug, Default)]
@@ -43,21 +62,27 @@ impl BodyMenu {
         }
     }
 
-    /// Draws the menu if it is open, and returns what was chosen from it. `whole` says how the
-    /// body stands on the floor, if all of it is selected already.
-    pub fn show(&self, ctx: &egui::Context, whole: Option<Standing>) -> Option<Choice> {
+    /// Draws the menu if it is open, and returns what was chosen from it.
+    pub fn show(
+        &self,
+        ctx: &egui::Context,
+        target: Target<'_>,
+        unit: LengthUnit,
+    ) -> Option<Choice> {
         let shown = Popup::new(Self::id(), ctx.clone(), self.at, LayerId::background())
             .kind(PopupKind::Menu)
             .open_memory(None)
             .close_behavior(PopupCloseBehavior::CloseOnClick)
             .width(WIDTH)
-            .show(|ui| rows(ui, whole, self.face));
+            .show(|ui| rows(ui, target, self.face, unit));
         shown.and_then(|shown| shown.inner)
     }
 }
 
-fn rows(ui: &mut Ui, whole: Option<Standing>, face: Option<u32>) -> Option<Choice> {
+fn rows(ui: &mut Ui, target: Target<'_>, face: Option<u32>, unit: LengthUnit) -> Option<Choice> {
     pad_rows(ui);
+    // Rather a wider menu than a row on two lines.
+    ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
     let mut chosen = None;
     let mut row = |choice: Option<Choice>, name: &str, aside: &str| {
         let row = Button::selectable(false, name).right_text(RichText::new(aside).weak());
@@ -67,17 +92,29 @@ fn rows(ui: &mut Ui, whole: Option<Standing>, face: Option<u32>) -> Option<Choic
             ui.close();
         }
     };
-    if let Some(standing) = whole {
-        if let Some(face) = face {
-            row(Some(Choice::SelectFace(face)), "Single face", "");
+    match target {
+        Target::Part => row(Some(Choice::SelectWhole), "Select whole object", ""),
+        Target::Whole(standing) => {
+            if let Some(face) = face {
+                row(Some(Choice::SelectFace(face)), "Single face", "");
+            }
+            if standing == Standing::Touching {
+                row(None, "Snap to floor", "On the floor");
+            } else {
+                row(Some(Choice::SnapToFloor), "Snap to floor", "");
+            }
         }
-        if standing == Standing::Touching {
-            row(None, "Snap to floor", "On the floor");
-        } else {
-            row(Some(Choice::SnapToFloor), "Snap to floor", "");
+        Target::Several(count, verdict) => {
+            let merge = verdict.can_merge().then_some(Choice::Merge);
+            let reason = match verdict {
+                Verdict::Fits(Fit::Apart(gap)) => merge_strip::describe(Fit::Apart(*gap), unit),
+                Verdict::Fits(Fit::Grazing) => "Only a line or point".to_owned(),
+                _ => String::new(),
+            };
+            row(merge, &format!("Merge {count} objects"), &reason);
+            row(Some(Choice::ClearSelection), "Clear selection", "Esc");
+            return chosen;
         }
-    } else {
-        row(Some(Choice::SelectWhole), "Select whole object", "");
     }
     row(Some(Choice::Move), "Move", "");
     row(Some(Choice::ChangeSize), "Change size", "");
@@ -92,12 +129,13 @@ mod tests {
     use super::*;
     use crate::ui::test_support::Screen;
 
+    const UNIT: LengthUnit = LengthUnit::Millimetre;
     const AT: Pos2 = pos2(300.0, 200.0);
 
     struct Rig {
         screen: Screen,
         menu: BodyMenu,
-        whole: Option<Standing>,
+        target: Target<'static>,
         chosen: Vec<Choice>,
     }
 
@@ -106,7 +144,7 @@ mod tests {
             let mut rig = Self {
                 screen: Screen::new(vec2(640.0, 400.0)),
                 menu: BodyMenu::default(),
-                whole: None,
+                target: Target::Part,
                 chosen: Vec::new(),
             };
             rig.settle();
@@ -117,7 +155,7 @@ mod tests {
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
-                self.chosen.extend(self.menu.show(ctx, self.whole));
+                self.chosen.extend(self.menu.show(ctx, self.target, UNIT));
             });
         }
 
@@ -146,7 +184,7 @@ mod tests {
     fn a_body_that_is_selected_whole_can_be_let_go_of_but_for_one_face() {
         let mut rig = Rig::opened_at(AT);
         assert!(!rig.screen.shows("Single face"), "that is what is selected");
-        rig.whole = Some(Standing::Touching);
+        rig.target = Target::Whole(Standing::Touching);
         rig.settle();
         rig.with(|screen, ui| screen.click("Single face", 0, ui));
         assert_eq!(rig.chosen, [Choice::SelectFace(3)]);
@@ -161,16 +199,59 @@ mod tests {
         assert!(!rig.screen.shows("Snap to floor"));
         for standing in [Standing::Above(0.02), Standing::Below(7.0)] {
             let mut rig = Rig::opened_at(AT);
-            rig.whole = Some(standing);
+            rig.target = Target::Whole(standing);
             rig.settle();
             rig.with(|screen, ui| screen.click("Snap to floor", 0, ui));
             assert_eq!(rig.chosen, [Choice::SnapToFloor]);
         }
-        rig.whole = Some(Standing::Touching);
+        rig.target = Target::Whole(Standing::Touching);
         rig.settle();
         assert!(rig.screen.shows("On the floor"));
         rig.with(|screen, ui| screen.click("Snap to floor", 0, ui));
         assert_eq!(rig.chosen, [], "it is there already");
+    }
+
+    #[test]
+    fn several_bodies_can_only_be_merged_or_let_go_of() {
+        const TOUCHING: Verdict = Verdict::Fits(Fit::Touching);
+        for (words, choice) in [
+            ("Merge 3 objects", Choice::Merge),
+            ("Clear selection", Choice::ClearSelection),
+        ] {
+            let mut rig = Rig::opened_at(AT);
+            rig.target = Target::Several(3, &TOUCHING);
+            rig.settle();
+            for other in ["Move", "Change size", "Delete object", "Single face"] {
+                assert!(!rig.screen.shows(other), "{other}");
+            }
+            rig.with(|screen, ui| screen.click(words, 0, ui));
+            assert_eq!(rig.chosen, [choice]);
+        }
+    }
+
+    #[test]
+    fn bodies_that_do_not_touch_cannot_be_merged_and_the_menu_says_why() {
+        const APART: Verdict = Verdict::Fits(Fit::Apart(1234.56));
+        const GRAZING: Verdict = Verdict::Fits(Fit::Grazing);
+        const WAITING: Verdict = Verdict::Waiting;
+        for (verdict, reason) in [
+            (&APART, "Gap 1234.56 mm"),
+            (&GRAZING, "Only a line or point"),
+            (&WAITING, "Clear selection"),
+        ] {
+            let mut rig = Rig::opened_at(AT);
+            rig.target = Target::Several(12, verdict);
+            rig.settle();
+            assert!(rig.screen.shows(reason), "{:?}", rig.screen.words);
+            let merge = rig.screen.space_of("Merge 12 objects", 0);
+            assert!(
+                !merge.intersects(rig.screen.space_of(reason, 0)),
+                "{reason}"
+            );
+            assert!(merge.height() < 20.0, "on more than one line: {merge}");
+            rig.with(|screen, ui| screen.click("Merge 12 objects", 0, ui));
+            assert_eq!(rig.chosen, []);
+        }
     }
 
     #[test]
@@ -212,7 +293,7 @@ mod tests {
     fn a_body_that_is_selected_whole_is_not_offered_that_again() {
         let mut rig = Rig::opened_at(AT);
         assert!(rig.screen.shows("Select whole object"));
-        rig.whole = Some(Standing::Touching);
+        rig.target = Target::Whole(Standing::Touching);
         rig.settle();
         assert!(!rig.screen.shows("Select whole object") && rig.screen.shows("Move"));
     }

@@ -39,7 +39,7 @@ pub type Made = Result<Option<Rc<Body>>, Trouble>;
 /// The bodies that an edit is worked out from, where they are there.
 pub fn inputs(command: &KernelCommand, bodies: &Bodies) -> Vec<Option<Rc<Body>>> {
     let own = command.body().into_iter();
-    let used = own.chain(command.tool());
+    let used = own.chain(command.tools().iter().copied());
     used.map(|body| bodies.get(&body).cloned()).collect()
 }
 
@@ -90,9 +90,12 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
         } => shape(body)?.fillet(edges, *radius),
         KernelCommand::BooleanOp {
             body,
-            tool,
+            tools,
             operation,
-        } => shape(body)?.combine(shape(tool)?, *operation),
+        } => {
+            let tools: Result<Vec<_>, _> = tools.iter().map(shape).collect();
+            shape(body)?.combine(&tools?, *operation)
+        }
         KernelCommand::DeleteBody { body } => {
             there(body)?;
             return Ok(None);
@@ -101,6 +104,7 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }
+        | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => unreachable!("not an edit"),
     };
@@ -109,8 +113,8 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
 
 /// Puts what an edit made among the other bodies.
 pub fn apply(command: &KernelCommand, made: Option<Rc<Body>>, bodies: &mut Bodies) {
-    if let Some(tool) = command.tool() {
-        bodies.remove(&tool);
+    for tool in command.tools() {
+        bodies.remove(tool);
     }
     let Some(body) = command.body() else {
         return;
@@ -184,7 +188,7 @@ mod tests {
             ),
             KernelCommand::BooleanOp {
                 body: BODY,
-                tool: TOOL,
+                tools: vec![TOOL],
                 operation: Boolean::Union,
             },
         ];

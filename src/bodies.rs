@@ -112,9 +112,7 @@ impl<G> Bodies<G> {
                 contact,
                 consumed,
             } => {
-                if let Some(used_up) = consumed {
-                    self.remove(used_up);
-                }
+                consumed.into_iter().for_each(|body| self.remove(body));
                 self.insert(body, *mesh, contact, upload);
             }
             KernelResult::Rebuilt { updated, removed } => {
@@ -130,6 +128,7 @@ impl<G> Bodies<G> {
             }
             KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
             KernelResult::BodyDeleted { body } => self.remove(body),
+            KernelResult::FitChecked { .. } => {}
             KernelResult::KernelError {
                 command, message, ..
             } => {
@@ -184,7 +183,7 @@ mod tests {
             body: BodyId(body),
             contact: FloorContact::of(&mesh).expect("not empty"),
             mesh: mesh.into(),
-            consumed: consumed.map(BodyId),
+            consumed: consumed.map(BodyId).into_iter().collect(),
         }
     }
 

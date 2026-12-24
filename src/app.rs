@@ -18,15 +18,17 @@ use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{Answer, BodyId, KernelCommand, Past};
 use crate::kernel::worker::Kernel;
+use crate::merger::Merger;
 use crate::mover::{Carried, Grip, Mover};
 use crate::opening_scene;
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::ui;
-use crate::ui::body_menu::{BodyMenu, Choice};
+use crate::ui::body_menu::{BodyMenu, Choice, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::floor_tags::Space;
+use crate::ui::join_marks::JoinMarks;
 use crate::ui::marker::Marker;
 use crate::ui::move_strip::Place;
 use crate::ui::painter::EguiPainter;
@@ -34,8 +36,8 @@ use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    edge_numbers, floor_tags, history_list, move_arrows, move_strip, shape_strip, size_handles,
-    stats_readout, toolbar,
+    edge_numbers, floor_tags, history_list, merge_strip, move_arrows, move_strip, shape_strip,
+    size_handles, stats_readout, toolbar,
 };
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
@@ -44,7 +46,8 @@ use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_squares};
-use crate::viewport::handles::{self, SizeHandle, handle_under, size_handle_under};
+use crate::viewport::handles::{self, Handle, SizeHandle, handle_under, size_handle_under};
+use crate::viewport::joins::{self, Join};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::{Click, Navigator, Over};
 use crate::viewport::picking::{Aim, Part, Ray, body_under, edge_near, part_under, surface_under};
@@ -208,6 +211,7 @@ struct Session {
     preview: Option<Preview>,
     selection: Selection,
     mover: Mover,
+    merger: Merger,
     /// What the kernel last said of the history.
     past: Past,
     menu: BodyMenu,
@@ -275,6 +279,7 @@ impl Session {
             preview: None,
             selection: Selection::default(),
             mover: Mover::default(),
+            merger: Merger::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
             enter_sizes: false,
@@ -320,6 +325,7 @@ impl Session {
                 None => {}
             }
             self.mover.hear(&result);
+            self.merger.hear(&result);
             let bodies = result.bodies();
             let device = &self.gpu.device;
             self.bodies
@@ -411,17 +417,18 @@ impl Session {
         else {
             return None;
         };
-        // With Shift, the left button pans.
-        if self.navigator.modifiers().shift_key() {
+        // With Shift, the left button pans. With Ctrl, it adds to what is selected.
+        let modifiers = self.navigator.modifiers();
+        if modifiers.shift_key() || modifiers.control_key() {
             return None;
         }
         let (camera, viewport) = (self.navigator.camera(), self.viewport());
         let cursor = self.navigator.cursor();
-        let (body, index) = self.movable()?;
+        let Edited { body, index, .. } = self.edited()?;
         let ray = camera.ray(cursor, viewport);
         let (near, grip) = match self.handle_at(cursor) {
             Some((grip, near)) => (near, grip),
-            None if self.is_on_movable(cursor) => {
+            None if self.is_on_sliding(cursor) => {
                 let near = surface_under(ray, slice::from_ref(&self.bodies.meshes()[index]))?;
                 let plane = self.tools.locked_plane;
                 (near, Grip::Body(plane.unwrap_or(visible_plane(camera))))
@@ -436,36 +443,29 @@ impl Session {
         })
     }
 
-    /// The body that is selected as a whole, and its place among the others.
-    fn movable(&self) -> Option<(BodyId, usize)> {
-        let body = self
-            .selection
-            .body()
-            .filter(|_| self.tools.shape.is_none())?;
-        Some((body, self.bodies.index_of(body)?))
+    fn edited(&self) -> Option<Edited> {
+        Edited::find(&self.selection, &self.tools, &self.bodies)
     }
 
-    /// Whether the pointer is on the body to be moved, and dragging would move it.
-    fn is_on_movable(&self, cursor: DVec2) -> bool {
+    /// Whether the pointer is on the body being moved, so that dragging there moves it.
+    fn is_on_sliding(&self, cursor: DVec2) -> bool {
         let under = || {
             let ray = self.navigator.camera().ray(cursor, self.viewport());
             body_under(ray, self.bodies.meshes())
         };
-        // Beside a square, it would be too easy to move the body by mistake.
-        self.tools.is_selecting()
-            && self.selection.edit() != Some(Edit::Size)
+        self.selection.slides().is_some()
             && self
-                .movable()
-                .is_some_and(|(_, index)| under() == Some(index))
+                .edited()
+                .is_some_and(|edited| under() == Some(edited.index))
     }
 
     /// The arrow, square or ring there to drag the selected body by, and where that is on it.
     fn handle_at(&self, cursor: DVec2) -> Option<(Grip, DVec3)> {
-        let (_, index) = self.movable()?;
+        let Edited { index, edit, .. } = self.edited()?;
         let (camera, viewport) = (self.navigator.camera(), self.viewport());
         let scale = self.window.scale_factor();
         let sizes = sizes_of(&self.bodies, index);
-        match self.selection.edit()? {
+        match edit {
             Edit::Move => {
                 let arrows = handles::handles(camera, viewport, sizes.bounds, scale);
                 let arrow = handle_under(&arrows, cursor, scale)?;
@@ -585,7 +585,7 @@ impl Session {
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
             .and_then(|cursor| self.handle_at(cursor))
             .map(|(grip, _)| grip);
-        let is_on_movable = cursor.is_some_and(|cursor| self.is_on_movable(cursor));
+        let is_on_sliding = cursor.is_some_and(|cursor| self.is_on_sliding(cursor));
         // Whatever a body is dragged by is in front of what is behind it.
         let cursor = cursor.filter(|_| hovered.is_none());
         let mut output = ctx.run_pass(input, |ctx| {
@@ -635,15 +635,14 @@ impl Session {
                 self.tools.show_history = false;
             }
             if escape_is_free && ui::take_escape(ctx) {
-                if self.selection.get().is_none() {
+                if self.selection.all().is_empty() {
                     self.tools.select = false;
                 } else if !self.selection.end_edit() {
                     self.selection.clear();
                 }
             }
-            let selected = self.selection.body().filter(|_| self.tools.shape.is_none());
-            let moving = selected.and_then(|body| Some((body, self.bodies.index_of(body)?)));
-            if let Some((body, index)) = moving {
+            let edited = Edited::find(&self.selection, &self.tools, &self.bodies);
+            if let Some(Edited { body, index, edit }) = edited {
                 let sizes = sizes_of(&self.bodies, index);
                 let change = self.mover.carried().and_then(|carried| carried.change);
                 let place = Place {
@@ -660,7 +659,7 @@ impl Session {
                 };
                 let failure = self.mover.failure(body);
                 let enter = &mut self.enter_sizes;
-                let (space, change) = move_strip::show(ctx, bar, place, unit, failure, enter);
+                let (space, change) = move_strip::show(ctx, bar, edit, place, unit, failure, enter);
                 strip = space;
                 let command = change.and_then(|change| self.mover.ask(body, change, &sizes, unit));
                 if let Some(command) = command {
@@ -668,14 +667,36 @@ impl Session {
                     show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
                 }
             } else {
-                self.mover.forget_failure();
                 self.enter_sizes = false;
+                // Such as of putting it on the floor, for which there is nothing to type.
+                let body = self.selection.body().filter(|_| self.tools.shape.is_none());
+                if let Some(reason) = body.and_then(|body| self.mover.failure(body)) {
+                    strip = move_strip::show_failure(ctx, bar, reason);
+                } else {
+                    self.mover.forget_failure();
+                }
             }
-            if self.selection.get().is_some() {
-                let whole = self.selection.body();
-                let whole = whole.and_then(|body| self.bodies.index_of(body));
-                let standing = whole.map(|index| self.bodies.contacts()[index].standing);
-                chosen = self.menu.show(ctx, standing);
+            let several = self.selection.several();
+            if let Some(check) = self.merger.follow(several.as_deref()) {
+                self.kernel.send(check);
+            }
+            let verdict = self.merger.verdict();
+            let mut joins = joins_among(&self.bodies, several.as_deref().unwrap_or_default());
+            if let Some(several) = several.as_ref().filter(|_| self.tools.shape.is_none()) {
+                let (space, merge) =
+                    merge_strip::show(ctx, bar, several.len(), verdict, &joins, unit);
+                strip = space;
+                chosen = merge.then_some(Choice::Merge);
+            }
+            let whole = self.selection.body();
+            let whole = whole.and_then(|body| self.bodies.index_of(body));
+            let target = match (several, whole) {
+                (Some(several), _) => Some(Target::Several(several.len(), verdict)),
+                (None, Some(index)) => Some(Target::Whole(self.bodies.contacts()[index].standing)),
+                (None, None) => self.selection.get().map(|_| Target::Part),
+            };
+            if let Some(target) = target {
+                chosen = chosen.or(self.menu.show(ctx, target, unit));
             }
             delete = ui::is_pressed(ctx, egui::Key::Delete);
 
@@ -699,6 +720,12 @@ impl Session {
             let placed = placed.or(self.shapes.awaited());
             if self.preview.as_ref().map(|preview| preview.placed) != placed {
                 self.preview = placed.and_then(|placed| Preview::new(&self.gpu.device, placed));
+            }
+            if let Some(preview) = &self.preview {
+                joins = joins_of((&preview.mesh, &preview.contact), None, &self.bodies);
+            } else if let Some(Edited { index, .. }) = edited {
+                let body = (&self.bodies.meshes()[index], &self.bodies.contacts()[index]);
+                joins = joins_of(body, Some(index), &self.bodies);
             }
             let status = ViewStatus {
                 orientation: camera.orientation(),
@@ -728,14 +755,24 @@ impl Session {
             let sized = focus.filter(|_| self.tools.show_sizes);
             let seen = Seen { camera, viewport };
             let carried = self.mover.carried().filter(|_| is_carrying);
-            let pulls = moving.map_or_else(Vec::new, |(_, index)| {
+            let pulls = edited.map_or_else(Vec::new, |Edited { index, edit, .. }| {
                 let sizes = sizes_of(&self.bodies, index);
-                pulls_shown(seen, &sizes, self.selection.edit(), carried, ctx)
+                pulls_shown(seen, &sizes, edit, carried, ctx)
             });
-            let space = Space {
+            let mut space = Space {
                 room,
                 taken: size_handles::spaces(&pulls, ctx.pixels_per_point()),
             };
+            let marks = {
+                let arrows = edited.map_or_else(Vec::new, |Edited { index, edit, .. }| {
+                    arrows_shown(seen, &sizes_of(&self.bodies, index), edit, ctx)
+                });
+                let arrows = move_arrows::spaces(&arrows, ctx.pixels_per_point());
+                let taken = [space.taken.as_slice(), &arrows].concat();
+                let space = Space { room, taken };
+                JoinMarks::place(ctx, camera, viewport, &joins, unit, &space)
+            };
+            space.taken.extend(marks.taken());
             let mut sizes = sized.map_or_else(SizeLabels::default, |body| {
                 SizeLabels::place(
                     ctx,
@@ -748,6 +785,7 @@ impl Session {
                 )
             });
             sizes.draw_lines(ctx);
+            marks.draw(ctx);
             sizes.taken.extend(list.map(|list| list.area));
             edge_numbers::show(
                 ctx,
@@ -759,9 +797,9 @@ impl Session {
                 &sizes.taken,
             );
             let mut taken = [sizes.taken.as_slice(), &space.taken].concat();
-            if let Some((_, index)) = moving {
+            if let Some(Edited { index, edit, .. }) = edited {
                 let shown = Handles {
-                    edit: self.selection.edit(),
+                    edit,
                     pulls: &pulls,
                     carried,
                     hovered,
@@ -770,7 +808,7 @@ impl Session {
                 taken.extend(show_handles(ctx, seen, bodies, index, shown, unit, room));
                 if carried.is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                } else if hovered.is_some() || is_on_movable {
+                } else if hovered.is_some() || is_on_sliding {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
@@ -818,8 +856,8 @@ impl Session {
         if let Some(body) = deleted {
             self.delete(body);
         }
-        if let Some((choice, selected)) = chosen.zip(self.selection.get()) {
-            self.choose(choice, selected.body);
+        if let Some(choice) = chosen {
+            self.choose(choice);
         }
         // Judged on the plane in use now, as choosing another must not move the view.
         self.navigator.follow_workspace(
@@ -874,7 +912,7 @@ impl Session {
             &scene_view,
             &Scene {
                 bodies: self.bodies.uploads(),
-                selected: self.selected_part(),
+                selected: &self.selected_parts(),
                 preview: self.preview.as_ref().map(|preview| &preview.upload),
                 guides: &guides,
             },
@@ -924,7 +962,10 @@ impl Session {
         let Some(on) = on.filter(|_| self.tools.shape.is_none()) else {
             return;
         };
-        if self.selection.body() != Some(on.body) {
+        let selected = self.selection.all();
+        let is_selected =
+            |selected: &Selected| selected.part == Part::Whole && selected.body == on.body;
+        if !selected.iter().any(is_selected) {
             self.selection.select(on);
         }
         let [x, y] = click.cursor.as_vec2().to_array();
@@ -935,25 +976,34 @@ impl Session {
         self.menu.open(ctx, at, face.map(|(_, face)| face));
     }
 
-    fn choose(&mut self, choice: Choice, body: BodyId) {
-        match choice {
-            Choice::SelectWhole => self.selection.select_body(body),
-            Choice::SelectFace(face) => {
+    fn choose(&mut self, choice: Choice) {
+        let only = self.selection.get().map(|selected| selected.body);
+        match (choice, only) {
+            (Choice::Merge, _) => {
+                if let Some(merge) = self.merger.merge() {
+                    self.kernel.send(merge);
+                }
+            }
+            (Choice::ClearSelection, _) => self.selection.clear(),
+            // The rest is for one body alone.
+            (_, None) => {}
+            (Choice::SelectWhole, Some(body)) => self.selection.select_body(body),
+            (Choice::SelectFace(face), Some(body)) => {
                 let part = Part::Face(face);
                 self.selection.select(Selected { body, part });
                 // It would only pick the whole object again.
                 self.tools.select = false;
             }
-            Choice::SnapToFloor => self.snap_to_floor(body),
-            Choice::ChangeSize => {
+            (Choice::SnapToFloor, Some(body)) => self.snap_to_floor(body),
+            (Choice::ChangeSize, Some(body)) => {
                 self.selection.start_edit(body, Edit::Size);
                 self.enter_sizes = true;
             }
-            Choice::Move => {
+            (Choice::Move, Some(body)) => {
                 self.selection.start_edit(body, Edit::Move);
                 self.tools.select = true;
             }
-            Choice::Delete => self.delete(body),
+            (Choice::Delete, Some(body)) => self.delete(body),
         }
         self.window.request_redraw();
     }
@@ -993,10 +1043,11 @@ impl Session {
         }
     }
 
-    /// The place of the body selected among all the others, and which part of it.
-    fn selected_part(&self) -> Option<(usize, Part)> {
-        let Selected { body, part } = self.selection.get()?;
-        Some((self.bodies.index_of(body)?, part))
+    /// The place of each body selected among all the others, and which part of it.
+    fn selected_parts(&self) -> Vec<(usize, Part)> {
+        let selected = self.selection.all().iter();
+        let place = |on: &Selected| Some((self.bodies.index_of(on.body)?, on.part));
+        selected.filter_map(place).collect()
     }
 
     /// Lights up the edges that are selected, about to be, or of a shape not yet in place, and those
@@ -1021,8 +1072,8 @@ impl Session {
         });
         let listed = listed.and_then(|body| self.bodies.index_of(body));
         let listed = listed.map(|body| (body, Part::Whole));
-        let lit = [pointed_at, listed, self.selected_part()];
-        let lit = lit.into_iter().flatten();
+        let lit = [pointed_at, listed].into_iter().flatten();
+        let lit = lit.chain(self.selected_parts());
         let lit = lit.flat_map(|(body, part)| meshes[body].pieces_of(part));
         let preview = self.preview.iter();
         let preview = preview.flat_map(|preview| preview.mesh.pieces_of(Part::Whole));
@@ -1092,6 +1143,51 @@ fn sizes_of(bodies: &Bodies<GpuMesh>, index: usize) -> Sizes {
     Sizes::of(&bodies.meshes()[index], &bodies.contacts()[index])
 }
 
+/// Where any of these bodies meet each other.
+fn joins_among(bodies: &Bodies<GpuMesh>, among: &[BodyId]) -> Vec<Join> {
+    let places = among.iter().filter_map(|&body| bodies.index_of(body));
+    let shown: Vec<_> = places
+        .map(|index| (&bodies.meshes()[index], &bodies.contacts()[index]))
+        .collect();
+    let pairs = shown.iter().enumerate().flat_map(|(index, &one)| {
+        let others = shown[index + 1..].iter();
+        others.map(move |&other| (one, other))
+    });
+    pairs
+        .flat_map(|(one, other)| joins::between(one, other))
+        .collect()
+}
+
+/// Where a body meets any of the others. It is the one at index `own`, unless it is new.
+fn joins_of(
+    body: (&Mesh, &FloorContact),
+    own: Option<usize>,
+    bodies: &Bodies<GpuMesh>,
+) -> Vec<Join> {
+    let others = bodies.meshes().iter().zip(bodies.contacts()).enumerate();
+    others
+        .filter(|(index, _)| Some(*index) != own)
+        .flat_map(|(_, other)| joins::between(body, other))
+        .collect()
+}
+
+/// The body being moved or resized, and its place among the others.
+#[derive(Clone, Copy)]
+struct Edited {
+    body: BodyId,
+    index: usize,
+    edit: Edit,
+}
+
+impl Edited {
+    /// None while a shape is being added, which comes first.
+    fn find(selection: &Selection, tools: &Tools, bodies: &Bodies<GpuMesh>) -> Option<Self> {
+        let (body, edit) = selection.edited().filter(|_| tools.shape.is_none())?;
+        let index = bodies.index_of(body)?;
+        Some(Self { body, index, edit })
+    }
+}
+
 /// How the scene is looked at, with the size of the window in pixels.
 #[derive(Clone, Copy)]
 struct Seen<'a> {
@@ -1102,10 +1198,28 @@ struct Seen<'a> {
 /// What a selected body can be dragged by, which depends on what is being done to it.
 #[derive(Clone, Copy)]
 struct Handles<'a> {
-    edit: Option<Edit>,
+    edit: Edit,
     pulls: &'a [SizeHandle],
     carried: Option<&'a Carried>,
     hovered: Option<Grip>,
+}
+
+/// The arrows to show on a body with these sizes while it is being moved.
+fn arrows_shown(
+    Seen { camera, viewport }: Seen<'_>,
+    sizes: &Sizes,
+    edit: Edit,
+    ctx: &egui::Context,
+) -> Vec<Handle> {
+    match edit {
+        Edit::Move => handles::handles(
+            camera,
+            viewport,
+            sizes.bounds,
+            ctx.pixels_per_point().into(),
+        ),
+        Edit::Size => Vec::new(),
+    }
 }
 
 /// The squares and the ring to show on a body with these sizes while it is being resized, which
@@ -1113,12 +1227,12 @@ struct Handles<'a> {
 fn pulls_shown(
     Seen { camera, viewport }: Seen<'_>,
     sizes: &Sizes,
-    edit: Option<Edit>,
+    edit: Edit,
     carried: Option<&Carried>,
     ctx: &egui::Context,
 ) -> Vec<SizeHandle> {
     match carried.map(|carried| carried.grip) {
-        None if edit == Some(Edit::Size) => {
+        None if edit == Edit::Size => {
             handles::size_handles(camera, viewport, sizes, ctx.pixels_per_point().into())
         }
         Some(Grip::Size(pull)) => {
@@ -1133,7 +1247,7 @@ fn pulls_shown(
 /// Returns the space besides the squares and the ring that labels must keep clear of.
 fn show_handles(
     ctx: &egui::Context,
-    Seen { camera, viewport }: Seen<'_>,
+    seen: Seen<'_>,
     bodies: &Bodies<GpuMesh>,
     index: usize,
     shown: Handles<'_>,
@@ -1146,22 +1260,17 @@ fn show_handles(
         carried,
         hovered,
     } = shown;
+    let Seen { camera, viewport } = seen;
     let sizes = sizes_of(bodies, index);
-    let scale = f64::from(ctx.pixels_per_point());
     // Where its position is measured from.
-    let origin = camera
-        .pixel_of(sizes.position, viewport)
-        .filter(|_| edit.is_some() || carried.is_some());
+    let origin = camera.pixel_of(sizes.position, viewport);
     let (lit_arrow, lit_pull) = match carried.map(|carried| carried.grip).or(hovered) {
         Some(Grip::Arrow(axis)) => (Some(axis), None),
         Some(Grip::Size(pull)) => (None, Some(pull)),
         Some(Grip::Body(_)) | None => (None, None),
     };
     let resized = carried.filter(|_| lit_pull.is_some());
-    let arrows = match edit {
-        Some(Edit::Move) => handles::handles(camera, viewport, sizes.bounds, scale),
-        Some(Edit::Size) | None => Vec::new(),
-    };
+    let arrows = arrows_shown(seen, &sizes, edit, ctx);
     let mut taken = move_arrows::show(ctx, &arrows, lit_arrow, origin);
     if let Some((resized, before)) = resized.zip(bodies.settled(index)) {
         size_handles::show_before(ctx, camera, viewport, before, resized);

@@ -1,7 +1,8 @@
 //! Holds every solid and how it came to be, and carries out one command at a time on them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -9,7 +10,7 @@ use std::rc::Rc;
 use cadrum::{Solid, Tessellation};
 
 use super::protocol::{BodyId, KernelCommand, KernelResult, Past, StepId, Updated};
-use super::shape::{Outcome, explain};
+use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body, Made, apply, inputs, work_out};
 use super::timeline::{Step, Timeline, Trouble};
 
@@ -79,6 +80,10 @@ impl Modeler {
                     .map_err(explain)?;
                 save(path, &file)
             }
+            KernelCommand::CheckFit { bodies } => {
+                let fit = Shape::fit(&self.shapes(&bodies)?)?;
+                Ok(KernelResult::FitChecked { bodies, fit })
+            }
             KernelCommand::StartHistory => Ok(self.rebuild(Timeline::start)),
             KernelCommand::Undo => Ok(self.rebuild(Timeline::undo)),
             KernelCommand::Redo => Ok(self.rebuild(Timeline::redo)),
@@ -95,7 +100,13 @@ impl Modeler {
         if edit.kind_made().is_some() && self.bodies.contains_key(&body) {
             return Err("There is already a body with that number.".into());
         }
-        if edit.tool() == Some(body) {
+        let consumed = edit.tools().to_vec();
+        if iter::once(&body)
+            .chain(&consumed)
+            .collect::<HashSet<_>>()
+            .len()
+            <= consumed.len()
+        {
             return Err("A body cannot be combined with itself.".into());
         }
         let from = inputs(&edit, &self.bodies);
@@ -104,7 +115,6 @@ impl Modeler {
             Trouble::Failed(reason) => reason,
         })?;
         apply(&edit, made.clone(), &mut self.bodies);
-        let consumed = edit.tool();
         let step = self.timeline.add(edit);
         let result = made.as_ref().map_or_else(
             || KernelResult::BodyDeleted { body },
@@ -158,12 +168,17 @@ impl Modeler {
     }
 
     fn solids(&self, bodies: &[BodyId]) -> Outcome<Vec<&Solid>> {
+        let shapes = self.shapes(bodies)?.into_iter();
+        Ok(shapes.map(|shape| &shape.solid).collect())
+    }
+
+    fn shapes(&self, bodies: &[BodyId]) -> Outcome<Vec<&Shape>> {
         if bodies.is_empty() {
             return Err("No bodies were chosen.".into());
         }
-        let solid = |body| self.bodies.get(body).map(|body| &body.shape.solid);
-        let solids = bodies.iter().map(|body| solid(body).ok_or(GONE.into()));
-        solids.collect()
+        let shape = |body| self.bodies.get(body).map(|body| &body.shape);
+        let shapes = bodies.iter().map(|body| shape(body).ok_or(GONE.into()));
+        shapes.collect()
     }
 }
 
@@ -198,7 +213,7 @@ mod tests {
 
     use glam::{DVec3, Vec3};
 
-    use super::super::protocol::{Boolean, RowState};
+    use super::super::protocol::{Boolean, Fit, RowState};
     use super::*;
     use crate::viewport::axes::Axis;
     use crate::viewport::changes::{End, Size};
@@ -207,6 +222,8 @@ mod tests {
 
     const BLOCK: BodyId = BodyId(1);
     const DRILL: BodyId = BodyId(2);
+    const NEXT: BodyId = BodyId(3);
+    const LAST: BodyId = BodyId(4);
 
     fn block() -> KernelCommand {
         KernelCommand::CreateBox {
@@ -230,7 +247,7 @@ mod tests {
     fn cut() -> KernelCommand {
         KernelCommand::BooleanOp {
             body: BLOCK,
-            tool: DRILL,
+            tools: vec![DRILL],
             operation: Boolean::Subtract,
         }
     }
@@ -244,7 +261,7 @@ mod tests {
         modeler
     }
 
-    fn updated(result: KernelResult) -> (BodyId, Mesh, Option<BodyId>) {
+    fn updated(result: KernelResult) -> (BodyId, Mesh, Vec<BodyId>) {
         match result {
             KernelResult::MeshUpdate {
                 body,
@@ -271,7 +288,7 @@ mod tests {
     #[test]
     fn a_new_body_comes_back_as_a_mesh() {
         let (body, mesh, consumed) = updated(Modeler::default().execute(block()));
-        assert_eq!((body, consumed), (BLOCK, None));
+        assert_eq!((body, consumed), (BLOCK, vec![]));
         assert_eq!(mesh.indices.len(), 36);
     }
 
@@ -286,8 +303,96 @@ mod tests {
     fn cutting_uses_the_tool_up() {
         let mut modeler = modeler();
         let (body, _, consumed) = updated(modeler.execute(cut()));
-        assert_eq!((body, consumed), (BLOCK, Some(DRILL)));
+        assert_eq!((body, consumed), (BLOCK, vec![DRILL]));
         assert_refused(modeler.execute(cut()));
+    }
+
+    /// The block, one beside it and one beside that.
+    fn row_of_blocks() -> Modeler {
+        let mut modeler = Modeler::default();
+        updated(modeler.execute(block()));
+        for (body, x) in [(NEXT, 20.0), (LAST, 40.0)] {
+            updated(modeler.execute(KernelCommand::CreateBox {
+                body,
+                min: DVec3::X * x,
+                size: DVec3::splat(20.0),
+                color: Vec3::ONE,
+            }));
+        }
+        modeler.execute(KernelCommand::StartHistory);
+        modeler
+    }
+
+    fn merge(tools: &[BodyId]) -> KernelCommand {
+        KernelCommand::BooleanOp {
+            body: BLOCK,
+            tools: tools.into(),
+            operation: Boolean::Union,
+        }
+    }
+
+    #[test]
+    fn several_bodies_merge_in_one_step_and_come_apart_in_one() {
+        let mut modeler = row_of_blocks();
+        let before = model(&modeler);
+        let (body, _, consumed) = updated(modeler.execute(merge(&[LAST, NEXT])));
+        assert_eq!((body, consumed), (BLOCK, vec![LAST, NEXT]));
+        assert_eq!(modeler.bodies.len(), 1);
+        assert_eq!(modeler.past().rows.len(), 1);
+        modeler.execute(KernelCommand::Undo);
+        assert_eq!(model(&modeler), before);
+        modeler.execute(KernelCommand::Redo);
+        assert_eq!(modeler.bodies.len(), 1);
+        rebuilt(switch(&mut modeler, 0, false));
+        assert_eq!(model(&modeler), before);
+    }
+
+    #[test]
+    fn a_merge_that_no_longer_touches_leaves_the_bodies_apart_and_says_so() {
+        let mut modeler = row_of_blocks();
+        for command in [
+            slide(DVec3::Y * 90.0),
+            slide(DVec3::Y * -90.0),
+            merge(&[NEXT]),
+        ] {
+            updated(modeler.execute(command));
+        }
+        rebuilt(switch(&mut modeler, 1, false));
+        assert_eq!(modeler.bodies.len(), 3);
+        let state = &modeler.past().rows[2].state;
+        assert!(matches!(state, RowState::Failed(reason) if reason.contains("touch")));
+        rebuilt(switch(&mut modeler, 1, true));
+        assert_eq!(modeler.bodies.len(), 2);
+    }
+
+    #[test]
+    fn a_body_is_not_merged_with_itself_or_with_another_twice() {
+        let mut modeler = row_of_blocks();
+        assert_refused(modeler.execute(merge(&[NEXT, BLOCK])));
+        assert_refused(modeler.execute(merge(&[NEXT, NEXT])));
+        assert_eq!(modeler.bodies.len(), 3);
+    }
+
+    #[test]
+    fn checking_whether_bodies_fit_changes_nothing() {
+        let mut modeler = row_of_blocks();
+        let mut check = |bodies: &[BodyId]| {
+            let bodies = bodies.to_vec();
+            modeler.execute(KernelCommand::CheckFit { bodies })
+        };
+        let KernelResult::FitChecked { bodies, fit } = check(&[BLOCK, LAST]) else {
+            panic!("no answer");
+        };
+        assert_eq!((bodies, fit), (vec![BLOCK, LAST], Fit::Apart(20.0)));
+        assert!(matches!(
+            check(&[BLOCK, LAST, NEXT]),
+            KernelResult::FitChecked {
+                fit: Fit::Touching,
+                ..
+            }
+        ));
+        assert_refused(check(&[BLOCK, BodyId(77)]));
+        assert!(modeler.past().rows.is_empty() && modeler.bodies.len() == 3);
     }
 
     #[test]
@@ -348,7 +453,7 @@ mod tests {
         let by = DVec3::new(-7.5, 12.25, 40.0);
         let (body, after, consumed) =
             updated(modeler.execute(KernelCommand::MoveBody { body: BLOCK, by }));
-        assert_eq!((body, consumed), (BLOCK, None));
+        assert_eq!((body, consumed), (BLOCK, vec![]));
         assert_eq!(parts(&after, by), parts(&before, DVec3::ZERO));
         assert_eq!(highest(&after), highest(&before) + 40.0);
     }
@@ -387,7 +492,7 @@ mod tests {
         let mut modeler = modeler();
         assert_refused(modeler.execute(KernelCommand::BooleanOp {
             body: BLOCK,
-            tool: BLOCK,
+            tools: vec![BLOCK],
             operation: Boolean::Union,
         }));
         assert_eq!(modeler.bodies.len(), 2);
@@ -437,7 +542,7 @@ mod tests {
             },
             KernelCommand::BooleanOp {
                 body: BLOCK,
-                tool: BodyId(77),
+                tools: vec![BodyId(77)],
                 operation: Boolean::Union,
             },
         ] {

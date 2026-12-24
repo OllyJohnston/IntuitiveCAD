@@ -22,7 +22,7 @@ pub struct Round {
 
 impl Round {
     /// Of unit length, from the first end to the second.
-    fn axis(&self) -> DVec3 {
+    pub fn axis(&self) -> DVec3 {
         (self.ends[1] - self.ends[0]).normalize()
     }
 

@@ -290,7 +290,9 @@ impl Mover {
                 self.carried
                     .take_if(|carried| updated.iter().any(|updated| updated.body == carried.body));
             }
-            KernelResult::KernelError { body: None, .. } | KernelResult::ExportComplete { .. } => {}
+            KernelResult::KernelError { body: None, .. }
+            | KernelResult::FitChecked { .. }
+            | KernelResult::ExportComplete { .. } => {}
         }
     }
 
@@ -381,7 +383,7 @@ mod tests {
             body,
             contact: FloorContact::of(&mesh).expect("not empty"),
             mesh: mesh.into(),
-            consumed: None,
+            consumed: Vec::new(),
         }
     }
 

@@ -107,8 +107,8 @@ impl View {
 /// Everything there is to draw.
 pub struct Scene<'a> {
     pub bodies: &'a [GpuMesh],
-    /// The place of a body among them, and which part of it to light up.
-    pub selected: Option<(usize, Part)>,
+    /// The places of some bodies among them, and which part of each to light up.
+    pub selected: &'a [(usize, Part)],
     /// A body not put in place yet, which is see-through.
     pub preview: Option<&'a GpuMesh>,
     pub guides: &'a Guides,
@@ -294,7 +294,7 @@ impl SceneRenderer {
 
     fn set_looks(&mut self, queue: &wgpu::Queue, scene: &Scene<'_>) {
         let mut looks = vec![Look::PLAIN; scene.bodies.len()];
-        if let Some((body, part)) = scene.selected {
+        for &(body, part) in scene.selected {
             looks[body] = Look::lit(part);
         }
         looks.push(Look::PREVIEW);
@@ -420,15 +420,15 @@ pub mod test_support {
 
     /// Draws one frame offscreen.
     pub fn render(camera: &Camera, viewport: DVec2, bodies: &[Mesh], guides: &Guides) -> Image {
-        render_scene(camera, viewport, bodies, None, None, guides)
+        render_scene(camera, viewport, bodies, &[], None, guides)
     }
 
-    /// Draws one frame offscreen, with part of a body lit up and another body not yet in place.
+    /// Draws one frame offscreen, with parts of bodies lit up and another body not yet in place.
     pub fn render_scene(
         camera: &Camera,
         viewport: DVec2,
         bodies: &[Mesh],
-        selected: Option<(usize, Part)>,
+        selected: &[(usize, Part)],
         preview: Option<&Mesh>,
         guides: &Guides,
     ) -> Image {
@@ -461,7 +461,7 @@ pub mod test_support {
             gpu.queue.submit([encoder.finish()]);
             read_pixels(&gpu, &color, size)
         };
-        let empty = draw(&[], None, None, &Guides::default())[0];
+        let empty = draw(&[], &[], None, &Guides::default())[0];
         Image {
             pixels: draw(bodies, selected, preview, guides),
             width: viewport.x as i32,
@@ -533,7 +533,7 @@ mod tests {
             &scene_view,
             &Scene {
                 bodies: &uploaded,
-                selected: None,
+                selected: &[],
                 preview: None,
                 guides: &Guides::default(),
             },
@@ -592,7 +592,14 @@ mod tests {
             bodies.clear();
         }
         let guides = Guides::default();
-        render_scene(camera, VIEWPORT, &bodies, selected, preview, &guides)
+        render_scene(
+            camera,
+            VIEWPORT,
+            &bodies,
+            selected.as_slice(),
+            preview,
+            &guides,
+        )
     }
 
     fn pixel_at(camera: &Camera, point: [f64; 3]) -> DVec2 {
@@ -640,14 +647,7 @@ mod tests {
         let camera = Camera::looking_at(DVec3::new(0.0, 60.0, 0.0), DVec3::new(0.0, 0.0, 30.0));
         let guides = Guides::default();
         let render_beam = |beam: &Mesh| {
-            render_scene(
-                &camera,
-                VIEWPORT,
-                slice::from_ref(beam),
-                None,
-                None,
-                &guides,
-            )
+            render_scene(&camera, VIEWPORT, slice::from_ref(beam), &[], None, &guides)
         };
         let bare = render_beam(&beam);
         let image = render_beam(&beam.outlined());
@@ -674,7 +674,7 @@ mod tests {
         let mut guides = Guides::default();
         guides.light(&camera, VIEWPORT, block.pieces_of(Part::Whole));
         let bodies = slice::from_ref(&block);
-        let image = render_scene(&camera, VIEWPORT, bodies, None, None, &guides);
+        let image = render_scene(&camera, VIEWPORT, bodies, &[], None, &guides);
         // Two that run away from the camera, one either way, from their near ends to their far ones.
         for far in [[0.0, 0.0, 20.0], [20.0, 20.0, 20.0]].map(DVec3::from) {
             let near = DVec3::new(20.0, 0.0, 20.0);
@@ -710,6 +710,17 @@ mod tests {
             let face = image.at(pixel_at(&camera, face));
             assert!(is_orange(face), "{face:?}");
         }
+    }
+
+    #[test]
+    fn several_bodies_selected_are_all_orange() {
+        let camera = front_right(110.0);
+        let bodies = [0.0, 25.0, 50.0].map(|x| block().moved(DVec3::X * x));
+        let selected = [0, 2].map(|body| (body, Part::Whole));
+        let guides = Guides::default();
+        let image = render_scene(&camera, VIEWPORT, &bodies, &selected, None, &guides);
+        let tops = [10.0, 35.0, 60.0].map(|x| image.at(pixel_at(&camera, [x, 10.0, 20.0])));
+        assert_eq!(tops.map(is_orange), [true, false, true], "{tops:?}");
     }
 
     #[test]

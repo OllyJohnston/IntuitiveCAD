@@ -77,10 +77,10 @@ pub enum KernelCommand {
         edges: Vec<u32>,
         radius: f64,
     },
-    /// Works `tool` into `body`, which uses the tool up.
+    /// Works all the `tools` into `body` at once, which uses them up.
     BooleanOp {
         body: BodyId,
-        tool: BodyId,
+        tools: Vec<BodyId>,
         operation: Boolean,
     },
     DeleteBody {
@@ -94,6 +94,10 @@ pub enum KernelCommand {
     SwitchStep {
         step: StepId,
         on: bool,
+    },
+    /// Finds out whether bodies could be joined, without changing anything.
+    CheckFit {
+        bodies: Vec<BodyId>,
     },
     ExportStep {
         bodies: Vec<BodyId>,
@@ -139,16 +143,17 @@ impl KernelCommand {
             | Self::Undo
             | Self::Redo
             | Self::SwitchStep { .. }
+            | Self::CheckFit { .. }
             | Self::ExportStep { .. }
             | Self::ExportStl { .. } => None,
         }
     }
 
-    /// The body that this uses up, if any.
-    pub fn tool(&self) -> Option<BodyId> {
+    /// The bodies that this uses up.
+    pub fn tools(&self) -> &[BodyId] {
         match self {
-            Self::BooleanOp { tool, .. } => Some(*tool),
-            _ => None,
+            Self::BooleanOp { tools, .. } => tools,
+            _ => &[],
         }
     }
 
@@ -180,6 +185,7 @@ impl KernelCommand {
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::SwitchStep { .. } => "SwitchStep",
+            Self::CheckFit { .. } => "CheckFit",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
         }
@@ -197,6 +203,17 @@ pub enum Boolean {
     Intersect,
 }
 
+/// How several bodies stand to one another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fit {
+    /// They can be joined into one.
+    Touching,
+    /// Some of them touch the rest only along a line or at a point.
+    Grazing,
+    /// The smallest gap that keeps some of them from the rest, in millimetres.
+    Apart(f64),
+}
+
 /// What came of one command.
 #[derive(Clone, Debug)]
 pub struct Answer {
@@ -212,8 +229,8 @@ pub enum KernelResult {
         mesh: Box<Mesh>,
         /// How the body stands on the floor.
         contact: FloorContact,
-        /// A body that was used up in making this one.
-        consumed: Option<BodyId>,
+        /// The bodies that were used up in making this one.
+        consumed: Vec<BodyId>,
     },
     BodyDeleted {
         body: BodyId,
@@ -223,6 +240,10 @@ pub enum KernelResult {
         /// Only the bodies that came out differently.
         updated: Vec<Updated>,
         removed: Vec<BodyId>,
+    },
+    FitChecked {
+        bodies: Vec<BodyId>,
+        fit: Fit,
     },
     ExportComplete {
         path: PathBuf,
@@ -246,7 +267,8 @@ impl KernelResult {
                 updated.chain(removed.iter().copied()).collect()
             }
             Self::KernelError { body, .. } => Vec::from_iter(*body),
-            Self::ExportComplete { .. } => Vec::new(),
+            // Nothing about them has changed.
+            Self::FitChecked { .. } | Self::ExportComplete { .. } => Vec::new(),
         }
     }
 }
@@ -282,6 +304,8 @@ pub struct Row {
     pub command: KernelCommand,
     /// What to call the body that it is about, such as "box 2".
     pub name: String,
+    /// What to call the bodies that it uses up.
+    pub tools: Vec<String>,
     pub state: RowState,
 }
 

@@ -2,6 +2,7 @@
 //!
 //! Only plain data crosses between the threads: no solid ever leaves the worker.
 
+mod distance;
 pub mod modeler;
 pub mod protocol;
 mod shape;

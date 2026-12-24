@@ -139,12 +139,14 @@ impl Timeline {
     /// What to show of all this.
     pub fn past(&self) -> Past {
         let names = self.names();
+        let name = |body: &BodyId| names.get(body).cloned().unwrap_or_default();
         let rows = self.steps.iter().skip(self.opening).map(|step| {
-            let name = step.command.body().and_then(|body| names.get(&body));
+            let body = step.command.body();
             Row {
                 step: step.id,
                 command: step.command.clone(),
-                name: name.cloned().unwrap_or_default(),
+                name: body.as_ref().map(name).unwrap_or_default(),
+                tools: step.command.tools().iter().map(name).collect(),
                 state: step.state(),
             }
         });
@@ -184,6 +186,7 @@ impl Step {
 mod tests {
     use glam::{DVec3, Vec3};
 
+    use super::super::protocol::Boolean;
     use super::*;
 
     const BLOCK: BodyId = BodyId(1);
@@ -370,6 +373,24 @@ mod tests {
         timeline.note(HashMap::new());
         timeline.redo();
         assert_eq!(states(&timeline), [InEffect, InEffect, InEffect]);
+    }
+
+    #[test]
+    fn an_edit_names_the_bodies_it_uses_up_too() {
+        let mut timeline = Timeline::default();
+        for body in 1..=3 {
+            timeline.add(block(body));
+        }
+        timeline.add(KernelCommand::BooleanOp {
+            body: BodyId(2),
+            tools: vec![BodyId(3), BLOCK],
+            operation: Boolean::Union,
+        });
+        let row = timeline.past().rows.pop().expect("a merge");
+        assert_eq!(
+            (row.name.as_str(), row.tools),
+            ("box 2", vec!["box 3".to_owned(), "box 1".to_owned()])
+        );
     }
 
     #[test]

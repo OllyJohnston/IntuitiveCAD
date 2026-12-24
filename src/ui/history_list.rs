@@ -289,19 +289,28 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         }
         KernelCommand::BooleanOp { operation, .. } => {
             let what = match operation {
-                Boolean::Union => format!("Join an object to {name}"),
-                Boolean::Subtract => format!("Cut an object out of {name}"),
-                Boolean::Intersect => format!("Keep where an object meets {name}"),
+                Boolean::Union => format!("Merge into {name}"),
+                Boolean::Subtract => format!("Cut into {name}"),
+                Boolean::Intersect => format!("Keep the overlap of {name}"),
             };
-            [what, nothing()]
+            [what, format!("with {}", listed(&row.tools))]
         }
         KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
         KernelCommand::StartHistory
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }
+        | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
+    }
+}
+
+/// Names one after another, the way that they would be said.
+fn listed(names: &[String]) -> String {
+    match names {
+        [names @ .., last] if !names.is_empty() => format!("{} and {last}", names.join(", ")),
+        _ => names.concat(),
     }
 }
 
@@ -341,6 +350,7 @@ mod tests {
             step: StepId(step),
             command,
             name: "box 1".into(),
+            tools: Vec::new(),
             state,
         }
     }
@@ -457,6 +467,23 @@ mod tests {
         // What is too little to show is left out.
         let both = slide(DVec3::new(1e-9, -3.0, 12.5));
         assert_eq!(millimetre(both), "Move box 1 | Y -3 mm, height +12.5 mm");
+        let combined = |operation, tools: &[&str]| {
+            let command = KernelCommand::BooleanOp {
+                body: BodyId(6),
+                tools: Vec::new(),
+                operation,
+            };
+            let mut row = row(0, command, RowState::InEffect);
+            row.tools = tools.iter().copied().map(str::to_owned).collect();
+            describe(&row, UNIT).join(" | ")
+        };
+        let merged = |tools: &[&str]| combined(Boolean::Union, tools);
+        assert_eq!(merged(&["box 2"]), "Merge into box 1 | with box 2");
+        let three = ["box 2", "cylinder 1", "box 3"];
+        let three = merged(&three);
+        assert_eq!(three, "Merge into box 1 | with box 2, cylinder 1 and box 3");
+        let cut = combined(Boolean::Subtract, &["cylinder 1"]);
+        assert_eq!(cut, "Cut into box 1 | with cylinder 1");
         let body = BodyId(6);
         for (size, expected) in [
             (Size::Along(Axis::X, End::Max), "Resize box 1 | Width 45 mm"),

@@ -56,6 +56,8 @@ struct Drag {
     travelled: DVec2,
     /// Whether this has gone far enough to be more than a click.
     started: bool,
+    /// Whether Ctrl was down at the start.
+    with_ctrl: bool,
 }
 
 /// The left or right button going down and up again in one place.
@@ -65,6 +67,8 @@ pub struct Click {
     pub at: Instant,
     /// In pixels from the top left of the viewport.
     pub cursor: DVec2,
+    /// Whether Ctrl was down as the button was, which often comes up only after the key.
+    pub with_ctrl: bool,
 }
 
 pub struct Navigator {
@@ -321,6 +325,7 @@ impl Navigator {
             applied_to: self.cursor,
             travelled: DVec2::ZERO,
             started: kind == DragKind::Look && self.is_flying(),
+            with_ctrl: self.modifiers.control_key(),
         });
     }
 
@@ -337,6 +342,7 @@ impl Navigator {
                 button,
                 at: Instant::now(),
                 cursor: drag.applied_to,
+                with_ctrl: drag.with_ctrl,
             });
         }
     }
@@ -1086,6 +1092,27 @@ mod tests {
         rig.button(MouseButton::Left, ElementState::Pressed, OVER_UI);
         rig.release(MouseButton::Left);
         assert_eq!(rig.navigator.take_clicks(), []);
+    }
+
+    #[test]
+    fn a_click_knows_whether_ctrl_was_held_as_it_began() {
+        let mut rig = Rig::new();
+        for (before, after) in [(false, false), (true, true), (true, false), (false, true)] {
+            let hold = |rig: &mut Rig, is_held| {
+                rig.hold(if is_held {
+                    ModifiersState::CONTROL
+                } else {
+                    ModifiersState::empty()
+                });
+            };
+            hold(&mut rig, before);
+            rig.press(MouseButton::Left);
+            hold(&mut rig, after);
+            rig.release(MouseButton::Left);
+            let clicks = rig.navigator.take_clicks();
+            let held: Vec<_> = clicks.iter().map(|click| click.with_ctrl).collect();
+            assert_eq!(held, [before]);
+        }
     }
 
     fn buttons_clicked(rig: &mut Rig) -> Vec<MouseButton> {

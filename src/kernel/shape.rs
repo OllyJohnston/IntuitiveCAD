@@ -6,7 +6,8 @@ use std::slice;
 use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind, Tessellation};
 use glam::{DVec3, Vec3};
 
-use super::protocol::Boolean;
+use super::distance::smallest_gap;
+use super::protocol::{Boolean, Fit};
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size};
 
@@ -16,6 +17,7 @@ const LENGTHS: std::ops::RangeInclusive<f64> = 1e-3..=1e7;
 /// Lengths closer together than this many millimetres are the same.
 const PRECISION: f64 = 1e-6;
 
+const NOT_TOUCHING: &str = "The objects do not touch face to face.";
 const IN_THE_WAY: &str = "Another part of the object is in the way.";
 
 /// Why an operation could not be done, in words for the user.
@@ -247,14 +249,35 @@ impl Shape {
         Ok(self.becomes(rounded))
     }
 
-    pub fn combine(&self, tool: &Self, operation: Boolean) -> Outcome<Self> {
-        let (body, tool) = (&self.solid, &tool.solid);
-        let combined = match operation {
+    /// Works all the tools in at once, so that it does not matter in what order they are.
+    pub fn combine(&self, tools: &[&Self], operation: Boolean) -> Outcome<Self> {
+        let body = cadrum::Boolean::from(&self.solid);
+        let tools = tools.iter().map(|tool| &tool.solid);
+        let combined = tools.fold(body, |body, tool| match operation {
             Boolean::Union => body + tool,
             Boolean::Subtract => body - tool,
             Boolean::Intersect => body * tool,
+        });
+        let combined = combined.build().map_err(|error| match error {
+            Error::NotOne(2..) if operation == Boolean::Union => NOT_TOUCHING.into(),
+            error => explain(error),
+        });
+        self.becomes(combined?).seamless()
+    }
+
+    /// Whether joining these would make one body, and what is between them if not.
+    pub fn fit(shapes: &[&Self]) -> Outcome<Fit> {
+        let solids = shapes.iter().map(|shape| &shape.solid);
+        let joined = solids.fold(cadrum::Boolean::default(), |joined, solid| joined + solid);
+        let pieces = joined.build_vec().map_err(explain)?;
+        let Some(gap) = smallest_gap(&pieces).map_err(explain)? else {
+            return Ok(Fit::Touching);
         };
-        self.becomes(combined.build().map_err(explain)?).seamless()
+        Ok(if gap < PRECISION {
+            Fit::Grazing
+        } else {
+            Fit::Apart(gap)
+        })
     }
 
     fn face(&self, number: u32) -> Outcome<&Face> {
@@ -520,7 +543,7 @@ mod tests {
         let slope = swept.face_towards(DVec3::new(0.0, -0.6, 0.8));
         let raised = swept.extrude(slope, 10.0).expect("room to grow");
         let joined = cube(20.0)
-            .combine(&swept, Boolean::Union)
+            .combine(&[&swept], Boolean::Union)
             .expect("they touch");
         for shape in [cube(20.0), rod(5.0, 20.0), swept, raised, joined] {
             let numbers: HashSet<_> = shape.names.faces.values().collect();
@@ -604,7 +627,7 @@ mod tests {
             DVec3::new(20.0, 60.0, 40.0),
             GREY,
         );
-        let slotted = cube(50.0).combine(&slot.expect("a good box"), Boolean::Subtract);
+        let slotted = cube(50.0).combine(&[&slot.expect("a good box")], Boolean::Subtract);
         let slotted = slotted.expect("a slot");
         let wall = slotted.solid.iter_face().find(|face| {
             let (_, normal) = face.project(face.center());
@@ -629,7 +652,7 @@ mod tests {
         for (place, radius) in [(at(15.0, 15.0), 5.0), (at(35.0, 30.0), 8.0)] {
             let drill = Shape::cylinder(place, DVec3::Z * 60.0, radius, GREY);
             let drill = drill.expect("a good cylinder");
-            plate = plate.combine(&drill, Boolean::Subtract).expect("holes");
+            plate = plate.combine(&[&drill], Boolean::Subtract).expect("holes");
         }
         let thicker = plate.extrude(plate.face_towards(DVec3::Z), 10.0);
         let thicker = thicker.expect("room to grow");
@@ -659,7 +682,7 @@ mod tests {
         let block = |min, size| Shape::cuboid(min, size, GREY).expect("a good box");
         let low = block(DVec3::new(-25.0, -25.0, 0.0), DVec3::new(50.0, 50.0, 30.0));
         let high = block(DVec3::new(-10.0, -40.0, 10.0), DVec3::new(20.0, 80.0, 40.0));
-        low.combine(&high, Boolean::Union).expect("they overlap")
+        low.combine(&[&high], Boolean::Union).expect("they overlap")
     }
 
     const JOINED: f64 = 119_000.0;
@@ -826,7 +849,7 @@ mod tests {
         let drill = drill.expect("a good cylinder");
         let (within, whole) = (PI * 16.0 * 20.0, PI * 16.0 * 30.0);
         let volume_of = |operation, expected| {
-            let made = block.combine(&drill, operation).expect("they overlap");
+            let made = block.combine(&[&drill], operation).expect("they overlap");
             assert_volume(&made, expected);
         };
         volume_of(Boolean::Subtract, 8000.0 - within);
@@ -834,10 +857,108 @@ mod tests {
         volume_of(Boolean::Union, 8000.0 + whole - within);
     }
 
+    fn board(min: [f64; 3], size: [f64; 3]) -> Shape {
+        Shape::cuboid(min.into(), size.into(), GREY).expect("a good box")
+    }
+
+    #[test]
+    fn two_boards_become_one_bracket() {
+        let flat = board([0.0; 3], [100.0, 40.0, 10.0]);
+        let upright = board([0.0, 0.0, 10.0], [10.0, 40.0, 60.0]);
+        let bracket = flat.combine(&[&upright], Boolean::Union);
+        let bracket = bracket.expect("they touch");
+        assert_volume(&bracket, 64_000.0);
+        assert_reach(&bracket, DVec3::ZERO, DVec3::new(100.0, 40.0, 70.0));
+        // Six sides of an L and its two ends, with no line where the boards met.
+        assert_eq!(bracket.solid.iter_face().count(), 8);
+        assert_eq!(bracket.solid.iter_edge().count(), 18);
+    }
+
+    #[test]
+    fn several_are_joined_whichever_of_them_touch() {
+        let block = |x| board([x, 0.0, 0.0], [20.0; 3]);
+        let [first, middle, last] = [0.0, 20.0, 40.0].map(block);
+        for tools in [[&middle, &last], [&last, &middle]] {
+            let row = first.combine(&tools, Boolean::Union);
+            let row = row.expect("the middle one holds them together");
+            assert_volume(&row, 24_000.0);
+            assert_eq!(row.solid.iter_face().count(), 6);
+        }
+        assert!(first.combine(&[&last], Boolean::Union).is_err());
+    }
+
+    #[test]
+    fn how_bodies_fit_agrees_with_whether_they_can_be_joined() {
+        let flat = board([0.0; 3], [100.0, 40.0, 10.0]);
+        let size = [50.0, 40.0, 10.0];
+        for (min, expected) in [
+            ([0.0, 0.0, 10.0], Fit::Touching),
+            ([90.0, 0.0, 5.0], Fit::Touching),
+            ([10.0, 0.0, 0.0], Fit::Touching),
+            ([100.0, 0.0, 10.0], Fit::Grazing),
+            ([100.0, 40.0, 10.0], Fit::Grazing),
+            ([102.0, 0.0, 0.0], Fit::Apart(2.0)),
+            ([100.001, 0.0, 0.0], Fit::Apart(0.001)),
+        ] {
+            let other = board(min, size);
+            let fit = Shape::fit(&[&flat, &other]).expect("good shapes");
+            match (fit, expected) {
+                (Fit::Apart(gap), Fit::Apart(expected)) => assert!((gap - expected).abs() < 1e-6),
+                _ => assert_eq!(fit, expected, "{min:?}"),
+            }
+            let joined = flat.combine(&[&other], Boolean::Union);
+            assert_eq!(joined.is_ok(), expected == Fit::Touching, "{min:?}");
+        }
+        let far = board([200.0, 0.0, 0.0], size);
+        let beside = board([100.0, 0.0, 0.0], size);
+        assert_eq!(
+            Shape::fit(&[&flat, &far, &beside]).ok(),
+            Some(Fit::Apart(50.0))
+        );
+    }
+
+    #[test]
+    fn round_bodies_that_only_touch_along_a_line_are_not_apart() {
+        let lying = |radius: f64, gap: f64| {
+            let base = DVec3::new(30.0, 20.0, 10.0 + radius + gap);
+            Shape::cylinder(base, DVec3::X * 40.0, radius, GREY).expect("a good rod")
+        };
+        let upright = |place: DVec3, radius| {
+            Shape::cylinder(place, DVec3::Z * 40.0, radius, GREY).expect("a good rod")
+        };
+        let flat = || board([0.0; 3], [100.0, 40.0, 10.0]);
+        let turned = |degrees: f64, away: f64| {
+            let (y, x) = degrees.to_radians().sin_cos();
+            DVec3::new(x, y, 0.0) * away
+        };
+        for gap in [0.0, 0.001, 0.02] {
+            let mut pairs = vec![
+                (flat(), lying(8.0, gap)),
+                (flat(), lying(19.0, gap)),
+                (flat(), upright(DVec3::new(108.0 + gap, 20.0, -5.0), 8.0)),
+            ];
+            pairs.extend([0.0, 53.13, 171.0].map(|degrees| {
+                let beside = upright(turned(degrees, 35.0 + gap) + DVec3::Z * 7.0, 15.0);
+                (upright(DVec3::ZERO, 20.0), beside)
+            }));
+            for (index, (one, other)) in pairs.iter().enumerate() {
+                let fit = Shape::fit(&[one, other]).expect("good shapes");
+                match fit {
+                    Fit::Grazing => assert_eq!(gap, 0.0, "{index}"),
+                    Fit::Apart(found) if gap > 0.0 => {
+                        assert!((found - gap).abs() < 1e-6, "{index}: {found} {gap}");
+                    }
+                    _ => panic!("{index}: {fit:?} {gap}"),
+                }
+                assert!(one.combine(&[other], Boolean::Union).is_err());
+            }
+        }
+    }
+
     #[test]
     fn boxes_joined_flush_become_one_plain_box() {
         let beside = Shape::cuboid(DVec3::X * 20.0, DVec3::splat(20.0), GREY);
-        let joined = cube(20.0).combine(&beside.expect("a good box"), Boolean::Union);
+        let joined = cube(20.0).combine(&[&beside.expect("a good box")], Boolean::Union);
         let joined = joined.expect("they touch");
         assert_volume(&joined, 16_000.0);
         assert_eq!(joined.solid.iter_edge().count(), 12);
@@ -847,15 +968,15 @@ mod tests {
     fn results_that_are_not_one_body_are_turned_down() {
         let block = cube(20.0);
         let apart = Shape::cuboid(DVec3::splat(50.0), DVec3::ONE, GREY).expect("a good box");
-        assert!(block.combine(&apart, Boolean::Union).is_err());
-        assert!(block.combine(&apart, Boolean::Intersect).is_err());
+        assert!(block.combine(&[&apart], Boolean::Union).is_err());
+        assert!(block.combine(&[&apart], Boolean::Intersect).is_err());
         let slab = Shape::cuboid(
             DVec3::new(-5.0, -5.0, 8.0),
             DVec3::new(30.0, 30.0, 4.0),
             GREY,
         );
         let slab = slab.expect("a good box");
-        assert!(block.combine(&slab, Boolean::Subtract).is_err());
+        assert!(block.combine(&[&slab], Boolean::Subtract).is_err());
     }
 
     #[test]

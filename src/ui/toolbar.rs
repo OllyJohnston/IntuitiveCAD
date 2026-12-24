@@ -33,7 +33,7 @@ const PLANE_LIST_WIDTH: f32 = 170.0;
 /// Everything that can be chosen on the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tools {
-    /// Whether clicks pick whole bodies, which can then be dragged about. This waits while a shape is
+    /// Whether clicks pick whole bodies, which can then be changed. This waits while a shape is
     /// being added.
     pub select: bool,
     pub show_history: bool,
@@ -238,7 +238,7 @@ fn select_tool(ui: &mut Ui, tools: &mut Tools) {
     let hint = Hint {
         name: "Select",
         key: Some("V"),
-        purpose: "Picks whole objects, to drag or type somewhere else.",
+        purpose: "Picks whole objects. Right-click one to move it or change its size.",
     };
     let is_on = tools.is_selecting();
     if switch(ui, Tool::Select, Icon::Pointer, is_on, &hint).clicked() {
@@ -560,6 +560,7 @@ mod tests {
             step: StepId(step),
             command,
             name: "box 1".into(),
+            tools: Vec::new(),
             state,
         };
         let body = BodyId(6);

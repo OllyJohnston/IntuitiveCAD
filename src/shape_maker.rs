@@ -5,6 +5,7 @@ use glam::{DVec3, Vec3};
 use crate::kernel::protocol::{BodyId, KernelCommand, KernelResult};
 use crate::units::LengthUnit;
 use crate::viewport::axes::WorkPlane;
+use crate::viewport::box_edges::edges_of;
 use crate::viewport::mesh::Mesh;
 use crate::workspace::Workspace;
 
@@ -128,7 +129,9 @@ impl Placed {
             Self::Box { min, size } => {
                 let [x, y] = [DVec3::X * size.x, DVec3::Y * size.y];
                 let outline = [min, min + x, min + x + y, min + y];
-                Mesh::prism(&outline, DVec3::Z * size.z, PLAIN_COLOR)
+                let mut mesh = Mesh::prism(&outline, DVec3::Z * size.z, PLAIN_COLOR);
+                mesh.edges = edges_of([min, min + size]).collect();
+                mesh
             }
             Self::Cylinder {
                 base,
