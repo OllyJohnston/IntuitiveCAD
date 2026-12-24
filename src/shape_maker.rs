@@ -1,4 +1,5 @@
-//! New boxes and cylinders: their sizes, where they go, and the wait for the kernel to make them.
+//! New boxes, cylinders and copies: their sizes, where they go, and the wait for the kernel to make
+//! them.
 
 use glam::{DVec3, Vec3};
 
@@ -142,12 +143,12 @@ impl Placed {
     }
 }
 
-/// A shape that has been asked for but is not there yet.
+/// A body that has been asked for but is not there yet.
 #[derive(Clone, Copy, Debug)]
 struct Awaited {
     body: BodyId,
-    kind: ShapeKind,
-    placed: Placed,
+    /// What is being made, unless it is a copy.
+    shape: Option<(ShapeKind, Placed)>,
 }
 
 /// What came of a shape that was asked for.
@@ -197,19 +198,35 @@ impl ShapeMaker {
 
     /// The shape being made, to show until it is there.
     pub fn awaited(&self) -> Option<Placed> {
-        self.awaited.map(|awaited| awaited.placed)
+        let (_, placed) = self.awaited?.shape?;
+        Some(placed)
     }
 
     /// Works out what to ask of the kernel to make a shape, whose sizes are kept for the next.
     pub fn make(&mut self, kind: ShapeKind, sizes: Sizes, placed: Placed) -> KernelCommand {
-        let body = self.next;
-        self.next = BodyId(body.0 + 1);
         self.resize(sizes);
-        self.awaited = Some(Awaited { body, kind, placed });
-        placed.command(body)
+        placed.command(self.expect_body(Some((kind, placed))))
     }
 
-    /// Takes note of what the kernel has done, if it is about the shape last asked for.
+    /// Numbers a body that is about to be asked for.
+    fn expect_body(&mut self, shape: Option<(ShapeKind, Placed)>) -> BodyId {
+        let body = self.next;
+        self.next = BodyId(body.0 + 1);
+        self.awaited = Some(Awaited { body, shape });
+        body
+    }
+
+    /// Works out what to ask of the kernel to make another body like one that is there, unless
+    /// there is one on its way.
+    pub fn copy(&mut self, of: BodyId, by: DVec3) -> Option<KernelCommand> {
+        if self.awaited.is_some() {
+            return None;
+        }
+        let body = self.expect_body(None);
+        Some(KernelCommand::DuplicateBody { body, of, by })
+    }
+
+    /// Takes note of what the kernel has done, if it is about the body last asked for.
     pub fn hear(&mut self, result: &KernelResult) -> Option<Outcome> {
         let awaited = self.awaited?;
         match result {
@@ -223,8 +240,9 @@ impl ShapeMaker {
                 ..
             } if *body == awaited.body => {
                 self.awaited = None;
+                let (kind, _) = awaited.shape?;
                 self.failure = Some(message.clone());
-                Some(Outcome::Failed(awaited.kind))
+                Some(Outcome::Failed(kind))
             }
             _ => None,
         }
@@ -394,6 +412,31 @@ mod tests {
         let made = maker.hear(&modeler.execute(command));
         assert_eq!(made, Some(Outcome::Made(BodyId(6))));
         assert_eq!(maker.awaited(), None);
+    }
+
+    #[test]
+    fn a_copy_is_waited_for_before_there_can_be_another() {
+        let mut maker = ShapeMaker::new(BodyId(6));
+        let mut modeler = Modeler::default();
+        let placed = Placed::new(ShapeKind::Box, SIZES, WorkPlane::XY, DVec3::ZERO, EYE);
+        let made = modeler.execute(maker.make(ShapeKind::Box, SIZES, placed));
+        maker.hear(&made);
+        for expected in [BodyId(7), BodyId(8)] {
+            let command = maker.copy(BodyId(6), DVec3::X * 50.0).expect("a copy");
+            assert_eq!(command.body(), Some(expected));
+            // It would go to the very same place, as this one is not there to be seen yet.
+            assert_eq!(maker.copy(BodyId(6), DVec3::X * 50.0), None);
+            assert_eq!(maker.awaited(), None, "there is nothing to show");
+            let made = maker.hear(&modeler.execute(command));
+            assert_eq!(made, Some(Outcome::Made(expected)));
+        }
+        let gone = maker.copy(BodyId(77), DVec3::X).expect("a copy");
+        assert_eq!(
+            maker.hear(&modeler.execute(gone)),
+            None,
+            "no tool to bring back"
+        );
+        assert!(maker.copy(BodyId(6), DVec3::X).is_some());
     }
 
     #[test]

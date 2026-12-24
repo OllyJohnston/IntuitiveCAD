@@ -105,16 +105,21 @@ pub fn owns_keyboard(ctx: &egui::Context) -> bool {
 /// Whether a key went down an odd number of times, not counting repeats from holding it, key
 /// combinations or typing.
 pub fn is_pressed(ctx: &egui::Context, wanted: Key) -> bool {
-    went_down(ctx, wanted) && !owns_keyboard(ctx)
+    went_down(ctx, wanted, Modifiers::is_none) && !owns_keyboard(ctx)
 }
 
-/// The same as [`is_pressed`], but while typing as well.
-fn went_down(ctx: &egui::Context, wanted: Key) -> bool {
+/// The same as [`is_pressed`], but together with Ctrl.
+pub fn is_pressed_with_ctrl(ctx: &egui::Context, wanted: Key) -> bool {
+    went_down(ctx, wanted, Modifiers::command_only) && !owns_keyboard(ctx)
+}
+
+/// The same as [`is_pressed`], but while typing as well, and with the modifiers asked for.
+fn went_down(ctx: &egui::Context, wanted: Key, are_right: fn(&Modifiers) -> bool) -> bool {
     let is_press = |event: &&Event| {
         matches!(
             event,
-            Event::Key { key, pressed: true, repeat: false, modifiers: Modifiers::NONE, .. }
-                if *key == wanted
+            Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                if *key == wanted && are_right(modifiers)
         )
     };
     let presses = ctx.input(|input| input.events.iter().filter(is_press).count());
@@ -360,6 +365,42 @@ mod tests {
             button: PointerButton::Primary,
             pressed,
             modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_key_with_ctrl_counts_once_and_not_while_typing() {
+        let press = |modifiers, repeat| Event::Key {
+            key: Key::D,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        // Both are set for Ctrl on Windows.
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        let ctx = egui::Context::default();
+        for (event, expected) in [
+            (press(ctrl, false), true),
+            (press(ctrl, true), false),
+            (press(Modifiers::NONE, false), false),
+            (press(ctrl | Modifiers::SHIFT, false), false),
+            (press(ctrl | Modifiers::ALT, false), false),
+        ] {
+            let mut is_pressed = [false; 2];
+            run(&ctx, vec![event.clone()], |ctx| {
+                is_pressed = [Key::D, Key::E].map(|key| is_pressed_with_ctrl(ctx, key));
+            });
+            assert_eq!(is_pressed, [expected, false], "{event:?}");
+        }
+        let mut text = String::new();
+        for events in [vec![], vec![press(ctrl, false)]] {
+            run(&ctx, events, |ctx| {
+                egui::Window::new("Rename").show(ctx, |ui| {
+                    ui.text_edit_singleline(&mut text).request_focus();
+                });
+                assert!(!is_pressed_with_ctrl(ctx, Key::D));
+            });
         }
     }
 

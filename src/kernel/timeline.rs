@@ -142,11 +142,13 @@ impl Timeline {
         let name = |body: &BodyId| names.get(body).cloned().unwrap_or_default();
         let rows = self.steps.iter().skip(self.opening).map(|step| {
             let body = step.command.body();
+            let used = step.command.tools().iter().copied();
+            let others = used.chain(step.command.copied());
             Row {
                 step: step.id,
                 command: step.command.clone(),
                 name: body.as_ref().map(name).unwrap_or_default(),
-                tools: step.command.tools().iter().map(name).collect(),
+                others: others.map(|body| name(&body)).collect(),
                 state: step.state(),
             }
         });
@@ -161,11 +163,16 @@ impl Timeline {
     /// What to call each body, counting those of each kind in the order they were made.
     fn names(&self) -> HashMap<BodyId, String> {
         let mut counts = HashMap::new();
+        let mut kinds = HashMap::new();
         let made = self.steps.iter().filter_map(|step| {
-            let kind = step.command.kind_made()?;
+            let body = step.command.body()?;
+            let of = step.command.copied();
+            let copied = of.and_then(|of| kinds.get(&of).copied());
+            let kind = step.command.kind_made().or(copied)?;
+            kinds.insert(body, kind);
             let count = counts.entry(kind).or_insert(0);
             *count += 1;
-            Some((step.command.body()?, format!("{kind} {count}")))
+            Some((body, format!("{kind} {count}")))
         });
         made.collect()
     }
@@ -378,11 +385,25 @@ mod tests {
     }
 
     #[test]
-    fn an_edit_names_the_bodies_it_uses_up_too() {
+    fn an_edit_names_the_bodies_it_copies_or_uses_up_too() {
         let mut timeline = Timeline::default();
         for body in 1..=3 {
             timeline.add(block(body));
         }
+        let copy = |body, of| KernelCommand::DuplicateBody {
+            body: BodyId(body),
+            of: BodyId(of),
+            by: DVec3::X,
+        };
+        timeline.add(copy(4, 2));
+        timeline.add(copy(5, 4));
+        let rows = timeline.past().rows.into_iter().skip(3);
+        let copies: Vec<_> = rows.map(|row| (row.name, row.others.concat())).collect();
+        let expected = [("box 4", "box 2"), ("box 5", "box 4")];
+        assert_eq!(
+            copies,
+            expected.map(|(name, of)| (name.to_owned(), of.to_owned()))
+        );
         timeline.add(KernelCommand::BooleanOp {
             body: BodyId(2),
             tools: vec![BodyId(3), BLOCK],
@@ -390,7 +411,7 @@ mod tests {
         });
         let row = timeline.past().rows.pop().expect("a merge");
         assert_eq!(
-            (row.name.as_str(), row.tools),
+            (row.name.as_str(), row.others),
             ("box 2", vec!["box 3".to_owned(), "box 1".to_owned()])
         );
     }

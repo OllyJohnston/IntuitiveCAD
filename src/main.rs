@@ -4,6 +4,7 @@
 
 mod app;
 mod bodies;
+mod copying;
 mod frame_stats;
 mod gpu;
 mod grid;

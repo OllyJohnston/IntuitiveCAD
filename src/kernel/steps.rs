@@ -45,6 +45,7 @@ pub type Made = Result<Option<Rc<Body>>, Trouble>;
 pub fn inputs(command: &KernelCommand, bodies: &Bodies) -> Vec<Option<Rc<Body>>> {
     let own = command.body().into_iter();
     let used = own.chain(command.tools().iter().copied());
+    let used = used.chain(command.copied());
     used.map(|body| bodies.get(&body).cloned()).collect()
 }
 
@@ -98,6 +99,7 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
                 None => Err(NOT_A_WEDGE.into()),
             }
         }
+        KernelCommand::DuplicateBody { of, by, .. } => shape(of)?.duplicate(*by),
         KernelCommand::MoveBody { body, by } => shape(body)?.moved_by(*by),
         KernelCommand::SnapToFloor { body } => {
             let body = there(body)?;

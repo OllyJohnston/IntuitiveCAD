@@ -97,7 +97,7 @@ impl Modeler {
     /// Carries out something new. Only what works goes down in the history.
     fn edit(&mut self, edit: KernelCommand) -> Outcome<KernelResult> {
         let body = edit.body().ok_or("There is nothing to change.")?;
-        if edit.kind_made().is_some() && self.bodies.contains_key(&body) {
+        if edit.makes_a_new_body() && self.bodies.contains_key(&body) {
             return Err("There is already a body with that number.".into());
         }
         let consumed = edit.tools().to_vec();
@@ -698,6 +698,178 @@ mod tests {
             degrees: 45.0,
         };
         assert_refused(modeler.execute(KernelCommand::SlopeBody { body: BLOCK, slope }));
+    }
+
+    fn duplicate(of: BodyId, body: BodyId, by: f64) -> KernelCommand {
+        let by = DVec3::X * by;
+        KernelCommand::DuplicateBody { body, of, by }
+    }
+
+    fn resize(body: BodyId, length: f64) -> KernelCommand {
+        KernelCommand::ResizeBody {
+            body,
+            size: Size::Along(Axis::Z, End::Max),
+            called: Axis::Z,
+            length,
+        }
+    }
+
+    fn heights(modeler: &Modeler) -> Vec<(u32, f64)> {
+        let height = |body: &Rc<Body>| body.contact.bounds[1].z - body.contact.bounds[0].z;
+        let bodies = modeler.bodies.iter();
+        let mut heights: Vec<_> = bodies
+            .map(|(id, body)| (id.0, height(body).round()))
+            .collect();
+        heights.sort_by_key(|&(id, _)| id);
+        heights
+    }
+
+    fn only_heights(modeler: &Modeler) -> Vec<f64> {
+        heights(modeler)
+            .into_iter()
+            .map(|(_, height)| height)
+            .collect()
+    }
+
+    #[test]
+    fn a_copy_follows_what_came_before_it_and_nothing_after() {
+        let mut modeler = Modeler::default();
+        for command in [
+            block(),
+            resize(BLOCK, 50.0),
+            duplicate(BLOCK, NEXT, 30.0),
+            resize(BLOCK, 70.0),
+            duplicate(NEXT, LAST, 30.0),
+            resize(NEXT, 90.0),
+        ] {
+            let (body, _, consumed) = updated(modeler.execute(command.clone()));
+            assert_eq!((Some(body), consumed), (command.body(), vec![]));
+        }
+        let after = [(BLOCK.0, 70.0), (NEXT.0, 90.0), (LAST.0, 50.0)];
+        assert_eq!(heights(&modeler), after);
+        // Without the later sizes, all of them are what the first one was.
+        for row in [3, 5] {
+            rebuilt(switch(&mut modeler, row, false));
+        }
+        assert_eq!(only_heights(&modeler), [50.0; 3]);
+        rebuilt(switch(&mut modeler, 1, false));
+        assert_eq!(only_heights(&modeler), [20.0; 3]);
+        rebuilt(switch(&mut modeler, 1, true));
+        assert_eq!(only_heights(&modeler), [50.0; 3]);
+        // The copies go with whatever they are of, but not when that is only deleted.
+        updated(modeler.execute(resize(LAST, 10.0)));
+        modeler.execute(KernelCommand::DeleteBody { body: BLOCK });
+        assert_eq!(heights(&modeler), [(NEXT.0, 50.0), (LAST.0, 10.0)]);
+        rebuilt(switch(&mut modeler, 0, false));
+        assert_eq!(heights(&modeler), []);
+        assert_eq!(modeler.past().rows[2].state, RowState::Resting);
+    }
+
+    #[test]
+    fn a_copy_is_undone_and_redone_in_one_step() {
+        let mut modeler = Modeler::default();
+        updated(modeler.execute(block()));
+        modeler.execute(KernelCommand::StartHistory);
+        let before = model(&modeler);
+        updated(modeler.execute(duplicate(BLOCK, NEXT, 30.0)));
+        let after = model(&modeler);
+        let (updated, removed) = rebuilt(modeler.execute(KernelCommand::Undo));
+        assert_eq!((updated, removed), (vec![], vec![NEXT]));
+        assert_eq!(model(&modeler), before);
+        rebuilt(modeler.execute(KernelCommand::Redo));
+        assert_eq!(model(&modeler), after);
+    }
+
+    #[test]
+    fn there_is_no_copying_what_is_not_there_or_onto_another_body() {
+        let mut modeler = modeler();
+        assert_refused(modeler.execute(duplicate(NEXT, LAST, 30.0)));
+        assert_refused(modeler.execute(duplicate(BLOCK, DRILL, 30.0)));
+        assert_refused(modeler.execute(duplicate(BLOCK, BLOCK, 30.0)));
+        assert_eq!(modeler.bodies.len(), 2);
+    }
+
+    /// Two blocks of different colours joined into one, turned so that nothing is square to it.
+    fn joined() -> Modeler {
+        let mut modeler = Modeler::default();
+        for command in [
+            block(),
+            KernelCommand::CreateBox {
+                body: DRILL,
+                min: DVec3::new(20.0, 0.0, 0.0),
+                size: DVec3::new(15.0, 20.0, 40.0),
+                color: Vec3::X,
+            },
+            merge(&[DRILL]),
+            KernelCommand::RotateBody {
+                body: BLOCK,
+                rotation: Rotation {
+                    axis: Axis::Z,
+                    degrees: 30.0,
+                    pivot: None,
+                },
+            },
+        ] {
+            updated(modeler.execute(command));
+        }
+        modeler
+    }
+
+    #[test]
+    fn a_copy_has_the_faces_edges_and_colours_of_the_body() {
+        let mut modeler = joined();
+        updated(modeler.execute(duplicate(BLOCK, NEXT, 60.0)));
+        let [body, copy] = [BLOCK, NEXT].map(|body| &modeler.bodies[&body]);
+        assert_eq!(
+            parts(&copy.mesh, DVec3::X * 60.0),
+            parts(&body.mesh, DVec3::ZERO)
+        );
+        let colors = |body: &Body| -> BTreeSet<_> {
+            let vertices = body.mesh.vertices.iter();
+            vertices
+                .map(|vertex| vertex.color.to_array().map(f32::to_bits))
+                .collect()
+        };
+        assert_eq!(colors(copy), colors(body));
+        assert_eq!(colors(copy).len(), 2);
+        assert_eq!(copy.mesh.frame, body.mesh.frame);
+    }
+
+    #[test]
+    fn a_copy_shares_no_part_with_the_body_so_the_two_can_be_merged() {
+        let mut modeler = joined();
+        let by = 60.0;
+        updated(modeler.execute(duplicate(BLOCK, NEXT, by)));
+        let ids = |body| -> HashSet<_> {
+            let shape = &modeler.bodies[&body].shape;
+            let faces = shape.solid.iter_face().map(cadrum::Face::id);
+            faces
+                .chain(shape.solid.iter_edge().map(cadrum::Edge::id))
+                .collect()
+        };
+        assert!(ids(BLOCK).is_disjoint(&ids(NEXT)));
+        // Beside it along its own sides, and a little further on so that few of them join up.
+        let turned = |x: f64, y: f64| {
+            let (sin, cos) = 30_f64.to_radians().sin_cos();
+            DVec3::new(x * cos - y * sin, x * sin + y * cos, 0.0)
+        };
+        let there = turned(5.0, 20.0) - DVec3::X * by;
+        updated(modeler.execute(KernelCommand::MoveBody {
+            body: NEXT,
+            by: there,
+        }));
+        updated(modeler.execute(merge(&[NEXT])));
+        let shape = &modeler.bodies[&BLOCK].shape;
+        let volume = 2.0 * (20.0 * 20.0 * 20.0 + 15.0 * 20.0 * 40.0);
+        assert!((shape.solid.volume() - volume).abs() < 1e-6 * volume);
+        let faces: HashSet<_> = shape.solid.iter_face().map(cadrum::Face::id).collect();
+        assert_eq!(shape.names.faces.len(), faces.len());
+        let names = shape.names.faces.values().chain(shape.names.edges.values());
+        let names: HashSet<_> = names.collect();
+        assert_eq!(
+            names.len(),
+            shape.names.faces.len() + shape.names.edges.len()
+        );
     }
 
     #[test]

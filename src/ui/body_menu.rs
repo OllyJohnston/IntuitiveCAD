@@ -24,6 +24,8 @@ pub enum Choice {
     Rotate,
     /// Slope the end of a timber that was right-clicked.
     Mitre(u32),
+    /// Make another one like it.
+    Duplicate,
     Delete,
     /// Make one body of all those selected.
     Merge,
@@ -135,6 +137,7 @@ fn rows(
     if let Some(face) = face.filter(|_| is_end) {
         row(Some(Choice::Mitre(face)), "Mitre end", "");
     }
+    row(Some(Choice::Duplicate), "Duplicate", "Ctrl+D");
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
 }
@@ -188,6 +191,7 @@ mod tests {
             ("Move", Choice::Move),
             ("Rotate", Choice::Rotate),
             ("Change size", Choice::ChangeSize),
+            ("Duplicate", Choice::Duplicate),
             ("Delete object", Choice::Delete),
         ] {
             let mut rig = Rig::opened_at(AT);
@@ -243,6 +247,7 @@ mod tests {
                 "Move",
                 "Rotate",
                 "Change size",
+                "Duplicate",
                 "Delete object",
                 "Single face",
             ] {

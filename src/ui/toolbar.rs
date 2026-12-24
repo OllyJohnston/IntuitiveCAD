@@ -560,7 +560,7 @@ mod tests {
             step: StepId(step),
             command,
             name: "box 1".into(),
-            tools: Vec::new(),
+            others: Vec::new(),
             state,
         };
         let body = BodyId(6);

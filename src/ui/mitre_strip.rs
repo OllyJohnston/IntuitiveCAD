@@ -1,6 +1,6 @@
 //! The numbers and the button on the strip while the end of a timber is being mitred.
 
-use egui::{Button, Key, Popup, Response, Ui, Vec2, vec2};
+use egui::{Button, Key, Modifiers, Popup, Response, Ui, Vec2, vec2};
 
 use super::length_box;
 use super::strip::{self, Numbers};
@@ -63,5 +63,7 @@ fn is_entered(ui: &Ui, numbers: &[&Response]) -> bool {
         .iter()
         .any(|number| number.has_focus() || number.lost_focus());
     let is_free = is_here || ui.memory(|memory| memory.focused().is_none());
-    is_free && !Popup::is_any_open(ui.ctx()) && super::went_down(ui.ctx(), Key::Enter)
+    is_free
+        && !Popup::is_any_open(ui.ctx())
+        && super::went_down(ui.ctx(), Key::Enter, Modifiers::is_none)
 }

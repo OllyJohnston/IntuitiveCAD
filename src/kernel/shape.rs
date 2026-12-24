@@ -263,6 +263,18 @@ impl Shape {
         Ok(self.placed(self.solid.shallow().translate(by)))
     }
 
+    /// Another body like this one, so far away from it. The two have no face or edge in common, for
+    /// otherwise there would be no telling them apart once they were joined.
+    pub fn duplicate(&self, by: DVec3) -> Outcome<Self> {
+        check_point(by)?;
+        let solid = self.solid.clone();
+        Ok(Self {
+            names: self.names.handed_over(&self.solid, &solid),
+            frame: self.frame,
+            solid: solid.translate(by),
+        })
+    }
+
     pub fn fillet(&self, edges: &[u32], radius: f64) -> Outcome<Self> {
         check_length(radius)?;
         if edges.is_empty() {
@@ -327,6 +339,21 @@ pub struct Names {
 }
 
 impl Names {
+    /// The names for a copy of a solid, whose faces and edges come in the same order.
+    fn handed_over(&self, from: &Solid, to: &Solid) -> Self {
+        let faces = from.iter_face().zip(to.iter_face());
+        let edges = from.iter_edge().zip(to.iter_edge());
+        Self {
+            next: self.next,
+            faces: faces
+                .map(|(from, to)| (to.id(), self.faces[&from.id()]))
+                .collect(),
+            edges: edges
+                .map(|(from, to)| (to.id(), self.edges[&from.id()]))
+                .collect(),
+        }
+    }
+
     /// The names for what a solid has become, while the solid named so far still exists.
     fn carried_to(&self, solid: &Solid) -> Self {
         let mut origins: HashMap<_, Vec<_>> = HashMap::new();

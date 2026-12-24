@@ -300,6 +300,10 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let angle = degrees(slope.degrees);
             [format!("Resize {name}"), format!("Angle {angle}°")]
         }
+        KernelCommand::DuplicateBody { .. } => [
+            format!("Duplicate {}", listed(&row.others)),
+            format!("makes {name}"),
+        ],
         KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
         KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
         KernelCommand::FilletEdges { radius, .. } => {
@@ -312,7 +316,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                 Boolean::Subtract => format!("Cut into {name}"),
                 Boolean::Intersect => format!("Keep the overlap of {name}"),
             };
-            [what, format!("with {}", listed(&row.tools))]
+            [what, format!("with {}", listed(&row.others))]
         }
         KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
         KernelCommand::StartHistory
@@ -372,7 +376,7 @@ mod tests {
             step: StepId(step),
             command,
             name: "box 1".into(),
-            tools: Vec::new(),
+            others: Vec::new(),
             state,
         }
     }
@@ -534,6 +538,18 @@ mod tests {
         // What is too little to show is left out.
         let both = slide(DVec3::new(1e-9, -3.0, 12.5));
         assert_eq!(millimetre(both), "Move box 1 | Y -3 mm, height +12.5 mm");
+        let mut copy = row(
+            0,
+            KernelCommand::DuplicateBody {
+                body: BodyId(7),
+                of: BodyId(6),
+                by: DVec3::X * 40.0,
+            },
+            RowState::InEffect,
+        );
+        (copy.name, copy.others) = ("box 2".to_owned(), vec!["box 1".to_owned()]);
+        let copy = describe(&copy, UNIT).join(" | ");
+        assert_eq!(copy, "Duplicate box 1 | makes box 2");
         let combined = |operation, tools: &[&str]| {
             let command = KernelCommand::BooleanOp {
                 body: BodyId(6),
@@ -541,7 +557,7 @@ mod tests {
                 operation,
             };
             let mut row = row(0, command, RowState::InEffect);
-            row.tools = tools.iter().copied().map(str::to_owned).collect();
+            row.others = tools.iter().copied().map(str::to_owned).collect();
             describe(&row, UNIT).join(" | ")
         };
         let merged = |tools: &[&str]| combined(Boolean::Union, tools);

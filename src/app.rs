@@ -14,6 +14,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::bodies::Bodies;
+use crate::copying;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past};
@@ -930,6 +931,11 @@ impl Session {
                 chosen = chosen.or(self.menu.show(ctx, target, unit));
             }
             delete = ui::is_pressed(ctx, egui::Key::Delete);
+            // Whatever is being dragged has to come to rest first.
+            let can_copy = self.selection.body().is_some() && !self.navigator.is_gripping();
+            if can_copy && ui::is_pressed_with_ctrl(ctx, egui::Key::D) {
+                chosen = Some(Choice::Duplicate);
+            }
 
             let cursor = cursor.filter(|&cursor| ui::is_over_viewport(ctx, cursor));
             pointing = sheet.pointed_at(
@@ -1339,6 +1345,7 @@ impl Session {
                 self.tools.select = true;
             }
             (Choice::Mitre(face), Some(body)) => self.start_mitre(body, face),
+            (Choice::Duplicate, Some(body)) => self.duplicate(body),
             (Choice::Delete, Some(body)) => self.delete(body),
         }
         self.window.request_redraw();
@@ -1368,6 +1375,22 @@ impl Session {
         self.kernel.send(self.mover.snap_to_floor(body, to_floor));
         self.pivot.shift(body, to_floor);
         show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
+    }
+
+    /// Makes another body like this one beside it, which is selected once it is there.
+    fn duplicate(&mut self, body: BodyId) {
+        let Some(index) = self.bodies.index_of(body) else {
+            return;
+        };
+        let contacts = self.bodies.contacts();
+        let all: Vec<_> = contacts.iter().map(|contact| contact.bounds).collect();
+        let sheet = self.workspace.sheet(WorkPlane::XY);
+        let by = copying::beside(all[index], &all, sheet);
+        if let Some(copy) = self.shapes.copy(body, by) {
+            self.kernel.send(copy);
+        }
+        // The keys work while it is open, and it would go on to be about the copy.
+        self.menu.close(self.egui.egui_ctx());
     }
 
     fn delete(&mut self, body: BodyId) {

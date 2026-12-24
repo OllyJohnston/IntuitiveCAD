@@ -79,6 +79,13 @@ pub enum KernelCommand {
         body: BodyId,
         slope: Slope,
     },
+    /// Makes a new body like another one, which stays as it is.
+    DuplicateBody {
+        body: BodyId,
+        of: BodyId,
+        /// How far it is from the other.
+        by: DVec3,
+    },
     /// Shifts a body without changing anything else about it.
     MoveBody {
         body: BodyId,
@@ -164,6 +171,7 @@ impl KernelCommand {
             | Self::RotateBody { body, .. }
             | Self::MitreEnd { body, .. }
             | Self::SlopeBody { body, .. }
+            | Self::DuplicateBody { body, .. }
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
@@ -187,7 +195,19 @@ impl KernelCommand {
         }
     }
 
-    /// What kind of body this makes, if it makes a new one.
+    /// The body that this makes another one like, which it does not change.
+    pub fn copied(&self) -> Option<BodyId> {
+        match self {
+            Self::DuplicateBody { of, .. } => Some(*of),
+            _ => None,
+        }
+    }
+
+    pub fn makes_a_new_body(&self) -> bool {
+        self.kind_made().is_some() || self.copied().is_some()
+    }
+
+    /// What kind of body this makes from nothing, if it does.
     pub fn kind_made(&self) -> Option<&'static str> {
         match self {
             Self::CreateBox { .. } => Some("box"),
@@ -208,6 +228,7 @@ impl KernelCommand {
             Self::RotateBody { .. } => "RotateBody",
             Self::MitreEnd { .. } => "MitreEnd",
             Self::SlopeBody { .. } => "SlopeBody",
+            Self::DuplicateBody { .. } => "DuplicateBody",
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",
@@ -338,8 +359,8 @@ pub struct Row {
     pub command: KernelCommand,
     /// What to call the body that it is about, such as "box 2".
     pub name: String,
-    /// What to call the bodies that it uses up.
-    pub tools: Vec<String>,
+    /// What to call the others that it uses up or copies.
+    pub others: Vec<String>,
     pub state: RowState,
 }
 
