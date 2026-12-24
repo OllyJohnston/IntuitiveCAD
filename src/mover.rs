@@ -12,6 +12,7 @@ use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::{MIN_SLOPE, Ray, plane_under};
 use crate::viewport::rotation::{FULL_TURN, Rotation};
 use crate::viewport::sizes::{Pull, Side, Sizes};
+use crate::viewport::surroundings::{Share, Surroundings};
 
 /// How far from the origin, in millimetres, a body can be moved.
 pub const REACH: f64 = 100_000.0;
@@ -21,6 +22,8 @@ const SCALE_STEP: f64 = 0.01;
 pub const TURN_STEP: f64 = 15.0;
 /// Lengths closer together than this many millimetres are the same.
 const SAME: f64 = 1e-9;
+/// The least cosine of the angle between two directions that are the same.
+const ALONG: f64 = 1.0 - 1e-9;
 /// How many steps to a degree there are while it is off.
 const FINE_STEPS: f64 = 10.0;
 
@@ -48,11 +51,12 @@ pub enum Grip {
 }
 
 impl Grip {
-    pub fn moves_along(self, axis: Axis) -> bool {
+    /// The directions that it can move a body in.
+    pub fn ways(self) -> Vec<DVec3> {
         match self {
-            Self::Arrow(own) => own == axis,
-            Self::Body(plane) => plane.axes().contains(&axis),
-            Self::Size(_) | Self::Ring(_) => false,
+            Self::Arrow(axis) => vec![axis.direction()],
+            Self::Body(plane) => plane.axes().map(Axis::direction).to_vec(),
+            Self::Size(_) | Self::Ring(_) => Vec::new(),
         }
     }
 }
@@ -67,6 +71,27 @@ fn nearest_on_line(from: DVec3, along: DVec3, ray: Ray) -> Option<DVec3> {
     let distance = (slant * ahead + origin.dot(along)) / spread;
     let is_ahead = ahead + distance * slant > 0.0;
     (spread >= MIN_SLOPE * MIN_SLOPE && is_ahead).then(|| from + along * distance)
+}
+
+/// What a body in hand comes to rest at of its own accord.
+#[derive(Clone, Copy)]
+pub struct Aids<'a> {
+    pub snap: Snap,
+    pub unit: LengthUnit,
+    /// What there is to touch and line up with, which goes before the steps, and how near that is. It
+    /// is only for moving, and there while snapping is on.
+    pub around: Option<(&'a Surroundings<'a>, Share<'a>)>,
+}
+
+impl Aids<'_> {
+    /// Nothing but whole steps.
+    pub fn steps(snap: Snap, unit: LengthUnit) -> Self {
+        Self {
+            snap,
+            unit,
+            around: None,
+        }
+    }
 }
 
 /// A body in hand.
@@ -108,21 +133,13 @@ impl Carried {
     }
 
     /// What to do to the body so that the point held comes to `aimed_at`.
-    fn change_for(&self, aimed_at: DVec3, snap: Snap, unit: LengthUnit) -> Option<Change> {
+    fn change_for(&self, aimed_at: DVec3, aids: Aids<'_>) -> Option<Change> {
+        let Aids { snap, unit, .. } = aids;
         let by = aimed_at - self.held;
         match self.grip {
             Grip::Arrow(_) | Grip::Body(_) => {
-                let wanted = self.from + by;
-                let mut to = self.from;
-                for axis in Axis::ALL
-                    .into_iter()
-                    .filter(|&axis| self.grip.moves_along(axis))
-                {
-                    let axis = axis as usize;
-                    to[axis] = snap.round(wanted[axis], unit).clamp(-REACH, REACH);
-                }
-                let by = to - self.from;
-                (by != DVec3::ZERO).then_some(Change::Move(by))
+                let by = self.goes_to(by, aids) - self.from;
+                (by.length() > SAME).then_some(Change::Move(by))
             }
             Grip::Size(Pull::Side(side)) => {
                 let length = self.length_for(side, by, snap, unit);
@@ -154,6 +171,34 @@ impl Carried {
                 };
                 Rotation::new(axis, wound, pivot).map(Change::Rotate)
             }
+        }
+    }
+
+    /// Where to put a body that is moved by about this much.
+    fn goes_to(&self, by: DVec3, Aids { snap, unit, around }: Aids<'_>) -> DVec3 {
+        let ways = self.grip.ways();
+        let wanted = self.from + ways.iter().map(|way| way * by.dot(*way)).sum::<DVec3>();
+        let pulled = around.and_then(|(around, share)| around.pull(wanted, &ways, share));
+        let pulled = pulled.filter(|pulled| pulled.to.abs().max_element() <= REACH);
+        let (mut to, free) = pulled.map_or((wanted, ways), |pulled| (pulled.to, pulled.free));
+        for axis in Axis::ALL {
+            // Going on at an angle never meets the steps of more than one axis at once.
+            if free
+                .iter()
+                .any(|way| way.dot(axis.direction()).abs() > ALONG)
+            {
+                let axis = axis as usize;
+                to[axis] = snap.round(to[axis], unit).clamp(-REACH, REACH);
+            }
+        }
+        to
+    }
+
+    /// The point on the body that is under the pointer, or that would be if nothing held it back.
+    pub fn held_point(&self) -> DVec3 {
+        match self.change {
+            Some(Change::Move(by)) => self.held + by,
+            _ => self.held,
         }
     }
 
@@ -260,14 +305,14 @@ impl Mover {
 
     /// Follows the pointer in whole steps from the origin, so that a body comes to rest exactly on
     /// the floor. Where the pointer aims at nothing, the body stays as it was.
-    pub fn carry(&mut self, ray: Ray, snap: Snap, unit: LengthUnit) {
+    pub fn carry(&mut self, ray: Ray, aids: Aids<'_>) {
         if let Some(carried) = &mut self.carried
             && let Some(aimed_at) = carried.aimed_at(carried.held, ray)
         {
             if let Grip::Ring(hinge) = carried.grip {
                 carried.wind(hinge, aimed_at);
             }
-            carried.change = carried.change_for(aimed_at, snap, unit);
+            carried.change = carried.change_for(aimed_at, aids);
         }
     }
 
@@ -400,6 +445,7 @@ mod tests {
     use crate::viewport::changes::End;
     use crate::viewport::floor_contact::FloorContact;
     use crate::viewport::mesh::Mesh;
+    use crate::viewport::test_scene;
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
     const BODY: BodyId = BodyId(4);
@@ -415,6 +461,10 @@ mod tests {
         Snap::default()
     }
 
+    fn plain(snap: Snap) -> Aids<'static> {
+        Aids::steps(snap, UNIT)
+    }
+
     fn towards(camera: &Camera, point: DVec3) -> Ray {
         let pixel = camera.pixel_of(point, VIEWPORT).expect("in front");
         camera.ray(pixel, VIEWPORT)
@@ -425,7 +475,7 @@ mod tests {
         let camera = Camera::close_up();
         let mut mover = Mover::default();
         mover.grab(BODY, grip, &block(from), HELD, towards(&camera, HELD));
-        mover.carry(towards(&camera, to), snap, UNIT);
+        mover.carry(towards(&camera, to), plain(snap));
         mover
     }
 
@@ -505,6 +555,61 @@ mod tests {
         assert_eq!(by(&mover), DVec3::X * 7.0);
     }
 
+    /// Carries the block, which starts at `from`, near another one from 40 to 70 mm along X and from 1
+    /// to 31 mm along Y. Returns where it goes.
+    fn near_another(grip: Grip, from: DVec3, by: DVec3, snap: Snap) -> DVec3 {
+        let [own, other] = [
+            [from.to_array(), [30.0, 20.0, 10.0]],
+            [[40.0, 1.0, 0.0], [30.0; 3]],
+        ]
+        .map(|block| {
+            let mesh = test_scene::block(block);
+            let contact = FloorContact::of(&mesh).expect("not empty");
+            (mesh, contact)
+        });
+        let around = Surroundings::new((&own.0, &own.1), from, [(0, (&other.0, &other.1))]);
+        let camera = Camera::close_up();
+        let mut mover = Mover::default();
+        mover.grab(BODY, grip, &block(from), HELD, towards(&camera, HELD));
+        let aids = Aids {
+            around: snap.is_on.then_some((&around, &|by| by.length() / 1.5)),
+            ..plain(snap)
+        };
+        mover.carry(towards(&camera, HELD + by), aids);
+        from + super::tests::by(&mover)
+    }
+
+    #[test]
+    fn a_body_goes_to_another_one_before_it_goes_to_a_step() {
+        let along = Grip::Arrow(Axis::X);
+        let slide = Grip::Body(WorkPlane::XY);
+        // The step it is on is not a whole one, so that no other could close the gap.
+        let from = DVec3::new(0.0, 5.0, 0.0);
+        for (grip, by, snap, expected) in [
+            (along, [8.9, 0.0], whole(), [10.0, 5.0]),
+            (along, [11.2, 0.0], whole(), [10.0, 5.0]),
+            (along, [7.3, 0.0], whole(), [7.0, 5.0]),
+            (along, [8.9, 0.0], FREE, [8.9, 5.0]),
+            // What is left free keeps to the steps.
+            (slide, [8.9, 2.3], whole(), [10.0, 7.0]),
+            (slide, [3.2, -3.2], whole(), [3.0, 1.0]),
+            (slide, [8.9, -4.4], whole(), [10.0, 1.0]),
+            (slide, [-6.2, 1.2], whole(), [-6.0, 6.0]),
+        ] {
+            let to = near_another(grip, from, DVec3::new(by[0], by[1], 0.0), snap);
+            let expected = DVec3::new(expected[0], expected[1], 0.0);
+            assert!(to.abs_diff_eq(expected, 1e-6), "{by:?}: {to}");
+        }
+    }
+
+    #[test]
+    fn a_body_that_starts_out_touching_does_not_count_as_moved_until_it_is() {
+        let from = DVec3::new(10.0, 1.0, 0.0);
+        let slide = |by: DVec3| near_another(Grip::Body(WorkPlane::XY), from, by, whole());
+        assert_eq!(slide(DVec3::new(-0.8, 0.9, 0.0)), from);
+        assert_eq!(slide(DVec3::new(-3.1, 0.2, 0.0)), DVec3::new(7.0, 1.0, 0.0));
+    }
+
     const PIVOT: DVec3 = DVec3::new(15.0, 10.0, 5.0);
 
     /// Drags a ring round through these angles, and returns how far that turns the body.
@@ -524,7 +629,7 @@ mod tests {
         let grip = Grip::Ring(hinge);
         mover.grab(BODY, grip, &block(DVec3::ZERO), PIVOT + start, on_ring(0.0));
         for &degrees in through {
-            mover.carry(on_ring(degrees), snap, UNIT);
+            mover.carry(on_ring(degrees), plain(snap));
         }
         match mover.carried().expect("held").change {
             Some(Change::Rotate(rotation)) => Some(rotation),
@@ -577,7 +682,7 @@ mod tests {
         // Put back on the floor, its middle is higher up.
         mover.move_hinge(PIVOT + DVec3::Z * 6.0, None);
         let aimed = held + DVec3::Z * 6.0;
-        mover.carry(towards(&camera, aimed), FREE, UNIT);
+        mover.carry(towards(&camera, aimed), plain(FREE));
         let carried = mover.carried().expect("held");
         assert_eq!(carried.change, None);
         assert_eq!(carried.grip, Grip::Ring(hinge(PIVOT + DVec3::Z * 6.0)));
@@ -616,7 +721,7 @@ mod tests {
         let pointer = DVec2::new(700.0, 300.0);
         for _ in 0..5 {
             camera.zoom(DVec3::new(30.0, 10.0, 0.0), 0.9);
-            mover.carry(camera.ray(pointer, VIEWPORT), FREE, UNIT);
+            mover.carry(camera.ray(pointer, VIEWPORT), plain(FREE));
             let shown = camera.pixel_of(HELD + by(&mover), VIEWPORT);
             assert!(shown.expect("in front").distance(pointer) < 1e-6);
         }
@@ -629,14 +734,14 @@ mod tests {
             let before = by(&mover);
             for direction in [DVec3::Y, DVec3::new(0.0, 0.999, 0.01).normalize()] {
                 let origin = DVec3::new(12.0, -200.0, 60.0);
-                mover.carry(Ray { origin, direction }, FREE, UNIT);
+                mover.carry(Ray { origin, direction }, plain(FREE));
                 assert_eq!(by(&mover), before, "{grip:?} {direction}");
             }
             let away = Ray {
                 origin: HELD + DVec3::Z * 50.0 - DVec3::Y * 50.0,
                 direction: DVec3::new(0.0, -0.7, 0.7).normalize(),
             };
-            mover.carry(away, FREE, UNIT);
+            mover.carry(away, plain(FREE));
             assert_eq!(by(&mover), before, "{grip:?} behind the eye");
         }
     }
@@ -688,7 +793,7 @@ mod tests {
         let mut mover = carried(Grip::Arrow(Axis::X), DVec3::ZERO, HELD, whole());
         shove(&mut mover, BODY, DVec3::X * 0.25);
         let camera = Camera::close_up();
-        mover.carry(towards(&camera, HELD + DVec3::X * 3.0), whole(), UNIT);
+        mover.carry(towards(&camera, HELD + DVec3::X * 3.0), plain(whole()));
         assert_eq!(offset(&mover, BODY), DVec3::X * 3.0);
     }
 
@@ -878,7 +983,7 @@ mod tests {
         let grip = Grip::Size(Pull::Side(side));
         mover.grab(BODY, grip, &sizes, side.middle, ray);
         let to = side.middle + side.outwards * by;
-        mover.carry(towards(&camera, to), snap, UNIT);
+        mover.carry(towards(&camera, to), plain(snap));
         change(&mover)
     }
 
@@ -916,7 +1021,7 @@ mod tests {
             let mut mover = Mover::default();
             let ray = towards(&camera, corner);
             mover.grab(BODY, Grip::Size(Pull::Corner(ends)), &sizes, corner, ray);
-            mover.carry(towards(&camera, corner * factor), snap, UNIT);
+            mover.carry(towards(&camera, corner * factor), plain(snap));
             change(&mover)
         };
         for (factor, expected) in [(1.504, 1.5), (0.497, 0.5)] {
@@ -944,7 +1049,7 @@ mod tests {
         let typed = resize(Axis::X, End::Max, 45.0).expect("a change");
         mover.ask(BODY, typed, &block(DVec3::ZERO), UNIT);
         assert_eq!(mover.pending(BODY), [typed]);
-        mover.carry(towards(&camera, HELD + DVec3::X * 3.0), whole(), UNIT);
+        mover.carry(towards(&camera, HELD + DVec3::X * 3.0), plain(whole()));
         let dragged = resize(Axis::X, End::Max, 48.0).expect("a change");
         assert_eq!(mover.pending(BODY), [typed, dragged]);
         assert!(mover.release().is_some());

@@ -149,10 +149,12 @@ mod tests {
 
     use super::super::protocol::Boolean;
     use super::*;
-    use crate::viewport::axes::Axis;
+    use crate::viewport::axes::{Axis, WorkPlane};
     use crate::viewport::changes::{Change, End, Size};
     use crate::viewport::floor_contact::Standing;
+    use crate::viewport::joins;
     use crate::viewport::sizes::Sizes;
+    use crate::viewport::surroundings::Surroundings;
 
     const BODY: BodyId = BodyId(1);
     const TOOL: BodyId = BodyId(2);
@@ -194,6 +196,57 @@ mod tests {
             vec![turn(Axis::Z, 30.0), turn(Axis::X, 20.0)],
             vec![turn(Axis::Y, -115.0), turn(Axis::Z, 200.0)],
         ]
+    }
+
+    #[test]
+    fn a_body_that_was_pulled_to_another_really_touches_it_and_lines_up() {
+        let size = DVec3::new(30.0, 20.0, 12.0);
+        for turns in tilts() {
+            let example = [cuboid(BODY, DVec3::ZERO, size)];
+            let still = made_of(&example, &turns);
+            let away = Change::Move(DVec3::new(70.3, 41.7, 0.0));
+            let turned_away: Vec<_> = turns.iter().copied().chain([away]).collect();
+            let moving = made_of(&example, &turned_away);
+            // A little off from right beside it.
+            let there = still.mesh.frame.direction(Axis::Y) * size.y;
+            let off = DVec3::new(0.4, -0.3, 0.2);
+            let from = position_of(&moving.mesh, &moving.contact);
+            let wanted = position_of(&still.mesh, &still.contact) + there + off;
+            let others = [(0, (&still.mesh, &still.contact))];
+            let around = Surroundings::new((&moving.mesh, &moving.contact), from, others);
+            for plane in WorkPlane::ALL {
+                let ways = plane.axes().map(Axis::direction);
+                let pulled = around.pull(wanted, &ways, &DVec3::length);
+                let pulled = pulled.expect("near enough");
+                assert!(pulled.free.is_empty(), "{turns:?} {plane:?}: {pulled:?}");
+                let by = Change::Move(pulled.to - from);
+                // Being shown there must not make it go anywhere else.
+                let (mesh, contact) = by.apply(&moving.mesh, &moving.contact).expect("moved");
+                let place = position_of(&mesh, &contact);
+                let shown = Surroundings::new((&mesh, &contact), place, others);
+                let again = shown
+                    .pull(wanted, &ways, &DVec3::length)
+                    .expect("near enough");
+                assert!(
+                    again.to.abs_diff_eq(pulled.to, 1e-9),
+                    "{again:?} {pulled:?}"
+                );
+                let changes: Vec<_> = turned_away.iter().copied().chain([by]).collect();
+                let moved = made_of(&example, &changes);
+                let one = (&moved.mesh, &moved.contact);
+                let joins = joins::between(one, (&still.mesh, &still.contact));
+                let position = position_of(&moved.mesh, &moved.contact);
+                assert!(position.abs_diff_eq(pulled.to, 1e-9));
+                let around = Surroundings::new(one, position, others);
+                let in_line = around.in_line(&ways);
+                let planes = joins.iter().filter(|join| join.is_touching()).count() + in_line.len();
+                let is_on_floor = position.z.abs() < 1e-9;
+                assert!(
+                    planes + usize::from(is_on_floor) >= 2,
+                    "{turns:?} {plane:?}"
+                );
+            }
+        }
     }
 
     /// Two boards that make an L, which the box around does not show the middle of.

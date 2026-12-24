@@ -1,5 +1,6 @@
 //! What the app asks of the kernel, and what it hears back. All lengths are in millimetres.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use glam::{DVec3, Vec3};
@@ -317,6 +318,8 @@ pub struct Past {
     /// What Undo and Redo would do next.
     pub undo: Option<Turn>,
     pub redo: Option<Turn>,
+    /// What to call every body, those from before the history as well.
+    pub names: HashMap<BodyId, String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

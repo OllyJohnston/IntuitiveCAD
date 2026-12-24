@@ -58,6 +58,11 @@ impl<G> Bodies<G> {
         &self.contacts
     }
 
+    /// A body as it is shown, and how it stands.
+    pub fn shown(&self, index: usize) -> (&Mesh, &FloorContact) {
+        (&self.meshes[index], &self.contacts[index])
+    }
+
     pub fn uploads(&self) -> &[G] {
         &self.uploads
     }

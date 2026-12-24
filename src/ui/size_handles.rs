@@ -138,7 +138,7 @@ mod tests {
 
     use super::*;
     use crate::kernel::protocol::BodyId;
-    use crate::mover::Mover;
+    use crate::mover::{Aids, Mover};
     use crate::snap::Snap;
     use crate::ui::drag_label::GAP;
     use crate::ui::test_support::Screen;
@@ -176,7 +176,7 @@ mod tests {
         let ray = camera.ray(VIEWPORT / 2.0, VIEWPORT);
         let near = pull.place(&sizes()).expect("on the body");
         mover.grab(BodyId(1), Grip::Size(pull), &sizes(), near, ray);
-        mover.carry(ray, Snap::default(), UNIT);
+        mover.carry(ray, Aids::steps(Snap::default(), UNIT));
         let mut carried = *mover.carried().expect("in hand");
         carried.change = change;
         carried

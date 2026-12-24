@@ -154,6 +154,7 @@ impl Timeline {
             rows: rows.collect(),
             undo: self.last_turn(),
             redo: self.next_turn(),
+            names,
         }
     }
 
@@ -257,6 +258,7 @@ mod tests {
         let listed: Vec<_> = past.rows.iter().map(|row| row.step).collect();
         assert_eq!(listed, steps);
         assert_eq!(past.rows[1].command, slide(2.0));
+        assert_eq!(past.names[&BLOCK], "box 1", "though made before the start");
     }
 
     #[test]

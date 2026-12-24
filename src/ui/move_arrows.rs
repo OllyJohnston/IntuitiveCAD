@@ -1,10 +1,13 @@
 //! The arrows to drag a selected body by, the point its position is measured at, and how far it
 //! has come.
 
+use std::iter;
+
 use egui::{Align2, Color32, LayerId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use glam::{DVec2, DVec3};
 
 use super::drag_label::DragLabel;
+use super::met::{self, Met};
 use super::{to_color, to_point};
 use crate::mover::Grip;
 use crate::units::LengthUnit;
@@ -80,12 +83,14 @@ fn arrow(painter: &Painter, tail: Pos2, tip: Pos2, color: Color32, wider: f32) {
     ));
 }
 
-/// Says how far a body has come, beside the arrow it is dragged by or else beside its dot.
+/// Says how far a body has come and what it has `met`, one thing to a line, beside the arrow it is
+/// dragged by or else beside its dot.
 pub fn distance_label(
     ctx: &egui::Context,
     handles: &[Handle],
     origin: Option<DVec2>,
     (grip, change): (Grip, Option<Change>),
+    met: &[Met],
     unit: LengthUnit,
     room: Rect,
 ) -> Option<DragLabel> {
@@ -107,7 +112,9 @@ pub fn distance_label(
         Some(Change::Move(by)) => by,
         _ => DVec3::ZERO,
     };
-    let text = wording(grip, by, unit);
+    let distance = wording(grip, by, unit);
+    let text = iter::once(distance).chain(met::describe(met));
+    let text = text.collect::<Vec<_>>().join("\n");
     Some(DragLabel::place(ctx, beside, side, color, text, room))
 }
 
@@ -179,12 +186,17 @@ mod tests {
             screen.settle(&mut |ctx| {
                 show(ctx, &[handle], Some(Axis::Z), None);
                 let moved = (Grip::Arrow(Axis::Z), Some(Change::Move(DVec3::Z * 15.0)));
-                label = distance_label(ctx, &[handle], None, moved, UNIT, room)
+                let met = Met {
+                    name: "box 2".into(),
+                    is_touching: true,
+                    sides: Vec::new(),
+                };
+                label = distance_label(ctx, &[handle], None, moved, &[met], UNIT, room)
                     .map(|label| label.show(ctx));
             });
             let label = label.expect("shown");
             assert!(
-                screen.shows("+15 mm") && room.contains_rect(label),
+                screen.shows("+15 mm\nTouching box 2") && room.contains_rect(label),
                 "{label}"
             );
             let tip = Pos2::new(tip.x as f32, tip.y as f32);

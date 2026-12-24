@@ -11,6 +11,7 @@ pub mod join_marks;
 mod length_box;
 pub mod marker;
 pub mod merge_strip;
+pub mod met;
 pub mod move_arrows;
 pub mod move_strip;
 pub mod painter;

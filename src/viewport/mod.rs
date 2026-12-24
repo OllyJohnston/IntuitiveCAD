@@ -4,6 +4,7 @@ pub mod axes;
 pub mod box_edges;
 pub mod camera;
 pub mod changes;
+pub mod faces;
 pub mod floor_contact;
 pub mod focus;
 pub mod frame;
@@ -21,6 +22,7 @@ pub mod rotation;
 pub mod round;
 pub mod sheet;
 pub mod sizes;
+pub mod surroundings;
 pub mod targets;
 #[cfg(test)]
 pub mod test_scene;

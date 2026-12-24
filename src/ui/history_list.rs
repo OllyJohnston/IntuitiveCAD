@@ -411,6 +411,7 @@ mod tests {
             rows,
             undo: Some(Turn::Edit(StepId(3))),
             redo: Some(Turn::Edit(StepId(4))),
+            ..Past::default()
         }
     }
 

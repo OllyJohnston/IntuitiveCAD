@@ -19,7 +19,7 @@ use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past};
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
-use crate::mover::{Carried, Grip, Hinge, Mover};
+use crate::mover::{Aids, Carried, Grip, Hinge, Mover};
 use crate::opening_scene;
 use crate::pivot::Pivot;
 use crate::redraw::{NextRedraw, event_needs_redraw};
@@ -33,6 +33,7 @@ use crate::ui::drag_label::DragLabel;
 use crate::ui::floor_tags::Space;
 use crate::ui::join_marks::JoinMarks;
 use crate::ui::marker::Marker;
+use crate::ui::met::{self, Met};
 use crate::ui::move_strip::{Entry, Place, Turning};
 use crate::ui::painter::EguiPainter;
 use crate::ui::size_labels::SizeLabels;
@@ -60,7 +61,8 @@ use crate::viewport::renderer::{GpuMesh, Scene, SceneRenderer, View};
 use crate::viewport::rings::{self, Rings, reach_of};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sheet::{Pointing, Sheet};
-use crate::viewport::sizes::Sizes;
+use crate::viewport::sizes::{Sizes, position_of};
+use crate::viewport::surroundings::{Share, Surroundings, share_on_screen};
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::workspace::Workspace;
 
@@ -74,6 +76,9 @@ const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const EDGE_REACH: f64 = 6.0;
 /// How near a corner, or the like, brings a pivot being dragged onto it.
 const LANDMARK_REACH: f64 = 12.0;
+/// How near to touching another body, or to being in line with it, one being moved goes there of its
+/// own accord.
+const PULL_REACH: f64 = 10.0;
 
 /// Wakes the app to take in what the kernel has finished.
 #[derive(Debug)]
@@ -564,12 +569,27 @@ impl Session {
         if self.pivot.is_held() {
             self.drag_pivot();
         }
-        let Some(&Carried { body, .. }) = self.mover.carried() else {
+        let Some(&carried) = self.mover.carried() else {
             return;
         };
+        let body = carried.body;
         let camera = self.navigator.camera();
-        let ray = camera.ray(self.navigator.cursor(), self.viewport());
-        self.mover.carry(ray, self.snap(), self.workspace.unit);
+        let viewport = self.viewport();
+        let ray = camera.ray(self.navigator.cursor(), viewport);
+        let snap = self.snap();
+        let index = self.bodies.index_of(body);
+        let index = index.filter(|_| snap.is_on && !carried.grip.ways().is_empty());
+        let seen = Seen { camera, viewport };
+        let around = index.map(|index| surroundings_of(&self.bodies, index, seen));
+        let reach = PULL_REACH * self.window.scale_factor();
+        let share = share_on_screen(camera, viewport, carried.held_point(), reach);
+        let aids = Aids {
+            around: around
+                .as_ref()
+                .zip(share.as_ref().map(|share| share as Share<'_>)),
+            ..Aids::steps(snap, self.workspace.unit)
+        };
+        self.mover.carry(ray, aids);
         show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
@@ -782,6 +802,7 @@ impl Session {
                 self.kernel.send(check);
             }
             let verdict = self.merger.verdict();
+            let (mut met, mut in_line_with) = (Vec::new(), Vec::new());
             let mut joins = joins_among(&self.bodies, several.as_deref().unwrap_or_default());
             if let Some(several) = several.as_ref().filter(|_| self.tools.shape.is_none()) {
                 let (space, merge) =
@@ -823,10 +844,23 @@ impl Session {
                 self.preview = placed.and_then(|placed| Preview::new(&self.gpu.device, placed));
             }
             if let Some(preview) = &self.preview {
-                joins = joins_of((&preview.mesh, &preview.contact), None, &self.bodies);
+                let found = joins_of((&preview.mesh, &preview.contact), None, &self.bodies);
+                joins = found.flat_map(|(_, joins)| joins).collect();
             } else if let Some(Edited { index, .. }) = edited {
-                let body = (&self.bodies.meshes()[index], &self.bodies.contacts()[index]);
-                joins = joins_of(body, Some(index), &self.bodies);
+                let found = joins_of(self.bodies.shown(index), Some(index), &self.bodies);
+                let found: Vec<_> = found.collect();
+                let moving = self.mover.carried().filter(|_| is_carrying);
+                let ways = moving.map_or_else(Vec::new, |carried| carried.grip.ways());
+                if !ways.is_empty() {
+                    let seen = Seen { camera, viewport };
+                    let in_line = surroundings_of(&self.bodies, index, seen).in_line(&ways);
+                    (met, in_line_with) = met::gather(&found, in_line, |other| {
+                        let body = self.bodies.id(other);
+                        let name = body.and_then(|body| self.past.names.get(&body));
+                        name.map_or("another object", String::as_str).to_owned()
+                    });
+                }
+                joins = found.into_iter().flat_map(|(_, joins)| joins).collect();
             }
             let status = ViewStatus {
                 orientation: camera.orientation(),
@@ -873,13 +907,13 @@ impl Session {
                     seen,
                     &sizes,
                     &pulls,
-                    (edited.edit, carried),
+                    (edited.edit, carried, &met),
                     unit,
                     room,
                 )
             });
             space.taken.extend(label.as_ref().map(|label| label.space));
-            let marks = {
+            let mut marks = {
                 let arrows = edited.map_or_else(Vec::new, |Edited { index, edit, .. }| {
                     arrows_shown(seen, &sizes_of(&self.bodies, index), edit, ctx)
                 });
@@ -888,6 +922,7 @@ impl Session {
                 let space = Space { room, taken };
                 JoinMarks::place(ctx, camera, viewport, &joins, unit, &space)
             };
+            marks.show_in_line(ctx, camera, viewport, &in_line_with);
             space.taken.extend(marks.taken());
             let mut sizes = sized.map_or_else(SizeLabels::default, |body| {
                 SizeLabels::place(
@@ -939,7 +974,6 @@ impl Session {
                         pulls: &pulls,
                         carried,
                         hovered: hovered.and_then(Held::grip),
-                        label,
                     };
                     taken.extend(show_handles(ctx, seen, bodies, index, shown));
                 }
@@ -969,6 +1003,10 @@ impl Session {
                 &self.workspace,
                 Space { room, taken },
             );
+            // Last, as the lines to the tags on the floor can cross it.
+            if let Some(label) = label {
+                label.show(ctx);
+            }
             sizes.draw_labels(ctx);
             if let Some((cursor, point)) = cursor.zip(pointing.point()) {
                 self.marker.show(ctx, camera, viewport, cursor, point);
@@ -1288,9 +1326,7 @@ fn sizes_of(bodies: &Bodies<GpuMesh>, index: usize) -> Sizes {
 /// Where any of these bodies meet each other.
 fn joins_among(bodies: &Bodies<GpuMesh>, among: &[BodyId]) -> Vec<Join> {
     let places = among.iter().filter_map(|&body| bodies.index_of(body));
-    let shown: Vec<_> = places
-        .map(|index| (&bodies.meshes()[index], &bodies.contacts()[index]))
-        .collect();
+    let shown: Vec<_> = places.map(|index| bodies.shown(index)).collect();
     let pairs = shown.iter().enumerate().flat_map(|(index, &one)| {
         let others = shown[index + 1..].iter();
         others.map(move |&other| (one, other))
@@ -1300,17 +1336,28 @@ fn joins_among(bodies: &Bodies<GpuMesh>, among: &[BodyId]) -> Vec<Join> {
         .collect()
 }
 
-/// Where a body meets any of the others. It is the one at index `own`, unless it is new.
+/// Where a body meets each of the others, by their index. It is the one at index `own`, unless it is
+/// new.
 fn joins_of(
     body: (&Mesh, &FloorContact),
     own: Option<usize>,
     bodies: &Bodies<GpuMesh>,
-) -> Vec<Join> {
-    let others = bodies.meshes().iter().zip(bodies.contacts()).enumerate();
-    others
-        .filter(|(index, _)| Some(*index) != own)
-        .flat_map(|(_, other)| joins::between(body, other))
-        .collect()
+) -> impl Iterator<Item = (usize, Vec<Join>)> {
+    let others = (0..bodies.meshes().len()).filter(move |&index| Some(index) != own);
+    others.map(move |index| (index, joins::between(body, bodies.shown(index))))
+}
+
+/// All that the body at `index` can be pulled to by the others in view.
+fn surroundings_of<'a>(
+    bodies: &'a Bodies<GpuMesh>,
+    index: usize,
+    Seen { camera, viewport }: Seen<'_>,
+) -> Surroundings<'a> {
+    let others = (0..bodies.meshes().len()).filter(|&other| other != index);
+    let others = others.map(|other| (other, bodies.shown(other)));
+    let others = others.filter(|(_, (_, contact))| camera.has_in_view(contact.bounds, viewport));
+    let (mesh, contact) = bodies.shown(index);
+    Surroundings::new((mesh, contact), position_of(mesh, contact), others)
 }
 
 /// The body being moved, resized or turned, and its place among the others.
@@ -1336,8 +1383,6 @@ struct Handles<'a> {
     pulls: &'a [SizeHandle],
     carried: Option<&'a Carried>,
     hovered: Option<Grip>,
-    /// Says what has come of the drag so far.
-    label: Option<DragLabel>,
 }
 
 /// The arrows to show on a body with these sizes while it is being moved.
@@ -1385,7 +1430,7 @@ fn drag_label_of(
     seen: Seen<'_>,
     sizes: &Sizes,
     pulls: &[SizeHandle],
-    (edit, carried): (Edit, &Carried),
+    (edit, carried, met): (Edit, &Carried, &[Met]),
     unit: LengthUnit,
     room: egui::Rect,
 ) -> Option<DragLabel> {
@@ -1395,7 +1440,7 @@ fn drag_label_of(
     let arrows = arrows_shown(seen, sizes, edit, ctx);
     let origin = seen.camera.pixel_of(sizes.position, seen.viewport);
     let moved = (carried.grip, carried.change);
-    move_arrows::distance_label(ctx, &arrows, origin, moved, unit, room)
+    move_arrows::distance_label(ctx, &arrows, origin, moved, met, unit, room)
 }
 
 /// Draws whatever the body at `index` can be dragged by, along with what has come of that so far.
@@ -1412,7 +1457,6 @@ fn show_handles(
         pulls,
         carried,
         hovered,
-        label,
     } = shown;
     let Seen { camera, viewport } = seen;
     let sizes = sizes_of(bodies, index);
@@ -1425,12 +1469,11 @@ fn show_handles(
     };
     let resized = carried.filter(|_| lit_pull.is_some());
     let arrows = arrows_shown(seen, &sizes, edit, ctx);
-    let mut taken = move_arrows::show(ctx, &arrows, lit_arrow, origin);
+    let taken = move_arrows::show(ctx, &arrows, lit_arrow, origin);
     if let Some((resized, before)) = resized.zip(bodies.settled(index)) {
         size_handles::show_before(ctx, camera, viewport, before, resized);
     }
     size_handles::show(ctx, pulls, lit_pull);
-    taken.extend(label.map(|label| label.show(ctx)));
     taken
 }
 

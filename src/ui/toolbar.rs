@@ -300,7 +300,7 @@ fn snap_tools(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
     let hint = Hint {
         name: "Snap",
         key: Some("N"),
-        purpose: "Rounds the pointer's position to whole steps.",
+        purpose: "Keeps to whole steps, and pulls objects together when you move them.",
     };
     if switch(ui, Tool::Snap, Icon::Magnet, snap.is_on, &hint).clicked() {
         snap.is_on = !snap.is_on;
@@ -573,6 +573,7 @@ mod tests {
             rows,
             undo: Some(Turn::Edit(StepId(0))),
             redo: Some(Turn::Edit(StepId(1))),
+            ..Past::default()
         }
     }
 

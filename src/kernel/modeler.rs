@@ -762,7 +762,8 @@ mod tests {
     fn what_was_there_to_begin_with_cannot_be_undone() {
         let mut modeler = modeler();
         modeler.execute(KernelCommand::StartHistory);
-        assert_eq!(modeler.past(), Past::default());
+        let past = modeler.past();
+        assert!(past.rows.is_empty() && past.undo.is_none() && past.redo.is_none());
         assert_eq!(
             rebuilt(modeler.execute(KernelCommand::Undo)),
             (vec![], vec![])

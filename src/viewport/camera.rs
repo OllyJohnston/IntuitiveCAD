@@ -9,6 +9,8 @@ use glam::{DMat3, DMat4, DVec2, DVec3, DVec4, FloatExt, Mat4};
 
 use super::picking::Ray;
 
+/// The four sides of the window, and the plane in front of the camera.
+const WINDOW_SIDES: usize = 5;
 const VERTICAL_FOV: f64 = 45.0_f64.to_radians();
 const NEAR_PLANE: f64 = 0.1;
 /// How far an orthographic view reaches in front of and behind its pivot, beyond `distance`.
@@ -251,6 +253,18 @@ impl Camera {
             .then(|| DVec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5 * viewport)
     }
 
+    /// How far, in pixels, something at a point goes on screen for each millimetre along X, Y and Z.
+    pub fn pixels_per_millimetre(&self, point: DVec3, viewport: DVec2) -> Option<[DVec2; 3]> {
+        let from = self.pixel_of(point, viewport)?;
+        // Short enough for perspective to make no difference.
+        let step = self.sight_to(point).length() * 1e-4;
+        let along = |axis: DVec3| {
+            let to = self.pixel_of(point + axis * step, viewport)?;
+            Some((to - from) / step)
+        };
+        Some([along(DVec3::X)?, along(DVec3::Y)?, along(DVec3::Z)?])
+    }
+
     /// Whether a box, given by two opposite corners, will be wholly in view once any movement
     /// has finished. `covered` is how many pixels along the bottom of the window are hidden.
     pub fn sees(&self, bounds: [DVec3; 2], viewport: DVec2, covered: f64) -> bool {
@@ -284,20 +298,30 @@ impl Camera {
             .fold(0.0, f64::max)
     }
 
+    /// Whether any part of a box, given by two opposite corners, may be inside the window.
+    pub fn has_in_view(&self, bounds: [DVec3; 2], viewport: DVec2) -> bool {
+        let corners: Vec<_> = corners_of(bounds)
+            .map(|corner| self.depths_in_window(corner, viewport))
+            .collect();
+        // All of it is outside only if all of it is beyond the same side.
+        (0..WINDOW_SIDES).all(|side| corners.iter().any(|depths| depths[side] >= 0.0))
+    }
+
+    /// How far inside each side of the window, and in front of the camera, a point is.
+    fn depths_in_window(&self, point: DVec3, viewport: DVec2) -> [f64; WINDOW_SIDES] {
+        let clip = self.clip_from_world(viewport) * point.extend(1.0);
+        [
+            clip.w + clip.x,
+            clip.w - clip.x,
+            clip.w + clip.y,
+            clip.w - clip.y,
+            clip.w - clip.z,
+        ]
+    }
+
     /// The part of a line that lands inside the window, as shares of the way along it.
     pub fn visible_span(&self, line: [DVec3; 2], viewport: DVec2) -> Option<[f64; 2]> {
-        let clip_from_world = self.clip_from_world(viewport);
-        // How far inside each side of the window, and in front of the camera, an end is.
-        let [from, to] = line.map(|end| {
-            let clip = clip_from_world * end.extend(1.0);
-            [
-                clip.w + clip.x,
-                clip.w - clip.x,
-                clip.w + clip.y,
-                clip.w - clip.y,
-                clip.w - clip.z,
-            ]
-        });
+        let [from, to] = line.map(|end| self.depths_in_window(end, viewport));
         let [mut start, mut end] = [0.0_f64, 1.0_f64];
         for (from, to) in from.into_iter().zip(to) {
             let crossing = from / (from - to);
@@ -1310,6 +1334,27 @@ mod tests {
             camera.advance(Duration::from_millis(16));
             take_control(&mut camera);
             assert!(!camera.is_moving());
+        }
+    }
+
+    #[test]
+    fn a_box_that_fills_the_window_is_in_view_and_one_beside_it_is_not() {
+        let viewport = DVec2::new(1280.0, 800.0);
+        let wall = [
+            DVec3::new(-500.0, 0.0, -500.0),
+            DVec3::new(500.0, 40.0, 500.0),
+        ];
+        // Close enough for every edge of it to be outside the window.
+        let camera = Camera::looking_at(DVec3::ZERO, DVec3::new(20.0, -60.0, 25.0));
+        assert!(camera.has_in_view(wall, viewport));
+        for (away, is_in_view) in [
+            (DVec3::X * 1200.0, false),
+            (DVec3::Z * 1200.0, false),
+            (DVec3::Y * -1200.0, false),
+            (DVec3::X * 495.0, true),
+        ] {
+            let bounds = wall.map(|corner| corner + away);
+            assert_eq!(camera.has_in_view(bounds, viewport), is_in_view, "{away}");
         }
     }
 }

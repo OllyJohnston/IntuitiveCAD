@@ -276,7 +276,7 @@ mod tests {
 
     use super::*;
     use crate::kernel::protocol::BodyId;
-    use crate::mover::Mover;
+    use crate::mover::{Aids, Mover};
     use crate::snap::Snap;
     use crate::ui::test_support::Screen;
     use crate::units::LengthUnit;
@@ -309,7 +309,7 @@ mod tests {
         let ray = camera.ray(VIEWPORT / 2.0, VIEWPORT);
         let mut mover = Mover::default();
         mover.grab(BodyId(1), Grip::Ring(hinge), &sizes, near, ray);
-        mover.carry(ray, Snap::default(), LengthUnit::Millimetre);
+        mover.carry(ray, Aids::steps(Snap::default(), LengthUnit::Millimetre));
         let mut carried = *mover.carried().expect("in hand");
         carried.change = Rotation::new(axis, degrees, None).map(Change::Rotate);
         carried

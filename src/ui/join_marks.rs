@@ -1,6 +1,7 @@
 //! Marks where bodies touch or nearly do, and whether their sides are in line there. Green is exact,
 //! and yellow is nearly. They show through everything, so that no body hides what is behind it.
 
+use std::iter;
 use std::sync::Arc;
 
 use egui::{Color32, FontId, Galley, LayerId, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
@@ -20,8 +21,10 @@ const OUTLINE_WIDTH: f32 = 1.5;
 /// Neither green nor yellow, as an edge that is far out is not in line, and may be meant.
 const OUTLINE: Color32 = Color32::from_rgba_premultiplied(190, 190, 190, 190);
 const FLUSH_WIDTH: f32 = 4.0;
-/// A step or a gap is at least this wide, however far away it is.
-const LEAST_WIDTH: f32 = 3.0;
+/// The lines on either side of a step or a gap, which show it however far away it is.
+const GAP_WIDTH: f32 = 2.0;
+/// How strongly what is between them is filled in, so that it can still be seen.
+const GAP_STRENGTH: f32 = 0.15;
 const TEXT_SIZE: f32 = 13.0;
 const PADDING: Vec2 = Vec2::new(6.0, 3.0);
 /// Between a tag and what it is about.
@@ -119,7 +122,10 @@ impl JoinMarks {
             };
             let top = above(&lines);
             if join.is_touching() {
-                marks.shapes.push(filled(seen, join));
+                let color = green().gamma_multiply(FILL_STRENGTH);
+                marks
+                    .shapes
+                    .push(tint(seen, join.area.iter().copied(), color));
                 marks.shapes.extend(
                     lines.iter().map(|&line| {
                         Shape::line_segment(line, Stroke::new(OUTLINE_WIDTH, OUTLINE))
@@ -139,11 +145,7 @@ impl JoinMarks {
                 }
             } else {
                 let across = join.towards * join.apart;
-                marks.shapes.extend(
-                    join.outline
-                        .iter()
-                        .map(|&[a, b]| band(seen, [a, b, b + across, a + across])),
-                );
+                marks.shapes.extend(distance(seen, &join.outline, across));
                 warnings.push(Wish {
                     text: describe_apart(join.apart, unit),
                     color: yellow(),
@@ -157,6 +159,25 @@ impl JoinMarks {
         marks
     }
 
+    /// Marks sides that are in line with those of a body further away, given the lines around them.
+    pub fn show_in_line(
+        &mut self,
+        ctx: &egui::Context,
+        camera: &Camera,
+        viewport: DVec2,
+        outlines: &[[DVec3; 2]],
+    ) {
+        let seen = Seen {
+            camera,
+            viewport,
+            scale: ctx.pixels_per_point(),
+        };
+        let lines = outlines.iter().filter_map(|&ends| seen.line(ends));
+        let stroke = Stroke::new(FLUSH_WIDTH, green());
+        self.shapes
+            .extend(lines.map(|line| Shape::line_segment(line, stroke)));
+    }
+
     /// Draws every side that is in line or nearly, and returns those that are in view with where
     /// they are.
     fn show_sides<'a>(&mut self, seen: Seen<'_>, join: &'a Join) -> Vec<(&'a Side, [Pos2; 2])> {
@@ -165,13 +186,13 @@ impl JoinMarks {
             .filter_map(|side| Some((side, seen.line(side.ends)?)))
             .collect();
         for (side, line) in &sides {
-            self.shapes.push(if side.out > 0.0 {
-                let [a, b] = side.ends;
+            if side.out > 0.0 {
                 let step = side.outwards * side.out;
-                band(seen, [a, b, b + step, a + step])
+                self.shapes.extend(distance(seen, &[side.ends], step));
             } else {
-                Shape::line_segment(*line, Stroke::new(FLUSH_WIDTH, green()))
-            });
+                let stroke = Stroke::new(FLUSH_WIDTH, green());
+                self.shapes.push(Shape::line_segment(*line, stroke));
+            }
         }
         sides
     }
@@ -234,11 +255,14 @@ pub fn yellow() -> Color32 {
     to_color(Standing::Above(0.0).color())
 }
 
-/// All of the area as one shape, as separate ones would show seams.
-fn filled(seen: Seen<'_>, join: &Join) -> Shape {
+/// A tint over all of these areas as one shape, as separate ones would show seams.
+fn tint<const N: usize>(
+    seen: Seen<'_>,
+    areas: impl IntoIterator<Item = [DVec3; N]>,
+    color: Color32,
+) -> Shape {
     let mut mesh = egui::Mesh::default();
-    let color = green().gamma_multiply(FILL_STRENGTH);
-    for &corners in &join.area {
+    for corners in areas {
         let first = mesh.vertices.len() as u32;
         let corners = seen.polygon(corners);
         for next in 2..corners.len() as u32 {
@@ -251,13 +275,18 @@ fn filled(seen: Seen<'_>, join: &Join) -> Shape {
     Shape::mesh(mesh)
 }
 
-/// A narrow yellow strip.
-fn band(seen: Seen<'_>, corners: [DVec3; 4]) -> Shape {
-    let edge = Stroke::new(LEAST_WIDTH, yellow());
-    let mut shapes = vec![Shape::closed_line(seen.polygon(corners), edge)];
-    let fill = Shape::convex_polygon(seen.polygon(corners), yellow(), Stroke::NONE);
-    shapes.push(fill);
-    Shape::Vec(shapes)
+/// Shows how far it is from these lines to where they would be `across` from there. Only the lines
+/// on either side are solid, so that what is between them can be seen.
+fn distance(seen: Seen<'_>, lines: &[[DVec3; 2]], across: DVec3) -> Vec<Shape> {
+    let between = lines.iter().map(|&[a, b]| [a, b, b + across, a + across]);
+    let tint = tint(seen, between, yellow().gamma_multiply(GAP_STRENGTH));
+    let further = lines.iter().map(|line| line.map(|end| end + across));
+    let sides = lines.iter().copied().chain(further);
+    let sides = sides.filter_map(|line| seen.line(line));
+    let stroke = Stroke::new(GAP_WIDTH, yellow());
+    iter::once(tint)
+        .chain(sides.map(|line| Shape::line_segment(line, stroke)))
+        .collect()
 }
 
 fn bounds_of(lines: &[[Pos2; 2]]) -> Option<Rect> {
@@ -418,6 +447,32 @@ mod tests {
             }
             let (screen, _) = marked(DVec3::Y * 50.0, &camera, vec![]);
             assert!(screen.words.is_empty() && screen.shapes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_gap_or_a_step_can_be_seen_through_with_a_line_on_either_side() {
+        // Close up, where covering it would hide most of what there is to see.
+        let middle = DVec3::new(15.0, 31.0, 10.0);
+        let camera = Camera::looking_at(middle, middle + DVec3::new(30.0, -25.0, 25.0));
+        for (at, lines) in [([0.0, 32.5, 0.0], 16), ([1.5, 30.0, 0.0], 4)] {
+            let (screen, _) = marked(DVec3::from_array(at), &camera, vec![]);
+            let yellows = screen.shapes.iter().filter(|shape| match shape {
+                Shape::LineSegment { stroke, .. } => {
+                    let is_yellow = stroke.color == yellow();
+                    assert!(!is_yellow || stroke.width <= 2.5, "{at:?}");
+                    is_yellow
+                }
+                Shape::Mesh(mesh) => {
+                    let mut colors = mesh.vertices.iter().map(|vertex| vertex.color);
+                    assert!(colors.all(|color| color.a() < 100), "{at:?}");
+                    false
+                }
+                Shape::Path(path) => panic!("{at:?}: covered by {:?}", path.fill),
+                _ => false,
+            });
+            // The edges that both blocks have in the same place come from each of them.
+            assert_eq!(yellows.count(), lines, "{at:?}");
         }
     }
 

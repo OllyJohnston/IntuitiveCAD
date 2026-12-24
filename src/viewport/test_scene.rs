@@ -2,7 +2,7 @@
 
 use glam::{DVec3, Vec3};
 
-use super::box_edges::Edge;
+use super::box_edges::{Edge, edges_of};
 use super::mesh::Mesh;
 
 const BLOCK_COLOR: Vec3 = Vec3::new(0.38, 0.40, 0.44);
@@ -91,6 +91,19 @@ fn outside(edge: Edge, [min, max]: [DVec3; 2]) -> impl Iterator<Item = Edge> {
             ends: ends.map(|at| from + along * (at - start)),
             ..edge
         })
+}
+
+/// Where a block starts, and its size.
+pub type Block = [[f64; 3]; 2];
+
+/// A block with exact edges, as the kernel would send it.
+pub fn block([min, size]: Block) -> Mesh {
+    let [min, size] = [min, size].map(DVec3::from_array);
+    let [x, y] = [DVec3::X * size.x, DVec3::Y * size.y];
+    let outline = [min, min + x, min + x + y, min + y];
+    let mut mesh = Mesh::prism(&outline, DVec3::Z * size.z, Vec3::ONE);
+    mesh.edges = edges_of([min, min + size]).collect();
+    mesh
 }
 
 #[cfg(test)]
