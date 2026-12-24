@@ -23,6 +23,7 @@ mod strip;
 mod test_support;
 mod tool_button;
 pub mod toolbar;
+pub mod turn_rings;
 pub mod workspace_panel;
 
 use egui::{Event, Key, Modifiers};

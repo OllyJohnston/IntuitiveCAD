@@ -10,6 +10,7 @@ use super::distance::smallest_gap;
 use super::protocol::{Boolean, Fit};
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size};
+use crate::viewport::rotation::Rotation;
 
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
 const LENGTHS: std::ops::RangeInclusive<f64> = 1e-3..=1e7;
@@ -70,6 +71,15 @@ impl Shape {
     fn becomes(&self, solid: Solid) -> Self {
         Self {
             names: self.names.carried_to(&solid),
+            solid,
+        }
+    }
+
+    /// The same body somewhere else, for which the library uses the very same faces and edges.
+    fn placed(&self, solid: Solid) -> Self {
+        // It still has the history of the change before, which must not be gone through again.
+        Self {
+            names: self.names.clone(),
             solid,
         }
     }
@@ -231,9 +241,28 @@ impl Shape {
         Ok(Self { solid, names })
     }
 
+    /// Turns a body about a line through `pivot`, which is as seen from its middle.
+    pub fn rotated(
+        &self,
+        Rotation {
+            axis,
+            degrees,
+            pivot,
+        }: Rotation,
+    ) -> Outcome<Self> {
+        let pivot = self.solid.center() + pivot.unwrap_or(DVec3::ZERO);
+        check_point(pivot)?;
+        if !degrees.is_finite() {
+            return Err(format!("{degrees}° is not an angle to turn by."));
+        }
+        let solid = self.solid.shallow();
+        let solid = solid.rotate(pivot, axis.direction(), degrees.to_radians());
+        Ok(self.placed(solid))
+    }
+
     pub fn moved_by(&self, by: DVec3) -> Outcome<Self> {
         check_point(by)?;
-        Ok(self.becomes(self.solid.shallow().translate(by)))
+        Ok(self.placed(self.solid.shallow().translate(by)))
     }
 
     pub fn fillet(&self, edges: &[u32], radius: f64) -> Outcome<Self> {
@@ -299,7 +328,7 @@ impl Shape {
 ///
 /// The library's own identities are memory addresses, which are later reused. These never are, so
 /// asking for a face that has gone fails instead of finding a different one.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Names {
     next: u32,
     pub faces: HashMap<u64, u32>,

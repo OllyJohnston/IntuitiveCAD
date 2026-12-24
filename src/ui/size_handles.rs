@@ -92,7 +92,7 @@ fn wording(carried: &Carried, unit: LengthUnit) -> Option<String> {
             };
             Some(format!("{}%", percentage(factor)))
         }
-        Grip::Arrow(_) | Grip::Body(_) => None,
+        Grip::Arrow(_) | Grip::Body(_) | Grip::Ring(_) => None,
     }
 }
 
@@ -108,11 +108,12 @@ pub fn show_before(
     let Some(change) = carried.change else {
         return;
     };
+    let is_turned = matches!(change, Change::Rotate(_));
     let painter = ctx.layer_painter(LayerId::background());
     let scale = ctx.pixels_per_point();
     for (_, ends) in before.pieces() {
         let has_moved = |end| change.goes_to(end, carried.bounds, carried.from) != end;
-        if ends.into_iter().all(has_moved)
+        if (is_turned || ends.into_iter().all(has_moved))
             && let [Some(from), Some(to)] = ends.map(|end| camera.pixel_of(end, viewport))
         {
             dashed(&painter, [from, to].map(|end| to_point(end, scale)));

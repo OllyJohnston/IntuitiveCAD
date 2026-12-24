@@ -13,6 +13,8 @@ const ROW_PADDING: Vec2 = Vec2::new(8.0, 3.0);
 
 /// More times as big than anything can be made.
 const MOST_TIMES: f64 = 1e9;
+/// More than anybody would type to turn something, though any more turns than one make no sense.
+const MOST_DEGREES: f64 = 36_000.0;
 
 /// What was entered in the box.
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +56,11 @@ pub fn finished(ui: &mut Ui, shown: f64, reach: f64, unit: LengthUnit) -> (Respo
 /// takes effect once it is finished.
 pub fn percentage(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
     typed(ui, shown, -MOST_TIMES..=MOST_TIMES, &Percentage)
+}
+
+/// How far to turn something, in degrees. It takes effect once it is finished.
+pub fn degrees(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
+    typed(ui, shown, -MOST_DEGREES..=MOST_DEGREES, &Degrees)
 }
 
 fn typed(
@@ -143,6 +150,22 @@ impl Kind for Percentage {
 
     fn suffix(&self) -> String {
         "%".into()
+    }
+}
+
+struct Degrees;
+
+impl Kind for Degrees {
+    fn one(&self) -> f64 {
+        1.0
+    }
+
+    fn figure(&self, angle: f64) -> String {
+        units::degrees(angle)
+    }
+
+    fn suffix(&self) -> String {
+        "°".into()
     }
 }
 

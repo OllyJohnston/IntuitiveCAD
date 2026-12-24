@@ -30,6 +30,7 @@ pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
     add_faces(&mut mesh, shape)?;
     add_edges(&mut mesh, shape);
     mesh.rounds = shape.solid.iter_face().filter_map(round_of).collect();
+    mesh.middle = Some(shape.solid.center());
     mesh.sort_triangles();
     Ok(mesh)
 }

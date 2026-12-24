@@ -21,6 +21,7 @@ pub enum Choice {
     SnapToFloor,
     ChangeSize,
     Move,
+    Rotate,
     Delete,
     /// Make one body of all those selected.
     Merge,
@@ -117,6 +118,7 @@ fn rows(ui: &mut Ui, target: Target<'_>, face: Option<u32>, unit: LengthUnit) ->
         }
     }
     row(Some(Choice::Move), "Move", "");
+    row(Some(Choice::Rotate), "Rotate", "");
     row(Some(Choice::ChangeSize), "Change size", "");
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
@@ -169,6 +171,7 @@ mod tests {
         for (words, choice) in [
             ("Select whole object", Choice::SelectWhole),
             ("Move", Choice::Move),
+            ("Rotate", Choice::Rotate),
             ("Change size", Choice::ChangeSize),
             ("Delete object", Choice::Delete),
         ] {
@@ -221,7 +224,13 @@ mod tests {
             let mut rig = Rig::opened_at(AT);
             rig.target = Target::Several(3, &TOUCHING);
             rig.settle();
-            for other in ["Move", "Change size", "Delete object", "Single face"] {
+            for other in [
+                "Move",
+                "Rotate",
+                "Change size",
+                "Delete object",
+                "Single face",
+            ] {
                 assert!(!rig.screen.shows(other), "{other}");
             }
             rig.with(|screen, ui| screen.click(words, 0, ui));

@@ -3,9 +3,10 @@
 use std::f64::consts::TAU;
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec3, Vec3};
+use glam::{DMat3, DVec3, Vec3};
 
 use super::box_edges::Edge;
+use super::changes::rounding;
 use super::picking::{Part, Ray};
 use super::round::Round;
 use super::triangle_tree::{Hit, TriangleTree};
@@ -79,6 +80,8 @@ pub struct Mesh {
     pub rounds: Vec<Round>,
     /// The box around the exact points that `vertices` rounds, for a body from the kernel.
     pub reach: Option<[DVec3; 2]>,
+    /// The point it would balance on, for a body from the kernel.
+    pub middle: Option<DVec3>,
     /// Every sharp edge, curved ones included, as a list of lines.
     pub outline: Vec<OutlineVertex>,
     /// Empty until the triangles are sorted.
@@ -112,6 +115,15 @@ impl Mesh {
         Some((hit.distance, self.vertices[corner as usize].face))
     }
 
+    /// Where the ray first meets the mesh, and which way the triangle there faces, outwards or in.
+    pub fn surface_under(&self, ray: Ray) -> Option<(DVec3, DVec3)> {
+        let hit = self.hit_by(ray)?;
+        let triangle = &self.indices.as_chunks().0[hit.triangle];
+        let [a, b, c] = corners_of(&self.vertices, triangle);
+        let normal = (b - a).cross(c - a).normalize_or_zero();
+        Some((ray.origin + ray.direction * hit.distance, normal))
+    }
+
     fn hit_by(&self, ray: Ray) -> Option<Hit> {
         let triangles = self.indices.as_chunks().0;
         let corners = |index: usize| corners_of(&self.vertices, &triangles[index]);
@@ -142,6 +154,42 @@ impl Mesh {
         reshaped
     }
 
+    /// The same body turned about a point, with its triangles still to be sorted.
+    pub fn turned(&self, turn: DMat3, pivot: DVec3) -> Self {
+        let mut turned = self.with_points(|point| pivot + turn * (point - pivot));
+        for vertex in &mut turned.vertices {
+            vertex.normal = (turn * vertex.normal.as_dvec3()).as_vec3();
+        }
+        for edge in &mut turned.edges {
+            edge.faces = edge.faces.map(|face| turn * face);
+        }
+        turned
+    }
+
+    /// The point that the body would balance on, or if that is not known, the middle of its bounds.
+    pub fn balance_point(&self, [min, max]: [DVec3; 2]) -> DVec3 {
+        self.middle.unwrap_or(min.midpoint(max))
+    }
+
+    /// The box around the body, as exactly as its straight edges and round sides tell.
+    pub fn exact_bounds(&self) -> Option<[DVec3; 2]> {
+        let vertices = self.vertices.iter();
+        let rough = bounds_of(vertices.map(|vertex| vertex.position.as_dvec3()))?;
+        let edges = self.edges.iter().flat_map(|edge| edge.ends);
+        let rounds = self.rounds.iter().filter(|round| !round.is_hole);
+        let Some(exact) = bounds_of(edges.chain(rounds.flat_map(Round::bounds))) else {
+            return Some(rough);
+        };
+        // Whichever reaches further, unless that is only because it was rounded.
+        let slack = rounding(rough);
+        let [low, high] = [0, 1].map(|end| {
+            let outwards = if end == 0 { -1.0 } else { 1.0 };
+            let is_exact = ((rough[end] - exact[end]) * outwards).cmple(DVec3::splat(slack));
+            DVec3::select(is_exact, exact[end], rough[end])
+        });
+        Some([low, high])
+    }
+
     /// Moves everything but the order that triangles are found in.
     fn with_points(&self, goes_to: impl Fn(DVec3) -> DVec3) -> Self {
         let mut mesh = self.clone();
@@ -152,7 +200,8 @@ impl Mesh {
         }
         let edges = mesh.edges.iter_mut().flat_map(|edge| &mut edge.ends);
         let rounds = mesh.rounds.iter_mut().flat_map(|round| &mut round.ends);
-        for point in edges.chain(rounds).chain(mesh.reach.iter_mut().flatten()) {
+        let others = mesh.reach.iter_mut().flatten().chain(&mut mesh.middle);
+        for point in edges.chain(rounds).chain(others) {
             *point = goes_to(*point);
         }
         mesh

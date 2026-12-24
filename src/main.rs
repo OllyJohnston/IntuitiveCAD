@@ -11,6 +11,7 @@ mod kernel;
 mod merger;
 mod mover;
 mod opening_scene;
+mod pivot;
 mod redraw;
 mod selection;
 mod shape_maker;

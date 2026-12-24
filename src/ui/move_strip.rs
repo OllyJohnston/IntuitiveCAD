@@ -1,9 +1,9 @@
-//! The strip above the toolbar that says where a body being moved is, or how big one being resized
-//! is, and changes that.
+//! The strip above the toolbar that says where a body being moved is, how big one being resized is,
+//! or how far one is being turned, and changes that.
 
 use std::mem;
 
-use egui::{Align, Grid, Id, Layout, Rect, Response, RichText, Ui, UiBuilder, Vec2};
+use egui::{Align, Button, Grid, Id, Layout, Rect, Response, RichText, Ui, UiBuilder, Vec2};
 use glam::DVec3;
 
 use super::strip::{self, Numbers};
@@ -30,11 +30,32 @@ pub struct Place {
     pub by: DVec3,
     pub sizes: [Option<Listed>; 3],
     pub scale: f64,
+    pub turning: Turning,
+}
+
+/// What a body is being turned about, and how far.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Turning {
+    pub pivot: DVec3,
+    /// Whether that is still the middle of the body.
+    pub is_middle: bool,
+    pub axis: Axis,
+    pub degrees: f64,
+}
+
+/// What was typed or clicked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry {
+    Change(Change),
+    /// So many degrees about an axis.
+    Turn(Axis, f64),
+    /// Where to turn it about, unless that is the middle.
+    Pivot(Option<DVec3>),
 }
 
 /// Draws the strip above `toolbar` with only the numbers that `edit` is about, and returns the space
-/// it takes up and what to do to the body. `failure` says why the last change was not possible. `enter_sizes` starts typing a new size,
-/// and is cleared once that has happened.
+/// it takes up and what was entered. `failure` says why the last change was not possible.
+/// `enter_sizes` starts typing a new size, and is cleared once that has happened.
 pub fn show(
     ctx: &egui::Context,
     toolbar: Rect,
@@ -43,7 +64,7 @@ pub fn show(
     unit: LengthUnit,
     failure: Option<&str>,
     enter_sizes: &mut bool,
-) -> (Rect, Option<Change>) {
+) -> (Rect, Option<Entry>) {
     strip::show(ctx, strip_id(), toolbar, failure, |ui, numbers| {
         let rows = Grid::new("places")
             .spacing([strip::NAME_GAP, ROW_GAP])
@@ -53,7 +74,7 @@ pub fn show(
                 let to = distances(ui, numbers, "Position", place.position, unit);
                 ui.end_row();
                 let by = to + distances(ui, numbers, "Move by", place.by, unit);
-                (by != DVec3::ZERO).then_some(Change::Move(by))
+                (by != DVec3::ZERO).then_some(Entry::Change(Change::Move(by)))
             }
             Edit::Size => {
                 let resized = sizes(ui, numbers, place.sizes, unit, enter_sizes);
@@ -63,7 +84,21 @@ pub fn show(
                 }
                 let (number, factor) = length_box::percentage(ui, place.scale);
                 numbers.push(&number.labelled_by(name.id));
-                resized.or(factor.map(Change::Scale))
+                resized.or(factor.map(Change::Scale)).map(Entry::Change)
+            }
+            Edit::Rotate => {
+                let turned = angles(ui, numbers, place.turning);
+                ui.end_row();
+                let Turning {
+                    pivot, is_middle, ..
+                } = place.turning;
+                let by = distances(ui, numbers, "Pivot", pivot, unit);
+                let to_middle = ui.add_enabled(!is_middle, Button::new("Centre"));
+                let to_middle = to_middle.on_hover_text("Put the pivot back in the middle");
+                if to_middle.clicked() {
+                    return Some(Entry::Pivot(None));
+                }
+                turned.or((by != DVec3::ZERO).then_some(Entry::Pivot(Some(pivot + by))))
             }
         });
         rows.inner
@@ -98,6 +133,21 @@ fn distances(
         added[axis as usize] = entered.map_or(0.0, |entered| entered - shown);
     }
     added
+}
+
+/// Shows how far a body has been turned about each axis, and returns a new angle that was typed.
+fn angles(ui: &mut Ui, numbers: &mut Numbers, turning: Turning) -> Option<Entry> {
+    ui.label("Turn by");
+    let mut turned = None;
+    for axis in Axis::ALL {
+        let name = name_of(ui, axis.name(), axis);
+        let is_turning = axis == turning.axis;
+        let shown = if is_turning { turning.degrees } else { 0.0 };
+        let (number, entered) = length_box::degrees(ui, shown);
+        numbers.push(&number.labelled_by(name.id));
+        turned = turned.or(entered.map(|degrees| Entry::Turn(axis, degrees)));
+    }
+    turned
 }
 
 /// Shows every size, and returns a new one that was typed. With `enter`, typing starts in the first
@@ -135,7 +185,9 @@ fn sizes(
         if can_change {
             numbers.push(&number);
         } else {
-            number.on_disabled_hover_text("There is a slope here, so only Scale can change it.");
+            number.on_disabled_hover_text(
+                "Only sides that face straight along an axis can be moved. Scale still works.",
+            );
         }
         let entered = entered.map(|length| Change::Resize { size, length });
         change = change.or(entered);
@@ -198,6 +250,9 @@ mod tests {
         /// The body that each was for.
         moved: Vec<BodyId>,
         dragged_by: DVec3,
+        turning: Turning,
+        /// Every angle and pivot asked for.
+        turns: Vec<Entry>,
         unit: LengthUnit,
         failure: Option<&'static str>,
         places: [Rect; 2],
@@ -222,6 +277,13 @@ mod tests {
                 moves: Vec::new(),
                 moved: Vec::new(),
                 dragged_by: DVec3::ZERO,
+                turning: Turning {
+                    pivot: PIVOT,
+                    is_middle: true,
+                    axis: Axis::X,
+                    degrees: 0.0,
+                },
+                turns: Vec::new(),
                 unit: LengthUnit::Millimetre,
                 failure: None,
                 places: [Rect::ZERO; 2],
@@ -250,17 +312,19 @@ mod tests {
                     by: self.dragged_by,
                     sizes: self.sizes.listed(),
                     scale: self.scale,
+                    turning: self.turning,
                 };
                 let enter = &mut self.enter_sizes;
                 let (strip, change) =
                     show(ctx, bar, self.edit, place, self.unit, self.failure, enter);
                 match change {
-                    Some(Change::Move(by)) => {
+                    Some(Entry::Change(Change::Move(by))) => {
                         self.moved.push(self.body);
                         self.moves.push(by);
                         self.position += by;
                     }
-                    Some(change) => {
+                    Some(turn @ (Entry::Turn(..) | Entry::Pivot(_))) => self.turns.push(turn),
+                    Some(Entry::Change(change)) => {
                         self.resized.push(change);
                         self.sizes = Sizes::of_box(change.bounds(self.sizes.bounds, DVec3::ZERO));
                     }
@@ -289,6 +353,57 @@ mod tests {
     }
 
     const START: DVec3 = DVec3::new(20.0, 35.0, 0.0);
+    const PIVOT: DVec3 = DVec3::new(12.0, 34.0, 56.0);
+
+    fn turning() -> Rig {
+        let mut rig = Rig::new(START);
+        rig.change_to(Edit::Rotate);
+        rig
+    }
+
+    #[test]
+    fn an_angle_or_pivot_is_typed_and_takes_effect_once() {
+        for (number, text, expected) in [
+            (0, "22.5", Entry::Turn(Axis::X, 22.5)),
+            (1, "-45", Entry::Turn(Axis::Y, -45.0)),
+            (2, "90", Entry::Turn(Axis::Z, 90.0)),
+            (3, "-300", Entry::Pivot(Some(PIVOT.with_x(-300.0)))),
+            (5, "0", Entry::Pivot(Some(PIVOT.with_z(0.0)))),
+        ] {
+            let mut rig = turning();
+            rig.type_at(number, text);
+            assert_eq!(rig.turns, [], "not until it is finished");
+            rig.press(Key::Enter);
+            rig.settle();
+            assert_eq!(rig.turns, [expected]);
+            assert_eq!((&rig.moves[..], &rig.resized[..]), (&[][..], &[][..]));
+        }
+    }
+
+    #[test]
+    fn the_angle_follows_a_drag() {
+        let mut rig = turning();
+        for words in ["Turn by", "Pivot", "0", "°", "12"] {
+            assert!(rig.screen.shows(words), "{words} in {:?}", rig.screen.words);
+        }
+        rig.turning.axis = Axis::Z;
+        rig.turning.degrees = -37.5;
+        rig.settle();
+        let [z, angle] = ["Z", "-37.5"].map(|words| rig.screen.space_of(words, 0));
+        assert!((z.center().y - angle.center().y).abs() < 2.0 && z.right() < angle.left());
+        assert_eq!(rig.turns, []);
+    }
+
+    #[test]
+    fn one_click_puts_a_pivot_back_in_the_middle() {
+        for (is_middle, expected) in [(false, &[Entry::Pivot(None)][..]), (true, &[])] {
+            let mut rig = turning();
+            rig.turning.is_middle = is_middle;
+            rig.settle();
+            rig.with(|screen, ui| screen.click("Centre", 0, ui));
+            assert_eq!(rig.turns, expected);
+        }
+    }
 
     #[test]
     fn a_position_is_typed_and_takes_effect_once_when_it_is_finished() {
@@ -361,7 +476,7 @@ mod tests {
         for unit in LengthUnit::ALL {
             let mut rig = Rig::new(DVec3::new(1.0 / 3.0, -25.4, 77_777.777_7));
             rig.unit = unit;
-            for edit in [Edit::Move, Edit::Size] {
+            for edit in [Edit::Move, Edit::Size, Edit::Rotate] {
                 rig.change_to(edit);
                 for _ in 0..12 {
                     rig.press(Key::Tab);
@@ -370,6 +485,7 @@ mod tests {
             }
             assert_eq!(rig.moves, [], "{unit:?}");
             assert_eq!(rig.resized, [], "{unit:?}");
+            assert_eq!(rig.turns, [], "{unit:?}");
         }
     }
 
@@ -494,7 +610,7 @@ mod tests {
         assert!(rig.screen.shows("40") && rig.screen.shows("33"));
         let at = rig.screen.find("40", 0);
         rig.with(|screen, ui| screen.hover(at, ui));
-        let reason = "There is a slope here, so only Scale can change it.";
+        let reason = "Only sides that face straight along an axis can be moved. Scale still works.";
         assert!(rig.screen.shows(reason));
         // Tab goes straight on to the scale.
         rig.type_at(1, "45");

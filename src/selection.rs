@@ -24,6 +24,7 @@ pub struct Selected {
 pub enum Edit {
     Move,
     Size,
+    Rotate,
 }
 
 /// What the last click did, which decides what a second one just after it means.
@@ -68,14 +69,14 @@ impl Selection {
             .map(|selected| selected.body)
     }
 
-    /// The body being moved or resized. Selecting one is not enough to start either.
+    /// The body being moved, resized or turned. Selecting one is not enough to start any of that.
     pub fn edited(&self) -> Option<(BodyId, Edit)> {
         self.body().zip(self.edit)
     }
 
     /// The body that dragging it anywhere moves.
     pub fn slides(&self) -> Option<BodyId> {
-        // While it is being resized, just missing a square must not move it.
+        // While it is being resized or turned, just missing a square or a ring must not move it.
         self.edited()
             .filter(|(_, edit)| *edit == Edit::Move)
             .map(|(body, _)| body)
@@ -343,8 +344,10 @@ mod tests {
         assert_eq!(selection.slides(), Some(BodyId(1)));
         selection.end_edit();
         assert_eq!(selection.slides(), None);
-        selection.start_edit(BodyId(1), Edit::Size);
-        assert_eq!(selection.slides(), None);
+        for edit in [Edit::Size, Edit::Rotate] {
+            selection.start_edit(BodyId(1), edit);
+            assert_eq!(selection.slides(), None);
+        }
         // As a merge or a new shape leaves it.
         selection.select_body(BodyId(2));
         assert_eq!(selection.slides(), None);
@@ -359,7 +362,7 @@ mod tests {
     #[test]
     fn moving_or_resizing_lasts_until_it_is_ended_or_something_else_is_selected() {
         let whole = part(1, Part::Whole);
-        for edit in [Edit::Move, Edit::Size] {
+        for edit in [Edit::Move, Edit::Size, Edit::Rotate] {
             let started = || {
                 let mut selection = Selection::default();
                 selection.start_edit(BodyId(1), edit);

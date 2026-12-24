@@ -133,6 +133,12 @@ pub fn percentage(factor: f64) -> String {
     format!("{}", (factor * 10_000.0).round() / 100.0)
 }
 
+/// An angle in degrees, with no more decimals than it needs.
+pub fn degrees(angle: f64) -> String {
+    // Adding nothing turns a negative zero into a plain one.
+    format!("{}", (angle * 1000.0).round() / 1000.0 + 0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::LengthUnit::*;

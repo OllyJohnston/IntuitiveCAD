@@ -16,21 +16,23 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 use crate::bodies::Bodies;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
-use crate::kernel::protocol::{Answer, BodyId, KernelCommand, Past};
+use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past};
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
-use crate::mover::{Carried, Grip, Mover};
+use crate::mover::{Carried, Grip, Hinge, Mover};
 use crate::opening_scene;
+use crate::pivot::Pivot;
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
+use crate::snap::Snap;
 use crate::ui;
 use crate::ui::body_menu::{BodyMenu, Choice, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::floor_tags::Space;
 use crate::ui::join_marks::JoinMarks;
 use crate::ui::marker::Marker;
-use crate::ui::move_strip::Place;
+use crate::ui::move_strip::{Entry, Place, Turning};
 use crate::ui::painter::EguiPainter;
 use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
@@ -38,9 +40,10 @@ use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
     edge_numbers, floor_tags, history_list, merge_strip, move_arrows, move_strip, shape_strip,
     size_handles, stats_readout, toolbar,
+    turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
-use crate::viewport::axes::WorkPlane;
+use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::camera::Camera;
 use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
@@ -48,10 +51,13 @@ use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_squares};
 use crate::viewport::handles::{self, Handle, SizeHandle, handle_under, size_handle_under};
 use crate::viewport::joins::{self, Join};
+use crate::viewport::landmarks::{self, Landmark};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::{Click, Navigator, Over};
 use crate::viewport::picking::{Aim, Part, Ray, body_under, edge_near, part_under, surface_under};
 use crate::viewport::renderer::{GpuMesh, Scene, SceneRenderer, View};
+use crate::viewport::rings::{self, Rings, reach_of};
+use crate::viewport::rotation::Rotation;
 use crate::viewport::sheet::{Pointing, Sheet};
 use crate::viewport::sizes::Sizes;
 use crate::viewport::targets::{RenderTargets, TargetSize};
@@ -65,6 +71,8 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How near an edge, in points, the pointer must be to be on it.
 const EDGE_REACH: f64 = 6.0;
+/// How near a corner, or the like, brings a pivot being dragged onto it.
+const LANDMARK_REACH: f64 = 12.0;
 
 /// Wakes the app to take in what the kernel has finished.
 #[derive(Debug)]
@@ -188,13 +196,28 @@ impl Preview {
     }
 }
 
-/// Something under the pointer to move the selected body by.
+/// Something under the pointer to change the selected body by.
 struct Hold {
     body: BodyId,
-    grip: Grip,
-    /// A point on it, or on the arrow.
-    near: DVec3,
+    held: Held,
     ray: Ray,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Held {
+    /// The body, or something to change it by, near a point on that.
+    Body(Grip, DVec3),
+    /// The point that it is turned about.
+    Pivot,
+}
+
+impl Held {
+    fn grip(self) -> Option<Grip> {
+        match self {
+            Self::Body(grip, _) => Some(grip),
+            Self::Pivot => None,
+        }
+    }
 }
 
 /// Everything that lives exactly as long as the window.
@@ -211,6 +234,7 @@ struct Session {
     preview: Option<Preview>,
     selection: Selection,
     mover: Mover,
+    pivot: Pivot,
     merger: Merger,
     /// What the kernel last said of the history.
     past: Past,
@@ -279,6 +303,7 @@ impl Session {
             preview: None,
             selection: Selection::default(),
             mover: Mover::default(),
+            pivot: Pivot::default(),
             merger: Merger::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
@@ -327,11 +352,20 @@ impl Session {
             self.mover.hear(&result);
             self.merger.hear(&result);
             let bodies = result.bodies();
+            let is_rebuilt = matches!(result, KernelResult::Rebuilt { .. });
             let device = &self.gpu.device;
             self.bodies
                 .apply(result, |mesh| GpuMesh::upload(device, mesh));
             for body in bodies {
                 show_as_it_will_be(&mut self.bodies, &self.mover, device, body);
+                if is_rebuilt
+                    && self.pivot.is_on(body)
+                    && let Some(index) = self.bodies.index_of(body)
+                {
+                    let middle = middle_of(&self.bodies, index);
+                    let mesh = &self.bodies.meshes()[index];
+                    self.pivot.check(&landmarks::landmarks(mesh, middle));
+                }
             }
             any = true;
         }
@@ -375,15 +409,14 @@ impl Session {
         let view_changed = self
             .navigator
             .window_event(event, over, self.bodies.meshes());
-        if let Some(Hold {
-            body,
-            grip,
-            near,
-            ray,
-        }) = hold
-            && let Some(sizes) = self.sizes(body)
-        {
-            self.mover.grab(body, grip, &sizes, near, ray);
+        if let Some(Hold { body, held, ray }) = hold {
+            match (held, self.sizes(body)) {
+                (Held::Body(grip, near), Some(sizes)) => {
+                    self.mover.grab(body, grip, &sizes, near, ray);
+                }
+                (Held::Body(..), None) => {}
+                (Held::Pivot, _) => self.pivot.grab(),
+            }
         }
         if was_gripping && !self.navigator.is_gripping() {
             self.let_go(!was_carrying || matches!(event, WindowEvent::Focused(false)));
@@ -426,21 +459,17 @@ impl Session {
         let cursor = self.navigator.cursor();
         let Edited { body, index, .. } = self.edited()?;
         let ray = camera.ray(cursor, viewport);
-        let (near, grip) = match self.handle_at(cursor) {
-            Some((grip, near)) => (near, grip),
+        let held = match self.handle_at(cursor) {
+            Some(held) => held,
             None if self.is_on_sliding(cursor) => {
                 let near = surface_under(ray, slice::from_ref(&self.bodies.meshes()[index]))?;
                 let plane = self.tools.locked_plane;
-                (near, Grip::Body(plane.unwrap_or(visible_plane(camera))))
+                let plane = plane.unwrap_or(visible_plane(camera));
+                Held::Body(Grip::Body(plane), near)
             }
             None => return None,
         };
-        Some(Hold {
-            body,
-            grip,
-            near,
-            ray,
-        })
+        Some(Hold { body, held, ray })
     }
 
     fn edited(&self) -> Option<Edited> {
@@ -459,8 +488,8 @@ impl Session {
                 .is_some_and(|edited| under() == Some(edited.index))
     }
 
-    /// The arrow, square or ring there to drag the selected body by, and where that is on it.
-    fn handle_at(&self, cursor: DVec2) -> Option<(Grip, DVec3)> {
+    /// Whatever is there to drag the selected body or its pivot by.
+    fn handle_at(&self, cursor: DVec2) -> Option<Held> {
         let Edited { index, edit, .. } = self.edited()?;
         let (camera, viewport) = (self.navigator.camera(), self.viewport());
         let scale = self.window.scale_factor();
@@ -469,12 +498,23 @@ impl Session {
             Edit::Move => {
                 let arrows = handles::handles(camera, viewport, sizes.bounds, scale);
                 let arrow = handle_under(&arrows, cursor, scale)?;
-                Some((Grip::Arrow(arrow.axis), arrow.base))
+                Some(Held::Body(Grip::Arrow(arrow.axis), arrow.base))
             }
             Edit::Size => {
                 let pulls = handles::size_handles(camera, viewport, &sizes, scale);
                 let handle = size_handle_under(&pulls, cursor, scale)?;
-                Some((Grip::Size(handle.pull), handle.place))
+                Some(Held::Body(Grip::Size(handle.pull), handle.place))
+            }
+            Edit::Rotate => {
+                let seen = Seen { camera, viewport };
+                let rings = rings_shown(seen, &self.bodies, index, &self.pivot, None, scale)?;
+                Some(match rings.under(cursor, scale)? {
+                    rings::Hold::Pivot => Held::Pivot,
+                    rings::Hold::Ring(axis, near) => {
+                        let hinge = hinge(&self.pivot, axis, middle_of(&self.bodies, index));
+                        Held::Body(Grip::Ring(hinge), near)
+                    }
+                })
             }
         }
     }
@@ -490,22 +530,52 @@ impl Session {
         self.targets.size.as_dvec2()
     }
 
-    /// Brings the body in hand to where the pointer is.
+    /// How dragging snaps, which holding Alt puts off.
+    fn snap(&self) -> Snap {
+        let mut snap = self.tools.snap;
+        snap.is_on &= !self.navigator.modifiers().alt_key();
+        snap
+    }
+
+    /// Brings the pivot in hand to where the pointer is on the body.
+    fn drag_pivot(&mut self) {
+        let Some(Edited { index, .. }) = self.edited() else {
+            return;
+        };
+        let snap = self.snap();
+        let camera = self.navigator.camera();
+        let viewport = self.viewport();
+        let marks = landmarks_shown(Seen { camera, viewport }, &self.bodies, index);
+        let aim = Aim {
+            reach: LANDMARK_REACH * self.window.scale_factor(),
+            ..self.aim(self.navigator.cursor(), self.viewport())
+        };
+        let mesh = &self.bodies.meshes()[index];
+        let unit = self.workspace.unit;
+        let place = landmarks::place_under(camera, aim, mesh, &marks, snap, unit);
+        if let Some(place) = place {
+            self.pivot.drag(place, middle_of(&self.bodies, index));
+        }
+    }
+
+    /// Brings the body or the pivot in hand to where the pointer is.
     fn carry(&mut self) {
+        if self.pivot.is_held() {
+            self.drag_pivot();
+        }
         let Some(&Carried { body, .. }) = self.mover.carried() else {
             return;
         };
         let camera = self.navigator.camera();
         let ray = camera.ray(self.navigator.cursor(), self.viewport());
-        let mut snap = self.tools.snap;
-        snap.is_on &= !self.navigator.modifiers().alt_key();
-        self.mover.carry(ray, snap, self.workspace.unit);
+        self.mover.carry(ray, self.snap(), self.workspace.unit);
         show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
-    /// Leaves the body in hand where it is, or puts it back.
+    /// Leaves the body or the pivot in hand where it is, or puts it back.
     fn let_go(&mut self, put_back: bool) {
         self.carry();
+        self.pivot.let_go(put_back);
         let Some(&Carried { body, .. }) = self.mover.carried() else {
             return;
         };
@@ -554,6 +624,8 @@ impl Session {
         self.record_frame_time();
         self.navigator.set_viewport(size.as_dvec2());
         self.navigator.advance(Instant::now());
+        let turned = self.edited().filter(|edited| edited.edit == Edit::Rotate);
+        self.pivot.follow(turned.map(|edited| edited.body));
         if self.navigator.is_carrying() {
             self.carry();
         }
@@ -583,8 +655,8 @@ impl Session {
         let is_carrying = self.navigator.is_carrying();
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
-            .and_then(|cursor| self.handle_at(cursor))
-            .map(|(grip, _)| grip);
+            .and_then(|cursor| self.handle_at(cursor));
+        let is_stepping = self.snap().is_on;
         let is_on_sliding = cursor.is_some_and(|cursor| self.is_on_sliding(cursor));
         // Whatever a body is dragged by is in front of what is behind it.
         let cursor = cursor.filter(|_| hovered.is_none());
@@ -594,12 +666,15 @@ impl Session {
             }
             // Each press of Escape does the first of these that it can: puts back what is being
             // dragged, ends typing, closes a list, puts a tool away, closes the panel, closes the
-            // history, ends moving or resizing, lets go of what is selected, and stops selecting.
+            // history, ends moving, resizing or turning, lets go of what is selected, and stops selecting.
             if let Some(&Carried { body, .. }) = self.mover.carried().filter(|_| is_carrying)
                 && ui::take_escape(ctx)
             {
                 self.mover.cancel();
                 show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
+            }
+            if is_carrying && self.pivot.is_held() && ui::take_escape(ctx) {
+                self.pivot.let_go(true);
             }
             let escape_is_free = !self.was_typing && !egui::Popup::is_any_open(ctx);
             if escape_is_free && self.tools.shape.is_some() && ui::take_escape(ctx) {
@@ -644,7 +719,9 @@ impl Session {
             let edited = Edited::find(&self.selection, &self.tools, &self.bodies);
             if let Some(Edited { body, index, edit }) = edited {
                 let sizes = sizes_of(&self.bodies, index);
-                let change = self.mover.carried().and_then(|carried| carried.change);
+                let carried = self.mover.carried();
+                let change = carried.and_then(|carried| carried.change);
+                let middle = middle_of(&self.bodies, index);
                 let place = Place {
                     position: sizes.position,
                     by: match change {
@@ -656,15 +733,38 @@ impl Session {
                         Some(Change::Scale(factor)) => factor,
                         _ => 1.0,
                     },
+                    turning: turning_of(&self.pivot, middle, carried),
                 };
                 let failure = self.mover.failure(body);
                 let enter = &mut self.enter_sizes;
-                let (space, change) = move_strip::show(ctx, bar, edit, place, unit, failure, enter);
+                let (space, entry) = move_strip::show(ctx, bar, edit, place, unit, failure, enter);
                 strip = space;
+                let offset = self.pivot.offset(middle);
+                let change = match entry {
+                    Some(Entry::Change(change)) => Some(change),
+                    Some(Entry::Turn(axis, degrees)) => {
+                        Rotation::new(axis, degrees, offset).map(Change::Rotate)
+                    }
+                    Some(Entry::Pivot(Some(at))) => {
+                        self.pivot.put(at, middle);
+                        None
+                    }
+                    Some(Entry::Pivot(None)) => {
+                        self.pivot.reset();
+                        None
+                    }
+                    None => None,
+                };
                 let command = change.and_then(|change| self.mover.ask(body, change, &sizes, unit));
                 if let Some(command) = command {
                     self.kernel.send(command);
                     show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
+                }
+                if entry.is_some() {
+                    // Taking hold of a ring can be what ended the typing.
+                    let middle = middle_of(&self.bodies, index);
+                    let pivot = self.pivot.offset(middle);
+                    self.mover.move_hinge(self.pivot.at(middle), pivot);
                 }
             } else {
                 self.enter_sizes = false;
@@ -752,7 +852,9 @@ impl Session {
                 asked.extend(list.asked.clone());
             }
             let focus = self.focus.and_then(|body| self.bodies.index_of(body));
-            let sized = focus.filter(|_| self.tools.show_sizes);
+            // They would be in the way of the rings, and turning changes none of them.
+            let is_turning = edited.is_some_and(|edited| edited.edit == Edit::Rotate);
+            let sized = focus.filter(|_| self.tools.show_sizes && !is_turning);
             let seen = Seen { camera, viewport };
             let carried = self.mover.carried().filter(|_| is_carrying);
             let pulls = edited.map_or_else(Vec::new, |Edited { index, edit, .. }| {
@@ -798,15 +900,35 @@ impl Session {
             );
             let mut taken = [sizes.taken.as_slice(), &space.taken].concat();
             if let Some(Edited { index, edit, .. }) = edited {
-                let shown = Handles {
-                    edit,
-                    pulls: &pulls,
-                    carried,
-                    hovered,
-                };
+                let is_dragging_pivot = is_carrying && self.pivot.is_held();
                 let bodies = &self.bodies;
-                taken.extend(show_handles(ctx, seen, bodies, index, shown, unit, room));
-                if carried.is_some() {
+                if edit == Edit::Rotate {
+                    let shown = Turned {
+                        pivot: &self.pivot,
+                        carried,
+                        hovered,
+                        is_stepping,
+                    };
+                    taken.extend(show_rings(ctx, seen, bodies, index, shown, room));
+                    if is_dragging_pivot {
+                        let marks = if is_stepping {
+                            landmarks_shown(seen, bodies, index)
+                        } else {
+                            Vec::new()
+                        };
+                        let at = self.pivot.at(middle_of(bodies, index));
+                        taken.extend(turn_rings::show_landmarks(ctx, seen, &marks, at, room));
+                    }
+                } else {
+                    let shown = Handles {
+                        edit,
+                        pulls: &pulls,
+                        carried,
+                        hovered: hovered.and_then(Held::grip),
+                    };
+                    taken.extend(show_handles(ctx, seen, bodies, index, shown, unit, room));
+                }
+                if carried.is_some() || is_dragging_pivot {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if hovered.is_some() || is_on_sliding {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -1003,6 +1125,10 @@ impl Session {
                 self.selection.start_edit(body, Edit::Move);
                 self.tools.select = true;
             }
+            (Choice::Rotate, Some(body)) => {
+                self.selection.start_edit(body, Edit::Rotate);
+                self.tools.select = true;
+            }
             (Choice::Delete, Some(body)) => self.delete(body),
         }
         self.window.request_redraw();
@@ -1014,6 +1140,7 @@ impl Session {
         };
         let to_floor = self.bodies.contacts()[index].to_floor();
         self.kernel.send(self.mover.snap_to_floor(body, to_floor));
+        self.pivot.shift(body, to_floor);
         show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
     }
 
@@ -1171,7 +1298,7 @@ fn joins_of(
         .collect()
 }
 
-/// The body being moved or resized, and its place among the others.
+/// The body being moved, resized or turned, and its place among the others.
 #[derive(Clone, Copy)]
 struct Edited {
     body: BodyId,
@@ -1186,13 +1313,6 @@ impl Edited {
         let index = bodies.index_of(body)?;
         Some(Self { body, index, edit })
     }
-}
-
-/// How the scene is looked at, with the size of the window in pixels.
-#[derive(Clone, Copy)]
-struct Seen<'a> {
-    camera: &'a Camera,
-    viewport: DVec2,
 }
 
 /// What a selected body can be dragged by, which depends on what is being done to it.
@@ -1218,7 +1338,7 @@ fn arrows_shown(
             sizes.bounds,
             ctx.pixels_per_point().into(),
         ),
-        Edit::Size => Vec::new(),
+        Edit::Size | Edit::Rotate => Vec::new(),
     }
 }
 
@@ -1239,7 +1359,7 @@ fn pulls_shown(
             let held = SizeHandle::new(camera, viewport, sizes, pull);
             held.into_iter().collect()
         }
-        Some(Grip::Arrow(_) | Grip::Body(_)) | None => Vec::new(),
+        Some(Grip::Arrow(_) | Grip::Body(_) | Grip::Ring(_)) | None => Vec::new(),
     }
 }
 
@@ -1267,7 +1387,7 @@ fn show_handles(
     let (lit_arrow, lit_pull) = match carried.map(|carried| carried.grip).or(hovered) {
         Some(Grip::Arrow(axis)) => (Some(axis), None),
         Some(Grip::Size(pull)) => (None, Some(pull)),
-        Some(Grip::Body(_)) | None => (None, None),
+        Some(Grip::Body(_) | Grip::Ring(_)) | None => (None, None),
     };
     let resized = carried.filter(|_| lit_pull.is_some());
     let arrows = arrows_shown(seen, &sizes, edit, ctx);
@@ -1285,6 +1405,105 @@ fn show_handles(
     });
     taken.extend(label);
     taken
+}
+
+/// The point that a body turns about unless its pivot is moved.
+fn middle_of(bodies: &Bodies<GpuMesh>, index: usize) -> DVec3 {
+    bodies.meshes()[index].balance_point(bodies.contacts()[index].bounds)
+}
+
+/// Everywhere on the body at `index` that its pivot goes to of its own accord while being dragged.
+fn landmarks_shown(
+    Seen { camera, viewport }: Seen<'_>,
+    bodies: &Bodies<GpuMesh>,
+    index: usize,
+) -> Vec<Landmark> {
+    let all = landmarks::landmarks(&bodies.meshes()[index], middle_of(bodies, index));
+    landmarks::in_sight(camera, viewport, all, bodies.meshes())
+}
+
+/// The line along an axis to turn a body with this middle about.
+fn hinge(pivot: &Pivot, axis: Axis, middle: DVec3) -> Hinge {
+    Hinge {
+        axis,
+        at: pivot.at(middle),
+        pivot: pivot.offset(middle),
+    }
+}
+
+/// What the ring in hand turns its body about.
+fn held_hinge(carried: Option<&Carried>) -> Option<Hinge> {
+    match carried?.grip {
+        Grip::Ring(hinge) => Some(hinge),
+        _ => None,
+    }
+}
+
+/// What the strip says of a body with this middle while it is being turned.
+fn turning_of(pivot: &Pivot, middle: DVec3, carried: Option<&Carried>) -> Turning {
+    let held = held_hinge(carried).zip(carried);
+    Turning {
+        pivot: held.map_or(pivot.at(middle), |(hinge, _)| hinge.at),
+        is_middle: pivot.offset(middle).is_none(),
+        axis: held.map_or(Axis::X, |(hinge, _)| hinge.axis),
+        degrees: held.map_or(0.0, |(_, carried)| turn_rings::degrees_of(carried)),
+    }
+}
+
+/// The rings to show around the body at `index`. While it is `carried` by one, they stay where they
+/// were when it was taken hold of.
+fn rings_shown(
+    Seen { camera, viewport }: Seen<'_>,
+    bodies: &Bodies<GpuMesh>,
+    index: usize,
+    pivot: &Pivot,
+    carried: Option<&Carried>,
+    scale: f64,
+) -> Option<Rings> {
+    let middle = middle_of(bodies, index);
+    let at = held_hinge(carried).map_or(pivot.at(middle), |hinge| hinge.at);
+    let reach = reach_of(&bodies.meshes()[index], middle);
+    Rings::new(camera, viewport, at, reach, bodies.meshes(), scale)
+}
+
+/// What a selected body is being turned by.
+#[derive(Clone, Copy)]
+struct Turned<'a> {
+    pivot: &'a Pivot,
+    carried: Option<&'a Carried>,
+    hovered: Option<Held>,
+    is_stepping: bool,
+}
+
+/// Draws the rings and the pivot of the body at `index`, along with what has come of turning it so
+/// far. Returns the space that labels must keep clear of.
+fn show_rings(
+    ctx: &egui::Context,
+    seen: Seen<'_>,
+    bodies: &Bodies<GpuMesh>,
+    index: usize,
+    shown: Turned<'_>,
+    room: egui::Rect,
+) -> Vec<egui::Rect> {
+    let Turned {
+        pivot,
+        carried,
+        hovered,
+        is_stepping,
+    } = shown;
+    let scale = ctx.pixels_per_point().into();
+    let Some(rings) = rings_shown(seen, bodies, index, pivot, carried, scale) else {
+        return Vec::new();
+    };
+    if let Some((carried, before)) = carried.zip(bodies.settled(index)) {
+        size_handles::show_before(ctx, seen.camera, seen.viewport, before, carried);
+    }
+    let lit = hovered.and_then(|held| match held {
+        Held::Pivot => Some(rings::Hold::Pivot),
+        Held::Body(Grip::Ring(hinge), near) => Some(rings::Hold::Ring(hinge.axis, near)),
+        Held::Body(..) => None,
+    });
+    turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
 }
 
 /// How every body stands on the floor, and the shape not yet in place as well.

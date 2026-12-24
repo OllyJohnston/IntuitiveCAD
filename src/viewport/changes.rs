@@ -6,6 +6,7 @@ use glam::DVec3;
 use super::axes::Axis;
 use super::floor_contact::FloorContact;
 use super::mesh::Mesh;
+use super::rotation::Rotation;
 use super::round::Round;
 use super::sizes::position_of;
 
@@ -73,10 +74,11 @@ pub enum Change {
     },
     /// Makes all of a body this many times as big, keeping the point it is placed by.
     Scale(f64),
+    Rotate(Rotation),
 }
 
 impl Change {
-    /// What becomes of the box around a body that is placed by its `position`.
+    /// What becomes of the box around a body that is placed by its `position`, unless it is turned.
     pub fn bounds(self, bounds: [DVec3; 2], position: DVec3) -> [DVec3; 2] {
         let mut to = bounds.map(|corner| self.goes_to(corner, bounds, position));
         if let Self::Resize {
@@ -100,9 +102,14 @@ impl Change {
     pub fn apply(self, mesh: &Mesh, contact: &FloorContact) -> Option<(Mesh, FloorContact)> {
         let (bounds, position) = (contact.bounds, position_of(mesh, contact));
         let mut mesh = match self {
+            Self::Rotate(rotation) => return rotation.apply(mesh, contact),
             Self::Move(by) => mesh.moved(by),
             _ => mesh.reshaped(|point| self.goes_to(point, bounds, position)),
         };
+        if let Self::Resize { .. } = self {
+            // It takes the kernel to work that out.
+            mesh.middle = None;
+        }
         mesh.reach = mesh.reach.map(|_| self.bounds(bounds, position));
         for round in &mut mesh.rounds {
             round.radius = self.radius(round, bounds);
@@ -111,10 +118,12 @@ impl Change {
         Some((mesh, contact))
     }
 
-    /// What becomes of a point of a body.
+    /// What becomes of a point of a body, unless that is turned.
     pub fn goes_to(self, point: DVec3, bounds: [DVec3; 2], position: DVec3) -> DVec3 {
         match self {
             Self::Move(by) => point + by,
+            // Where a turn takes a point depends on more than these.
+            Self::Rotate(_) => point,
             Self::Scale(factor) => position + (point - position) * factor,
             Self::Resize { size, length } => {
                 let grown = length - size.within(bounds);
@@ -151,7 +160,7 @@ impl Change {
                 size: size @ Size::Diameter(_),
                 length,
             } if (round.radius - size.within(bounds) / 2.0).abs() < TOLERANCE => length / 2.0,
-            Self::Move(_) | Self::Resize { .. } => round.radius,
+            Self::Move(_) | Self::Resize { .. } | Self::Rotate(_) => round.radius,
         }
     }
 }

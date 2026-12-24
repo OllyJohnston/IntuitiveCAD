@@ -63,8 +63,8 @@ impl FloorContact {
             z => Standing::Below(-z),
         };
         let passes_through = matches!(standing, Standing::Below(_)) && max.z > TOLERANCE;
-        let resting: Vec<_> = round_sides()
-            .filter_map(Round::lowest)
+        let lowest = || round_sides().filter_map(Round::lowest);
+        let resting: Vec<_> = lowest()
             .filter(|ends| ends.iter().all(|end| is_level(*end, min.z)))
             .collect();
         let mut outline: Vec<_> = if passes_through {
@@ -75,7 +75,7 @@ impl FloorContact {
         if !passes_through {
             outline.extend(resting.iter().map(|ends| ends.map(DVec3::truncate)));
         }
-        points.extend(resting.into_iter().flatten());
+        points.extend(lowest().flatten());
         points.retain(|point| is_level(*point, min.z));
         Some(Self {
             standing,
@@ -418,5 +418,22 @@ mod tests {
     #[test]
     fn an_empty_mesh_stands_nowhere() {
         assert!(FloorContact::of(&Mesh::default()).is_none());
+    }
+
+    #[test]
+    fn a_leaning_cylinder_stands_on_one_point_of_its_rim() {
+        let along = DVec3::new(30.0, 0.0, 40.0);
+        let base = DVec3::new(100.0, 20.0, 0.0);
+        let low = DVec3::new(100.0 + 8.0 * 0.8, 20.0, -8.0 * 0.6);
+        for lift in [0.0, -low.z, 12.0] {
+            let base = base + DVec3::Z * lift;
+            let rod = Mesh::rod([base, base + along], 8.0, Vec3::ONE);
+            let corners = FloorContact::of(&rod).expect("not empty").corners;
+            let is_low = |corner: &DVec3| corner.abs_diff_eq(low + DVec3::Z * lift, 1e-5);
+            assert!(
+                !corners.is_empty() && corners.iter().all(is_low),
+                "{corners:?}"
+            );
+        }
     }
 }

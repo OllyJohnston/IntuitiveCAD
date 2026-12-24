@@ -101,7 +101,7 @@ pub fn show_distance(
             to_point(origin?, scale),
             Align2::RIGHT_CENTER,
         ),
-        Grip::Size(_) => return None,
+        Grip::Size(_) | Grip::Ring(_) => return None,
     };
     let by = match change {
         Some(Change::Move(by)) => by,
@@ -119,7 +119,7 @@ fn wording(grip: Grip, by: DVec3, unit: LengthUnit) -> String {
             let [a, b] = plane.axes();
             format!("{} {}   {} {}", a.name(), along(a), b.name(), along(b))
         }
-        Grip::Size(_) => String::new(),
+        Grip::Size(_) | Grip::Ring(_) => String::new(),
     }
 }
 

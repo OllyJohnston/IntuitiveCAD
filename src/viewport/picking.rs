@@ -79,6 +79,15 @@ pub fn body_under(ray: Ray, bodies: &[Mesh]) -> Option<usize> {
     nearest_body(ray, bodies).map(|(body, _)| body)
 }
 
+/// Whether a point is inside the window with nothing in front of it.
+pub fn is_seen(camera: &Camera, viewport: DVec2, point: DVec3, bodies: &[Mesh]) -> bool {
+    camera.pixel_of(point, viewport).is_some_and(|pixel| {
+        let is_inside = pixel.cmpge(DVec2::ZERO).all() && pixel.cmple(viewport).all();
+        let tolerance = point.distance(camera.eye()) * TOUCHING;
+        is_inside && is_in_sight(camera.ray(pixel, viewport), point, bodies, tolerance)
+    })
+}
+
 /// Whether nothing comes between the start of the ray and a point on it, give or take `tolerance`.
 pub fn is_in_sight(ray: Ray, point: DVec3, bodies: &[Mesh], tolerance: f64) -> bool {
     let reach = (point - ray.origin).dot(ray.direction) - tolerance;

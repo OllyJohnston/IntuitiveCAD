@@ -79,6 +79,15 @@ impl WorkPlane {
         }
     }
 
+    /// The plane that an axis is at right angles to.
+    pub fn across(axis: Axis) -> Self {
+        match axis {
+            Axis::X => Self::YZ,
+            Axis::Y => Self::XZ,
+            Axis::Z => Self::XY,
+        }
+    }
+
     /// The axis the plane faces along, which also gives the plane its colour.
     pub fn normal(self) -> Axis {
         match self {

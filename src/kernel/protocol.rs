@@ -7,6 +7,7 @@ use glam::{DVec3, Vec3};
 use crate::viewport::changes::{Change, Size};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
+use crate::viewport::rotation::Rotation;
 
 /// Names a body. The app chooses these, so it can refer to a body before that has been made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -63,6 +64,11 @@ pub enum KernelCommand {
         body: BodyId,
         factor: f64,
     },
+    /// Turns a body about a point.
+    RotateBody {
+        body: BodyId,
+        rotation: Rotation,
+    },
     /// Shifts a body without changing anything else about it.
     MoveBody {
         body: BodyId,
@@ -116,6 +122,7 @@ impl Change {
             Self::Move(by) => KernelCommand::MoveBody { body, by },
             Self::Resize { size, length } => KernelCommand::ResizeBody { body, size, length },
             Self::Scale(factor) => KernelCommand::ScaleBody { body, factor },
+            Self::Rotate(rotation) => KernelCommand::RotateBody { body, rotation },
         }
     }
 }
@@ -134,6 +141,7 @@ impl KernelCommand {
             | Self::ExtrudeFace { body, .. }
             | Self::ResizeBody { body, .. }
             | Self::ScaleBody { body, .. }
+            | Self::RotateBody { body, .. }
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
@@ -176,6 +184,7 @@ impl KernelCommand {
             Self::ExtrudeFace { .. } => "ExtrudeFace",
             Self::ResizeBody { .. } => "ResizeBody",
             Self::ScaleBody { .. } => "ScaleBody",
+            Self::RotateBody { .. } => "RotateBody",
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",

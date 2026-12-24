@@ -8,7 +8,7 @@ use glam::DVec3;
 
 use super::{BACKDROP, MARGIN, PANEL_GAP, to_color};
 use crate::kernel::protocol::{BodyId, Boolean, KernelCommand, Past, Row, RowState, StepId, Turn};
-use crate::units::{LengthUnit, percentage};
+use crate::units::{LengthUnit, degrees, percentage};
 use crate::viewport::axes::Axis;
 use crate::viewport::guides::OVERHANG_COLOR;
 
@@ -281,6 +281,13 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         KernelCommand::ScaleBody { factor, .. } => {
             [format!("Scale {name}"), format!("{}%", percentage(*factor))]
         }
+        KernelCommand::RotateBody { rotation, .. } => {
+            let by = degrees(rotation.degrees);
+            [
+                format!("Rotate {name}"),
+                format!("{} {by}°", rotation.axis.name()),
+            ]
+        }
         KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
         KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
         KernelCommand::FilletEdges { radius, .. } => {
@@ -341,6 +348,7 @@ mod tests {
     use super::*;
     use crate::ui::test_support::Screen;
     use crate::viewport::changes::{End, Size};
+    use crate::viewport::rotation::Rotation;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const ROOM: Rect = Rect::from_min_max(pos2(12.0, 12.0), pos2(400.0, 500.0));
@@ -359,6 +367,18 @@ mod tests {
         KernelCommand::MoveBody {
             body: BodyId(6),
             by,
+        }
+    }
+
+    #[test]
+    fn a_turn_says_about_which_axis_and_how_far() {
+        for (axis, degrees, expected) in [(Axis::Z, 30.0, "Z 30°"), (Axis::X, -22.5, "X -22.5°")]
+        {
+            let rotation = Rotation::new(axis, degrees, None).expect("a turn");
+            let body = BodyId(6);
+            let command = KernelCommand::RotateBody { body, rotation };
+            let row = row(0, command, RowState::InEffect);
+            assert_eq!(describe(&row, UNIT), ["Rotate box 1", expected]);
         }
     }
 

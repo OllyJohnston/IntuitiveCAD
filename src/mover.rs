@@ -9,12 +9,27 @@ use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::changes::{Change, Size};
 use crate::viewport::picking::{MIN_SLOPE, Ray, plane_under};
+use crate::viewport::rotation::{FULL_TURN, Rotation};
 use crate::viewport::sizes::{Pull, Side, Sizes, corner_of};
 
 /// How far from the origin, in millimetres, a body can be moved.
 pub const REACH: f64 = 100_000.0;
 /// How finely dragging scales a body while snapping is on.
 const SCALE_STEP: f64 = 0.01;
+/// The steps, in degrees, that dragging turns a body in while snapping is on.
+pub const TURN_STEP: f64 = 15.0;
+/// How many steps to a degree there are while it is off.
+const FINE_STEPS: f64 = 10.0;
+
+/// The line that a body turns about.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hinge {
+    pub axis: Axis,
+    /// A point on it.
+    pub at: DVec3,
+    /// That point as a [`Rotation`] has it.
+    pub pivot: Option<DVec3>,
+}
 
 /// What the pointer has hold of, which decides how a body can change.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +40,8 @@ pub enum Grip {
     Body(WorkPlane),
     /// Something on the body that changes its size.
     Size(Pull),
+    /// The ring around a hinge.
+    Ring(Hinge),
 }
 
 impl Grip {
@@ -32,7 +49,7 @@ impl Grip {
         match self {
             Self::Arrow(own) => own == axis,
             Self::Body(plane) => plane.axes().contains(&axis),
-            Self::Size(_) => false,
+            Self::Size(_) | Self::Ring(_) => false,
         }
     }
 }
@@ -59,6 +76,8 @@ pub struct Carried {
     pub from: DVec3,
     /// The point that stays under the pointer.
     held: DVec3,
+    /// How far it has been turned in all, in degrees, which can be more than once round.
+    wound: f64,
     /// What has come of it so far.
     pub change: Option<Change>,
 }
@@ -70,6 +89,11 @@ impl Carried {
             Grip::Body(plane) => {
                 let origin = ray.origin - from;
                 return plane_under(Ray { origin, ..ray }, plane).map(|by| from + by);
+            }
+            Grip::Ring(Hinge { axis, at, .. }) => {
+                let origin = ray.origin - at;
+                let across = WorkPlane::across(axis);
+                return plane_under(Ray { origin, ..ray }, across).map(|by| at + by);
             }
             Grip::Arrow(axis) => axis.direction(),
             Grip::Size(Pull::Side(side)) => side.end.outwards(side.axis),
@@ -114,7 +138,34 @@ impl Carried {
                 let factor = factor.clamp(least, most);
                 (factor != 1.0).then_some(Change::Scale(factor))
             }
+            Grip::Ring(Hinge { axis, pivot, .. }) => {
+                let wound = if snap.is_on {
+                    (self.wound / TURN_STEP).round() * TURN_STEP
+                } else {
+                    (self.wound * FINE_STEPS).round() / FINE_STEPS
+                };
+                Rotation::new(axis, wound, pivot).map(Change::Rotate)
+            }
         }
+    }
+
+    /// Follows the pointer round a hinge to `aimed_at`, the shorter way from where it was.
+    fn wind(&mut self, Hinge { axis, at, .. }: Hinge, aimed_at: DVec3) {
+        let [from, to] = [self.held - at, aimed_at - at];
+        let sideways = from.cross(to).dot(axis.direction());
+        let angle = sideways.atan2(from.dot(to)).to_degrees();
+        let half = FULL_TURN / 2.0;
+        self.wound += (angle - self.wound + half).rem_euclid(FULL_TURN) - half;
+    }
+
+    /// Which way the point held is from the hinge, now that it has been turned.
+    pub fn arm(&self, Hinge { axis, at, .. }: Hinge) -> [DVec3; 2] {
+        let from = (self.held - at).normalize_or(axis.direction().any_orthonormal_vector());
+        let to = match self.change {
+            Some(Change::Rotate(rotation)) => rotation.matrix() * from,
+            _ => from,
+        };
+        [from, to]
     }
 
     /// How long to make a size by pulling a side this far. Flat sides come to rest on whole steps
@@ -153,7 +204,8 @@ fn scale_limits([min, max]: [DVec3; 2]) -> [f64; 2] {
 fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> {
     let (least, most) = SIZE_LIMITS;
     let is_within = match change {
-        Change::Move(_) => true,
+        // What they come to is put right as they are asked for.
+        Change::Move(_) | Change::Rotate(_) => true,
         Change::Resize { size, length } => {
             let side = sizes.sides.iter().find(|side| side.size == size);
             if length >= least && side.is_some_and(|side| length < side.least) {
@@ -188,6 +240,7 @@ impl Mover {
             bounds: sizes.bounds,
             from: sizes.position,
             held: near,
+            wound: 0.0,
             change: None,
         };
         carried.held = carried.aimed_at(near, ray).unwrap_or(near);
@@ -200,6 +253,9 @@ impl Mover {
         if let Some(carried) = &mut self.carried
             && let Some(aimed_at) = carried.aimed_at(carried.held, ray)
         {
+            if let Grip::Ring(hinge) = carried.grip {
+                carried.wind(hinge, aimed_at);
+            }
             carried.change = carried.change_for(aimed_at, snap, unit);
         }
     }
@@ -236,7 +292,9 @@ impl Mover {
     /// Takes note of a change that the kernel is about to be asked for.
     fn expect(&mut self, body: BodyId, change: Change) -> KernelCommand {
         self.failure = None;
-        if let Some(carried) = self.carried.as_mut().filter(|carried| carried.body == body) {
+        let is_turned = matches!(change, Change::Rotate(_));
+        let carried = self.carried.as_mut().filter(|carried| carried.body == body);
+        if let Some(carried) = carried.filter(|_| !is_turned) {
             carried.bounds = change.bounds(carried.bounds, carried.from);
             if let Change::Move(by) = change {
                 carried.from += by;
@@ -244,6 +302,17 @@ impl Mover {
         }
         self.asked.push((body, change));
         change.command(body)
+    }
+
+    /// Goes on turning the body in hand about a point somewhere else, as it has moved.
+    pub fn move_hinge(&mut self, to: DVec3, pivot: Option<DVec3>) {
+        if let Some(carried) = &mut self.carried
+            && let Grip::Ring(hinge) = &mut carried.grip
+        {
+            carried.held += to - hinge.at;
+            hinge.at = to;
+            hinge.pivot = pivot;
+        }
     }
 
     pub fn carried(&self) -> Option<&Carried> {
@@ -311,7 +380,7 @@ impl Mover {
 
 #[cfg(test)]
 mod tests {
-    use glam::{DVec2, Vec3};
+    use glam::{DQuat, DVec2, Vec3};
 
     use super::*;
     use crate::kernel::protocol::Updated;
@@ -423,6 +492,84 @@ mod tests {
         let on_floor = Grip::Body(WorkPlane::XY);
         let mover = carried(on_floor, hovering, HELD + DVec3::X * 7.0, whole());
         assert_eq!(by(&mover), DVec3::X * 7.0);
+    }
+
+    const PIVOT: DVec3 = DVec3::new(15.0, 10.0, 5.0);
+
+    /// Drags a ring round through these angles, and returns how far that turns the body.
+    fn turned(axis: Axis, through: &[f64], snap: Snap) -> Option<Rotation> {
+        let camera = Camera::close_up();
+        let hinge = Hinge {
+            axis,
+            at: PIVOT,
+            pivot: Some(DVec3::X),
+        };
+        let start = axis.direction().any_orthonormal_vector() * 25.0;
+        let on_ring = |degrees: f64| {
+            let turn = DQuat::from_axis_angle(axis.direction(), degrees.to_radians());
+            towards(&camera, PIVOT + turn * start)
+        };
+        let mut mover = Mover::default();
+        let grip = Grip::Ring(hinge);
+        mover.grab(BODY, grip, &block(DVec3::ZERO), PIVOT + start, on_ring(0.0));
+        for &degrees in through {
+            mover.carry(on_ring(degrees), snap, UNIT);
+        }
+        match mover.carried().expect("held").change {
+            Some(Change::Rotate(rotation)) => Some(rotation),
+            None => None,
+            change => panic!("{change:?}"),
+        }
+    }
+
+    #[test]
+    fn a_ring_turns_a_body_as_far_as_the_pointer_goes_round() {
+        for axis in Axis::ALL {
+            for (through, snap, expected) in [
+                (&[33.4][..], FREE, 33.4),
+                (&[-71.26], FREE, -71.3),
+                (&[33.4], whole(), 30.0),
+                (&[-38.0], whole(), -45.0),
+                (&[90.0, 170.0, 195.0], whole(), 195.0),
+                (&[-90.0, -170.0, -260.0], whole(), -255.0),
+                (&[120.0, 240.0, 359.0, 400.0], FREE, 40.0),
+            ] {
+                let rotation = turned(axis, through, snap).expect("a turn");
+                assert_eq!((rotation.axis, rotation.pivot), (axis, Some(DVec3::X)));
+                let by = rotation.degrees;
+                assert!((by - expected).abs() < 1e-9, "{axis:?} {through:?}: {by}");
+            }
+            for through in [&[5.0][..], &[60.0, 2.0], &[120.0, 240.0, 358.0]] {
+                assert_eq!(turned(axis, through, whole()), None, "{through:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_that_was_typed_before_taking_hold_does_not_make_it_jump() {
+        let camera = Camera::close_up();
+        let hinge = |at| Hinge {
+            axis: Axis::X,
+            at,
+            pivot: None,
+        };
+        let held = PIVOT + DVec3::Z * 25.0;
+        let mut mover = Mover::default();
+        let grip = Grip::Ring(hinge(PIVOT));
+        mover.grab(
+            BODY,
+            grip,
+            &block(DVec3::ZERO),
+            held,
+            towards(&camera, held),
+        );
+        // Put back on the floor, its middle is higher up.
+        mover.move_hinge(PIVOT + DVec3::Z * 6.0, None);
+        let aimed = held + DVec3::Z * 6.0;
+        mover.carry(towards(&camera, aimed), FREE, UNIT);
+        let carried = mover.carried().expect("held");
+        assert_eq!(carried.change, None);
+        assert_eq!(carried.grip, Grip::Ring(hinge(PIVOT + DVec3::Z * 6.0)));
     }
 
     #[test]

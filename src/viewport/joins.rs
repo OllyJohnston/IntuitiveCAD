@@ -570,7 +570,7 @@ impl Region {
 
 #[cfg(test)]
 mod tests {
-    use glam::{DQuat, Vec3};
+    use glam::{DMat3, Vec3};
 
     use super::*;
     use crate::viewport::box_edges::edges_of;
@@ -765,15 +765,8 @@ mod tests {
 
     /// The same body turned about a slanting line.
     fn turned(mesh: &Mesh) -> Mesh {
-        let turn = DQuat::from_axis_angle(DVec3::new(1.0, 2.0, 3.0).normalize(), 0.5);
-        let mut turned = mesh.reshaped(|point| turn * point);
-        for vertex in &mut turned.vertices {
-            vertex.normal = (turn * vertex.normal.as_dvec3()).as_vec3();
-        }
-        for edge in &mut turned.edges {
-            edge.faces = edge.faces.map(|face| turn * face);
-        }
-        turned
+        let turn = DMat3::from_axis_angle(DVec3::new(1.0, 2.0, 3.0).normalize(), 0.5);
+        mesh.turned(turn, DVec3::ZERO)
     }
 
     #[test]

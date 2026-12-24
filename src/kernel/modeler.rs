@@ -219,6 +219,7 @@ mod tests {
     use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::mesh::Mesh;
+    use crate::viewport::rotation::Rotation;
 
     const BLOCK: BodyId = BodyId(1);
     const DRILL: BodyId = BodyId(2);
@@ -523,6 +524,43 @@ mod tests {
             radius: 2.0,
         });
         assert!(updated(rounded).1.indices.len() > corners);
+    }
+
+    #[test]
+    fn a_body_still_turns_about_itself_when_an_earlier_move_is_switched_off() {
+        let turn = KernelCommand::RotateBody {
+            body: BLOCK,
+            rotation: Rotation {
+                axis: Axis::X,
+                degrees: 40.0,
+                pivot: None,
+            },
+        };
+        let middle = |modeler: &Modeler| modeler.bodies[&BLOCK].shape.solid.center();
+        let mut modeler = modeler();
+        updated(modeler.execute(turn.clone()));
+        let without = middle(&modeler);
+        let mut modeler = self::modeler();
+        let row = modeler.past().rows.len();
+        updated(modeler.execute(slide(DVec3::new(120.0, 35.0, 0.0))));
+        updated(modeler.execute(turn));
+        rebuilt(switch(&mut modeler, row, false));
+        assert!(middle(&modeler).abs_diff_eq(without, 1e-9));
+    }
+
+    #[test]
+    fn a_turn_that_makes_no_sense_is_turned_down() {
+        let mut modeler = modeler();
+        for degrees in [f64::NAN, f64::INFINITY] {
+            assert_refused(modeler.execute(KernelCommand::RotateBody {
+                body: BLOCK,
+                rotation: Rotation {
+                    axis: Axis::Z,
+                    degrees,
+                    pivot: None,
+                },
+            }));
+        }
     }
 
     #[test]
