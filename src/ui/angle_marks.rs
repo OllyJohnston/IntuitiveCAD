@@ -27,7 +27,7 @@ const LEAST_FACING: f64 = 0.15;
 const PIECES: u32 = 16;
 /// How far an edge is carried on past its corner, as a multiple of how far out the arc is.
 const CARRIED_ON: f64 = 1.4;
-const OUTSIDE_COLOR: Color32 = Color32::from_rgb(255, 165, 80);
+pub(super) const OUTSIDE_COLOR: Color32 = Color32::from_rgb(255, 165, 80);
 /// How wide the space along an arc is, in points.
 const ROOM: f32 = 6.0;
 /// Between an arc, or its corner, and the label.
@@ -41,8 +41,6 @@ const ASIDE: [f32; 5] = [0.0, 0.6, -0.6, 1.2, -1.2];
 
 pub struct AngleMark {
     pub text: String,
-    /// What to set a saw to, except for an angle inside a corner that has another outside it.
-    pub saw: Option<String>,
     /// Where the arc may go, best first.
     pub arcs: Vec<Arc>,
 }
@@ -68,16 +66,16 @@ pub struct Arc {
     pub points: Vec<Pos2>,
 }
 
-/// The angles outside the corners in sight of the body at index `measured`, and then those inside
-/// them, each time with the side that is seen best first. `viewport` is in pixels, of which there are
-/// `scale` to a point.
+/// The angles outside the corners in sight of the body at index `measured`, and apart from those the
+/// ones inside them, each time with the side that is seen best first. `viewport` is in pixels, of
+/// which there are `scale` to a point.
 pub fn angle_marks(
     camera: &Camera,
     viewport: DVec2,
     bodies: &[Mesh],
     measured: usize,
     scale: f32,
-) -> Vec<AngleMark> {
+) -> [Vec<AngleMark>; 2] {
     let corners = facing_corners(camera, &bodies[measured]);
     let to_screen = |point| Some(to_point(camera.pixel_of(point, viewport)?, scale));
     let seen = |point| {
@@ -107,10 +105,6 @@ pub fn angle_marks(
     };
     let mark = |corner: &Corner, kind: Kind| AngleMark {
         text: units::corner_angle(corner.degrees()),
-        saw: (kind != Kind::Inside).then(|| {
-            let setting = units::corner_angle(corner.saw_setting());
-            format!("saw {setting}")
-        }),
         arcs: RADII
             .into_iter()
             .filter_map(|radius| arc(corner, kind, radius))
@@ -126,7 +120,7 @@ pub fn angle_marks(
     });
     let inside = corners.iter().filter(|corner| !corner.is_inward);
     let inside = inside.map(|corner| mark(corner, Kind::Inside));
-    outside.chain(inside).collect()
+    [outside.collect(), inside.collect()]
 }
 
 /// Where in the view the corners are that have an angle to show, in points.
@@ -220,24 +214,25 @@ mod tests {
 
     const VIEWPORT: DVec2 = DVec2::new(1280.0, 800.0);
 
-    fn marks(body: Mesh, middle: DVec3) -> Vec<AngleMark> {
+    fn marks(body: Mesh, middle: DVec3) -> [Vec<AngleMark>; 2] {
         let camera = Camera::looking_at(middle, middle + DVec3::X * 120.0);
         angle_marks(&camera, VIEWPORT, &[body], 0, 1.0)
     }
 
     #[test]
-    fn what_is_outside_comes_first_so_that_it_is_the_last_to_go_for_want_of_room() {
+    fn what_is_outside_is_apart_from_what_is_inside() {
         let ramp = test_scene::bodies().remove(4);
         let marks = marks(ramp, DVec3::new(-80.0, 45.0, 12.0));
-        let saws: Vec<_> = marks.iter().map(|mark| mark.saw.as_deref()).collect();
-        assert_eq!(saws.len(), 4);
-        assert!(saws[..2].contains(&Some("saw 36.87°")), "{saws:?}");
-        assert!(saws[..2].contains(&Some("saw 53.13°")), "{saws:?}");
-        assert_eq!(saws[2..], [None; 2]);
+        let words = marks.map(|marks| {
+            let mut words: Vec<_> = marks.into_iter().map(|mark| mark.text).collect();
+            words.sort_unstable();
+            words
+        });
+        assert_eq!(words, [["126.87°", "143.13°"], ["36.87°", "53.13°"]]);
     }
 
     #[test]
-    fn a_corner_with_the_body_all_around_it_has_one_angle_and_a_saw_setting() {
+    fn a_corner_with_the_body_all_around_it_has_one_angle() {
         // A slope running down onto the top of a plate that it is flush with.
         let edge = |to: DVec3, beside: DVec3| Edge {
             ends: [DVec3::ZERO, to],
@@ -248,12 +243,12 @@ mod tests {
             edge(DVec3::new(0.0, 40.0, 30.0), DVec3::new(0.0, -0.6, 0.8)),
             edge(-DVec3::Y * 40.0, DVec3::Z),
         ];
-        let marks = marks(body, DVec3::ZERO);
-        let [mark] = &marks[..] else {
-            panic!("{} angles", marks.len());
+        let [outside, inside] = marks(body, DVec3::ZERO);
+        assert!(inside.is_empty());
+        let [mark] = &outside[..] else {
+            panic!("{} angles", outside.len());
         };
         assert_eq!(mark.text, "143.13°");
-        assert_eq!(mark.saw.as_deref(), Some("saw 53.13°"));
         assert!(!mark.arcs.is_empty());
     }
 }

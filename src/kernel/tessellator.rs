@@ -174,6 +174,7 @@ mod tests {
     use crate::ui::angle_marks::angle_marks;
     use crate::viewport::camera::Camera;
     use crate::viewport::corners::Corner;
+    use crate::viewport::cuts::Cut;
     use crate::viewport::floor_contact::{FloorContact, drops};
     use crate::viewport::joins::{self, Alignment, Join};
     use crate::viewport::picking::Ray;
@@ -457,8 +458,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rib_has_its_angles_and_saw_settings_shown_against_what_it_is_joined_to() {
-        let outside = [("126.87°", "saw 36.87°"), ("143.13°", "saw 53.13°")];
+    fn a_rib_has_its_angles_shown_against_what_it_is_joined_to() {
         for (rib_start, look, inside) in [
             (15.0, DVec3::X, vec!["36.87°", "53.13°"]),
             (15.0, -DVec3::X, vec!["36.87°", "53.13°"]),
@@ -470,16 +470,37 @@ mod tests {
             let camera = Camera::looking_at(middle, middle + look * 130.0 + DVec3::Z * 25.0);
             let marks = angle_marks(&camera, DVec2::new(1280.0, 800.0), &[bracket], 0, 1.0);
             let place = format!("{rib_start} mm in, from {look}");
-            assert!(marks.iter().all(|mark| !mark.arcs.is_empty()), "{place}");
-            let mut shown: Vec<_> = marks
-                .iter()
-                .map(|mark| (mark.text.as_str(), mark.saw.as_deref()))
-                .collect();
-            shown.sort_unstable();
-            let outside = outside.map(|(text, saw)| (text, Some(saw)));
-            let inside = inside.into_iter().map(|text| (text, None));
-            let expected: Vec<_> = outside.into_iter().chain(inside).collect();
-            assert_eq!(shown, expected, "{place}");
+            let shown = marks.map(|marks| {
+                assert!(marks.iter().all(|mark| !mark.arcs.is_empty()), "{place}");
+                let mut words: Vec<_> = marks.into_iter().map(|mark| mark.text).collect();
+                words.sort_unstable();
+                words
+            });
+            assert_eq!(shown, [vec!["126.87°", "143.13°"], inside], "{place}");
+        }
+    }
+
+    #[test]
+    fn a_rib_joined_to_something_cannot_be_sawn_any_more() {
+        for rib_start in [0.0, 15.0] {
+            assert!(Cut::of(&bracket(rib_start)).is_empty(), "{rib_start} mm in");
+        }
+    }
+
+    #[test]
+    fn a_triangle_with_no_square_corner_has_a_cut_for_each_slope_and_none_for_its_base() {
+        let outline = [[0.0, 0.0], [60.0, 0.0], [30.0, 40.0]];
+        let outline = outline.map(|[y, z]| DVec3::new(0.0, y, z));
+        let roof = Shape::prism(&outline, DVec3::X * 20.0, GREY).expect("a good roof");
+        let roof = meshed(&roof);
+        let cuts = Cut::of(&roof);
+        assert_eq!(cuts.len(), 4, "both slopes, at both ends");
+        for cut in cuts {
+            assert!((roof.edges[cut.slope].length() - 50.0).abs() < 1e-9);
+            // Holding the other slope takes only 16.26°, but that has yet to be cut itself.
+            assert!((cut.setting - 36.870).abs() < 1e-3, "{}", cut.setting);
+            let held = cut.fence.expect("one side to hold").edge;
+            assert!((held.length() - 60.0).abs() < 1e-9);
         }
     }
 

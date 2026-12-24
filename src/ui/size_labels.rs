@@ -1,6 +1,7 @@
-//! The sizes of one body, each drawn along an edge that has it, and the angles beside its slopes.
+//! The sizes of one body, each drawn along an edge that has it, and the angles beside its slopes and
+//! how to cut them.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::ptr;
 use std::sync::Arc;
 
@@ -9,19 +10,21 @@ use egui::{Color32, FontId, Galley, LayerId, Painter, Pos2, Rect, Stroke, Stroke
 use glam::{DVec2, DVec3};
 
 use super::angle_marks::{AngleMark, Arc as AngleArc, angle_marks};
+use super::cut_marks::{CutMark, FENCE_COLOR, FenceMark};
 use super::floor_tags::Space;
 use super::floor_tags::description;
 use super::{BACKDROP, is_under_panel, to_color};
 use crate::units::LengthUnit;
 use crate::viewport::box_edges::Edge;
 use crate::viewport::camera::Camera;
+use crate::viewport::cuts::Cut;
 use crate::viewport::floor_contact::{Standing, drops};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::is_in_sight;
 
 const TEXT_SIZE: f32 = 14.0;
-/// Of what to set a saw to, below the angle that it is for.
-const SAW_TEXT_SIZE: f32 = 12.0;
+/// Of how to cut a slope.
+const CUT_TEXT_SIZE: f32 = 12.0;
 const TEXT_COLOR: Color32 = Color32::from_gray(245);
 /// For edges that run along no axis.
 pub(super) const SLOPE_COLOR: Color32 = Color32::from_gray(225);
@@ -45,7 +48,7 @@ const GAP: f32 = 5.0;
 /// The same where something else is on the middle of the line, such as a square to drag.
 const WIDE_GAP: f32 = 14.0;
 /// Where along a line its label may go, best first.
-const PLACES: [f32; 7] = [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9];
+pub(super) const PLACES: [f32; 7] = [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9];
 /// How much an edge must run across the view, rather than along it, to be worth measuring.
 const LEAST_SLANT: f64 = 0.1;
 /// How strongly edges lower in the view are preferred to ones further left.
@@ -63,8 +66,11 @@ const FINENESS: f64 = 1e-3;
 pub struct SizeLabels {
     sizes: Vec<Size>,
     angles: Vec<Angle>,
+    fences: Vec<PlacedFence>,
     /// The space taken up, in points.
     pub taken: Vec<Rect>,
+    /// Whether to say less of how to cut a slope, to leave more room.
+    is_brief: bool,
 }
 
 struct Size {
@@ -72,6 +78,21 @@ struct Size {
     label: Rect,
     text: Arc<Galley>,
     color: Color32,
+    /// The size alone, without what is said below it.
+    says: String,
+    cut: Option<SaidCut>,
+}
+
+/// What the label of a slope says of how to cut that.
+struct SaidCut {
+    mark: CutMark,
+    is_short: bool,
+}
+
+struct PlacedFence {
+    mark: FenceMark,
+    /// What to call it, if there is room.
+    label: Option<(Rect, Arc<Galley>)>,
 }
 
 struct Angle {
@@ -93,6 +114,7 @@ struct Measure {
     /// Whether this is the empty space beneath a part, whose label is best at the foot of the line,
     /// leaving what is behind in view.
     is_gap: bool,
+    cut: Option<CutMark>,
 }
 
 impl SizeLabels {
@@ -109,34 +131,85 @@ impl SizeLabels {
     ) -> Self {
         let gaps = gaps(camera, viewport, bodies, measured, unit);
         let [sizes, repeats] = measures(camera, viewport, bodies, measured, unit);
-        let angles = angle_marks(camera, viewport, bodies, measured, ctx.pixels_per_point());
-        let inside = angles.partition_point(|angle| angle.saw.is_some());
-        let (outside, inside) = angles.split_at(inside);
-        let fit = |first: &[&Measure]| {
+        let scale = ctx.pixels_per_point();
+        let [outside, inside] = angle_marks(camera, viewport, bodies, measured, scale);
+        let fit = |first: &[&Measure], is_brief: bool| {
             let is_first = |measure: &&Measure| first.iter().any(|other| ptr::eq(*other, *measure));
             let later = |measures| <[Measure]>::iter(measures).filter(|one| !is_first(one));
-            let mut placed = Self::default();
+            let mut placed = Self {
+                is_brief,
+                ..Self::default()
+            };
             placed.add_sizes(ctx, first.iter().copied(), space);
             // A size can go anywhere along its edge, but a corner is only in one place.
-            placed.add_angles(ctx, outside, space);
+            placed.add_angles(ctx, &outside, space);
             placed.add_sizes(ctx, later(&sizes), space);
-            placed.add_angles(ctx, inside, space);
+            placed.add_angles(ctx, &inside, space);
             placed.add_sizes(ctx, later(&repeats).chain(later(&gaps)), space);
+            // Last, as which ones there are changes with the pointer, and nothing else should.
+            placed.add_fences(ctx, space);
             placed
         };
-        let placed = fit(&[]);
-        let is_missing = |measure: &&Measure| !placed.gives(measure);
-        let missing: Vec<_> = gaps.iter().chain(&sizes).filter(is_missing).collect();
+        let missing_from = |placed: &Self| -> Vec<_> {
+            let measures = gaps.iter().chain(&sizes);
+            measures.filter(|measure| !placed.gives(measure)).collect()
+        };
+        let mut placed = fit(&[], false);
+        let mut missing = missing_from(&placed);
+        let is_crowded = !missing.is_empty() || placed.angles.len() < outside.len() + inside.len();
+        if is_crowded && placed.cuts().next().is_some() {
+            let brief = fit(&[], true);
+            let missing_then = missing_from(&brief);
+            let left_out =
+                |placed: &Self, missing: &[_]| (missing.len(), Reverse(placed.angles.len()));
+            if left_out(&brief, &missing_then) < left_out(&placed, &missing) {
+                (placed, missing) = (brief, missing_then);
+            }
+        }
         if missing.is_empty() {
             return placed;
         }
-        fit(&missing)
+        fit(&missing, placed.is_brief)
     }
 
-    /// Whether one of the labels says what this one would.
+    /// Whether the labels say everything that this one would.
     fn gives(&self, measure: &Measure) -> bool {
-        let mut texts = self.sizes.iter().map(|size| size.text.text());
-        texts.any(|text| text == measure.text)
+        let mut texts = self.sizes.iter().map(|size| &size.says);
+        texts.any(|text| *text == measure.text)
+            && measure.cut.as_ref().is_none_or(|cut| self.says_cut(cut))
+    }
+
+    fn says_cut(&self, cut: &CutMark) -> bool {
+        self.cuts().any(|(_, said)| said.mark.is_of_same_slope(cut))
+    }
+
+    /// How to cut each slope for which that is said, and where the size of the slope is.
+    fn cuts(&self) -> impl Iterator<Item = (&Line, &SaidCut)> {
+        let sizes = self.sizes.iter();
+        sizes.filter_map(|size| Some((&size.line, size.cut.as_ref()?)))
+    }
+
+    /// Shows what to hold against the fence for the slope nearest the pointer, and for any whose
+    /// label had no room to say so.
+    fn add_fences(&mut self, ctx: &egui::Context, space: &Space) {
+        let pointer = ctx.pointer_latest_pos();
+        let gap_to = |line: &Line| pointer.map_or(0.0, |pointer| line.gap_to(pointer));
+        let nearest = self.cuts().map(|(line, _)| gap_to(line)).enumerate();
+        let nearest = nearest.min_by(|(_, a), (_, b)| a.total_cmp(b));
+        let nearest = nearest.map(|(index, _)| index);
+        let cuts = self.cuts().enumerate();
+        let marks = cuts.filter(|(index, (_, cut))| cut.is_short || Some(*index) == nearest);
+        let marks: Vec<_> = marks
+            .filter_map(|(_, (_, cut))| cut.mark.fence(ctx.pixels_per_point()))
+            .collect();
+        for mark in marks {
+            let text = laid_out(ctx, &[("fence", CUT_TEXT_SIZE)]);
+            let mut places = mark.places(text.size() + 2.0 * PADDING);
+            let label = places.find(|label| self.is_free(ctx, *label, space));
+            self.taken.extend(mark.space().chain(label));
+            let label = label.map(|label| (label, text));
+            self.fences.push(PlacedFence { mark, label });
+        }
     }
 
     fn is_free(&self, ctx: &egui::Context, label: Rect, space: &Space) -> bool {
@@ -148,7 +221,7 @@ impl SizeLabels {
 
     fn add_angles(&mut self, ctx: &egui::Context, angles: &[AngleMark], space: &Space) {
         for angle in angles {
-            let text = laid_out(ctx, &angle.text, angle.saw.as_deref());
+            let text = laid_out(ctx, &[(&angle.text, TEXT_SIZE)]);
             let size = text.size() + 2.0 * PADDING;
             // It starts and ends on edges, so it may cross lines but not what is written on them.
             let covering: Vec<_> = self.labels().chain(space.taken.iter().copied()).collect();
@@ -180,41 +253,61 @@ impl SizeLabels {
         space: &Space,
     ) {
         for measure in measures {
-            let text = laid_out(ctx, &measure.text, None);
-            let size = text.size() + 2.0 * PADDING;
             let color = measure.color;
             let is_repeat = |line: &Line| {
                 self.sizes.iter().any(|size| {
                     size.color == color
-                        && size.text.text() == text.text()
-                        && size.line.gap_to(line) < REPEAT_GAP
+                        && size.says == measure.text
+                        && size.line.gap_to(line.middle()) < REPEAT_GAP
                 })
             };
             let is_covered = |line: &Line| {
                 let mut labels = self.labels();
                 labels.any(|label| line.space().any(|part| part.intersects(label)))
             };
-            let found = measure
-                .lines
-                .iter()
-                .map(|line| line.scaled(1.0 / ctx.pixels_per_point()))
+            let lines = measure.lines.iter();
+            let lines = lines.map(|line| line.scaled(1.0 / ctx.pixels_per_point()));
+            let lines: Vec<_> = lines
                 .filter(|line| !is_repeat(line) && !(measure.is_gap && is_covered(line)))
-                .find_map(|line| {
+                .collect();
+            let cut = measure.cut.as_ref().filter(|cut| !self.says_cut(cut));
+            // The size alone, rather than nothing, if there is no room for how to cut it.
+            let cuts = cut
+                .into_iter()
+                .flat_map(|cut| cut.texts(self.is_brief))
+                .map(Some);
+            let found = cuts.chain([None]).find_map(|below| {
+                let below = below.map(|below| (below, CUT_TEXT_SIZE));
+                let words: Vec<_> = [(measure.text.as_str(), TEXT_SIZE)]
+                    .into_iter()
+                    .chain(below)
+                    .collect();
+                let text = laid_out(ctx, &words);
+                let size = text.size() + 2.0 * PADDING;
+                let (line, label) = lines.iter().find_map(|line| {
                     let around_end = measure.is_gap.then(|| line.around_end(size));
                     let mut places = around_end.into_iter().flatten().chain(line.places(size));
                     places
                         .find(|label| self.is_free(ctx, *label, space))
-                        .map(|label| (line, label))
+                        .map(|label| (*line, label))
+                })?;
+                let cut = cut.zip(below).map(|(mark, (below, _))| SaidCut {
+                    mark: mark.clone(),
+                    is_short: mark.is_short(below),
                 });
-            if let Some((line, label)) = found {
-                self.taken.push(label);
-                self.taken.extend(line.space());
-                self.sizes.push(Size {
+                Some(Size {
                     line,
                     label,
                     text,
                     color,
-                });
+                    says: measure.text.clone(),
+                    cut,
+                })
+            });
+            if let Some(size) = found {
+                self.taken.push(size.label);
+                self.taken.extend(size.line.space());
+                self.sizes.push(size);
             }
         }
     }
@@ -234,6 +327,9 @@ impl SizeLabels {
         for angle in &self.angles {
             angle.arc.draw(&painter);
         }
+        for fence in &self.fences {
+            fence.mark.draw(&painter);
+        }
     }
 
     /// Draws every label over whatever has been drawn on the viewport so far, so that no line
@@ -244,7 +340,9 @@ impl SizeLabels {
         let sizes = sizes.map(|size| (size.label, size.text, size.color));
         let angles = self.angles.into_iter();
         let angles = angles.map(|angle| (angle.label, angle.text, angle.arc.color()));
-        for (label, text, color) in sizes.chain(angles) {
+        let fences = self.fences.into_iter().filter_map(|fence| fence.label);
+        let fences = fences.map(|(label, text)| (label, text, FENCE_COLOR));
+        for (label, text, color) in sizes.chain(angles).chain(fences) {
             let border = Stroke::new(1.0, color);
             painter.rect(label, 4, BACKDROP, border, StrokeKind::Inside);
             painter.galley(label.min + PADDING, text, TEXT_COLOR);
@@ -252,12 +350,13 @@ impl SizeLabels {
     }
 }
 
-/// `below` goes on a line of its own, and is smaller.
-fn laid_out(ctx: &egui::Context, text: &str, below: Option<&str>) -> Arc<Galley> {
-    let format = |size| TextFormat::simple(FontId::proportional(size), TEXT_COLOR);
-    let mut job = LayoutJob::single_section(text.to_owned(), format(TEXT_SIZE));
-    if let Some(below) = below {
-        job.append(&format!("\n{below}"), 0.0, format(SAW_TEXT_SIZE));
+/// Lines of text one below another, each of its own size.
+fn laid_out(ctx: &egui::Context, lines: &[(&str, f32)]) -> Arc<Galley> {
+    let mut job = LayoutJob::default();
+    for (index, (text, size)) in lines.iter().enumerate() {
+        let start = if index == 0 { "" } else { "\n" };
+        let format = TextFormat::simple(FontId::proportional(*size), TEXT_COLOR);
+        job.append(&format!("{start}{text}"), 0.0, format);
     }
     ctx.layer_painter(LayerId::background()).layout_job(job)
 }
@@ -295,6 +394,7 @@ fn gaps(
                     text: description(standing, unit),
                     lines: vec![line],
                     is_gap: true,
+                    cut: None,
                 });
             }
         }
@@ -325,15 +425,25 @@ fn measures(
     let straight_on_count = straight_on.len();
     // The sides of a face seen straight on come first, so that no other edge stands in for them.
     for (index, side) in straight_on.into_iter().chain(others).enumerate() {
-        let Side { edge, text, color } = side;
+        let Side {
+            edge,
+            text,
+            color,
+            cut,
+        } = side;
         let Some(line) = line_along(camera, viewport, &edge, bodies) else {
             continue;
         };
+        let cut = cut.map(|cut| CutMark::new(camera, viewport, bodies, measured, &cut, unit));
         let height = edge.ends[0].z.min(edge.ends[1].z);
         let same = |measure: &&mut Measure| {
             edge.is_along(measure.direction)
                 && measure.text == text
                 && (measure.height - height).abs() < LEVEL_TOLERANCE
+                && match (&measure.cut, &cut) {
+                    (Some(one), Some(other)) => one.is_of_same_slope(other),
+                    (one, other) => one.is_none() && other.is_none(),
+                }
         };
         match measures
             .iter_mut()
@@ -349,6 +459,7 @@ fn measures(
                 text,
                 lines: vec![line],
                 is_gap: false,
+                cut,
             }),
         }
     }
@@ -367,28 +478,37 @@ struct Side {
     edge: Edge,
     text: String,
     color: Color32,
+    /// How to saw along it, if it is where a slope is.
+    cut: Option<Cut>,
 }
 
 /// The straight edges of a body, and how wide and how long its round parts are.
 fn sides_of(camera: &Camera, body: &Mesh, unit: LengthUnit) -> Vec<Side> {
-    let straight = |edge: Edge| Side {
+    let cuts = Cut::of(body);
+    let straight = |edge: Edge, cut: Option<Cut>| Side {
         text: unit.describe(edge.length()),
         color: edge
             .axis()
             .map_or(SLOPE_COLOR, |axis| to_color(axis.color())),
         edge,
+        cut,
     };
     let across = |edge: Edge| Side {
         text: format!("Ø {}", unit.describe(edge.length())),
         // It turns with the view, so it belongs to no axis.
         color: SLOPE_COLOR,
         edge,
+        cut: None,
     };
     let rounds = || body.rounds.iter();
     let lengths = rounds().flat_map(|round| round.lengths(camera));
     let widths = rounds().flat_map(|round| round.widths(camera));
-    let edges = body.edges.iter().copied().chain(lengths);
-    edges.map(straight).chain(widths.map(across)).collect()
+    let edges = body.edges.iter().enumerate().map(|(index, edge)| {
+        let cut = cuts.iter().find(|cut| cut.slope == index);
+        straight(*edge, cut.copied())
+    });
+    let lengths = lengths.map(|edge| straight(edge, None));
+    edges.chain(lengths).chain(widths.map(across)).collect()
 }
 
 /// The middle of the box that encloses everything to measure.
@@ -404,7 +524,15 @@ fn without_repeats(measures: Vec<Measure>) -> [Vec<Measure>; 2] {
     let mut different: Vec<Measure> = Vec::new();
     let mut repeats = Vec::new();
     for measure in measures {
-        let is_same = |other: &Measure| other.color == measure.color && other.text == measure.text;
+        let is_same = |other: &Measure| {
+            let is_same_cut = |cut: &CutMark| {
+                let mut other = other.cut.iter();
+                other.any(|other| other.is_of_same_slope(cut))
+            };
+            other.color == measure.color
+                && other.text == measure.text
+                && measure.cut.as_ref().is_none_or(is_same_cut)
+        };
         if different.iter().any(is_same) {
             repeats.push(measure);
         } else {
@@ -416,18 +544,23 @@ fn without_repeats(measures: Vec<Measure>) -> [Vec<Measure>; 2] {
 
 /// The part of an edge that is in sight, and which way to stand off from the body.
 #[derive(Clone, Copy, Debug)]
-struct Line {
-    ends: [Pos2; 2],
+pub(super) struct Line {
+    pub ends: [Pos2; 2],
     /// Whether each end is really where the edge ends, and not just where the rest is hidden.
     is_whole: [bool; 2],
     /// Square to the edge and of unit length, or zero for an edge with the body on both sides.
-    away: Vec2,
+    pub away: Vec2,
     /// How far away the edge is, in steps of the finest difference that matters.
     distance: f64,
 }
 
 /// Where an edge can be seen, if enough of it can.
-fn line_along(camera: &Camera, viewport: DVec2, edge: &Edge, bodies: &[Mesh]) -> Option<Line> {
+pub(super) fn line_along(
+    camera: &Camera,
+    viewport: DVec2,
+    edge: &Edge,
+    bodies: &[Mesh],
+) -> Option<Line> {
     let in_window = camera.visible_span(edge.ends, viewport)?;
     let at = |share: f64| edge.ends[0].lerp(edge.ends[1], share);
     let middle = at((in_window[0] + in_window[1]) / 2.0);
@@ -502,10 +635,10 @@ fn longest_visible(span: [f64; 2], is_visible: impl Fn(f64) -> bool) -> Option<[
 
 impl Line {
     /// Puts edges in sight from end to end first, then the nearest, then the lowest in the view.
-    fn compare(&self, other: &Self) -> Ordering {
+    pub fn compare(&self, other: &Self) -> Ordering {
         let is_cut_short = |line: &Self| line.is_whole != [true; 2];
         let height = |line: &Self| {
-            let middle = line.ends[0].lerp(line.ends[1], 0.5);
+            let middle = line.middle();
             f64::from(middle.y) - LEFT_BIAS * f64::from(middle.x)
         };
         is_cut_short(self)
@@ -514,20 +647,23 @@ impl Line {
             .then(height(other).total_cmp(&height(self)))
     }
 
-    fn scaled(self, scale: f32) -> Self {
+    pub fn scaled(self, scale: f32) -> Self {
         Self {
             ends: self.ends.map(|end| end * scale),
             ..self
         }
     }
 
-    /// How far the middle of another line is from the nearest point of this one.
-    fn gap_to(&self, other: &Self) -> f32 {
-        let middle = other.ends[0].lerp(other.ends[1], 0.5);
+    fn middle(&self) -> Pos2 {
+        self.ends[0].lerp(self.ends[1], 0.5)
+    }
+
+    /// How far a point is from the nearest one of this line.
+    fn gap_to(&self, point: Pos2) -> f32 {
         let [from, to] = self.ends;
         let along = to - from;
-        let share = (middle - from).dot(along) / along.length_sq().max(f32::EPSILON);
-        middle.distance(from + along * share.clamp(0.0, 1.0))
+        let share = (point - from).dot(along) / along.length_sq().max(f32::EPSILON);
+        point.distance(from + along * share.clamp(0.0, 1.0))
     }
 
     /// The ends of the line drawn, which is only just clear of the edge.
@@ -640,6 +776,10 @@ mod tests {
         lines: Vec<(String, [Pos2; 2])>,
         /// The words of every angle and the arc it is of, in points.
         arcs: Vec<(String, Vec<Pos2>)>,
+        /// What is said of how to cut each slope, below its size.
+        cuts: Vec<String>,
+        /// The ends of every fence, in points.
+        fences: Vec<[Pos2; 2]>,
         taken: Vec<Rect>,
     }
 
@@ -680,6 +820,7 @@ mod tests {
         let size = VIEWPORT.as_vec2() / scale;
         let mut shown = Shown::default();
         for _ in 0..2 {
+            shown.cuts.clear();
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(size.x, size.y))),
                 ..Default::default()
@@ -695,10 +836,15 @@ mod tests {
                     &Space::all_of(room(ctx)),
                 );
                 shown.taken.clone_from(&labels.taken);
-                let line = |size: &Size| (size.text.text().to_owned(), size.line.measure());
+                let line = |size: &Size| (first_line(size.text.text()), size.line.measure());
                 shown.lines = labels.sizes.iter().map(line).collect();
                 let arc = |angle: &Angle| (angle.text.text().to_owned(), angle.arc.points.clone());
                 shown.arcs = labels.angles.iter().map(arc).collect();
+                shown.fences = labels
+                    .fences
+                    .iter()
+                    .map(|fence| fence.mark.ends())
+                    .collect();
                 labels.draw_lines(ctx);
                 labels.draw_labels(ctx);
             });
@@ -708,13 +854,26 @@ mod tests {
                 .into_iter()
                 .filter_map(|clipped| match clipped.shape {
                     Shape::Text(text) => {
-                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                        let words = text.galley.text();
+                        let below = words.split_once('\n').map(|(_, below)| below.to_owned());
+                        shown.cuts.extend(below);
+                        Some((first_line(words), text.visual_bounding_rect()))
                     }
                     _ => None,
                 })
                 .collect();
         }
         shown
+    }
+
+    fn first_line(text: &str) -> String {
+        text.lines().next().unwrap_or_default().to_owned()
+    }
+
+    /// Of the corners of the ramp, all those inside it being narrower than a square one.
+    fn is_outside(angle: &str) -> bool {
+        let figure = angle.trim_end_matches('°').parse::<f64>();
+        figure.expect("an angle") > 90.0
     }
 
     fn in_mm(camera: &Camera, bodies: &[Mesh]) -> Shown {
@@ -1167,6 +1326,99 @@ mod tests {
         }
     }
 
+    /// The end wall of a house with a roof of 50 mm to either side, with nothing to it but its edges.
+    fn house() -> Mesh {
+        let outline = [
+            [-40.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 25.0],
+            [0.0, 55.0],
+            [-40.0, 25.0],
+        ];
+        let looks = [
+            [0.0, -1.0],
+            [1.0, 0.0],
+            [0.6, 0.8],
+            [-0.6, 0.8],
+            [-1.0, 0.0],
+        ];
+        let mut house = Mesh::default();
+        house.edges.extend((0..outline.len()).map(|start| {
+            let ends = [outline[start], outline[(start + 1) % outline.len()]];
+            let [y, z] = looks[start];
+            Edge {
+                ends: ends.map(|[y, z]| DVec3::new(0.0, y, z)),
+                faces: [DVec3::X, DVec3::new(0.0, y, z)],
+            }
+        }));
+        house
+    }
+
+    #[test]
+    fn each_of_two_slopes_has_its_cut_and_the_one_nearest_the_pointer_its_fence() {
+        let middle = DVec3::Z * 25.0;
+        let camera = around(middle, 0.0, 0.0, 150.0);
+        let house = [house()];
+        let on_screen = |at| to_point(camera.pixel_of(at, VIEWPORT).expect("in view"), 1.0);
+        for side in [-1.0, 1.0] {
+            let ctx = egui::Context::default();
+            let pointer = on_screen(DVec3::new(0.0, 20.0 * side, 45.0));
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                events: vec![egui::Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let mut output = ctx.run_pass(input, |ctx| {
+                let space = Space::all_of(room(ctx));
+                let unit = LengthUnit::Millimetre;
+                let shown = SizeLabels::place(ctx, &camera, VIEWPORT, &house, 0, unit, &space);
+                let cuts = shown.sizes.iter().filter(|size| size.cut.is_some());
+                let cuts: Vec<_> = cuts.map(|size| size.text.text()).collect();
+                assert_eq!(cuts, ["50 mm\ncut 36.87°, 25 mm side on fence"; 2]);
+                let [fence] = &shown.fences[..] else {
+                    panic!("{} fences", shown.fences.len());
+                };
+                let is_right_of_middle = |at: Pos2| at.x > on_screen(middle).x;
+                let [end, _] = fence.mark.ends();
+                assert_eq!(is_right_of_middle(end), is_right_of_middle(pointer));
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn a_fence_runs_along_the_side_to_hold_just_clear_of_the_body() {
+        for scale in [1.0, 1.5] {
+            for (rise, side, away) in [
+                (30.0, [[60.0, 0.0], [60.0, 30.0]], DVec3::Y),
+                (50.0, [[20.0, 0.0], [60.0, 0.0]], -DVec3::Z),
+            ] {
+                let camera = around(RAMP_MIDDLE, 0.0, 5.0, 130.0);
+                let ctx = egui::Context::default();
+                let unit = LengthUnit::Millimetre;
+                let shown = sizes(&ctx, &camera, &[ramp(rise)], unit, scale);
+                let [fence] = shown.fences[..] else {
+                    panic!("{} fences", shown.fences.len());
+                };
+                let on_screen = |at| to_point(camera.pixel_of(at, VIEWPORT).unwrap(), scale);
+                // The end of the ramp nearest to the eye.
+                let side = side.map(|[y, z]| DVec3::new(-70.0, y, z));
+                let [from, to] = side.map(on_screen);
+                let along = (to - from).normalized();
+                let away = on_screen(side[0] + away) - from;
+                let away = (away - along * away.dot(along)).normalized();
+                for end in fence {
+                    let off = (end - from).dot(away);
+                    assert!((8.0..16.0).contains(&off), "{off} off, {rise} mm high");
+                }
+                let reach = fence.map(|end| (end - from).dot(along));
+                let [first, last] = [reach[0].min(reach[1]), reach[0].max(reach[1])];
+                assert!((-15.0..0.0).contains(&first), "{first}");
+                assert!((0.0..15.0).contains(&(last - from.distance(to))), "{last}");
+            }
+        }
+    }
+
     const RAMP_MIDDLE: DVec3 = DVec3::new(-80.0, 45.0, 12.0);
 
     /// The one in the scene, 40 mm deep, made this high.
@@ -1185,30 +1437,35 @@ mod tests {
     fn a_triangle_shows_the_angles_in_and_outside_both_ends_of_its_long_side_and_its_sizes() {
         for (bearing, height) in [(0.0, 0.0), (180.0, 0.0), (15.0, 10.0), (35.0, 30.0)] {
             let camera = around(RAMP_MIDDLE, bearing, height, 120.0);
-            for (rise, expected) in [
+            for (rise, expected, cut) in [
                 (
                     30.0,
-                    [
-                        "126.87°\nsaw 36.87°",
-                        "143.13°\nsaw 53.13°",
-                        "36.87°",
-                        "53.13°",
-                    ],
+                    ["126.87°", "143.13°", "36.87°", "53.13°"],
+                    "cut 36.87°, 30 mm side on fence",
                 ),
                 (
                     36.0,
-                    [
-                        "131.99°\nsaw 41.99°",
-                        "138.01°\nsaw 48.01°",
-                        "41.99°",
-                        "48.01°",
-                    ],
+                    ["131.99°", "138.01°", "41.99°", "48.01°"],
+                    "cut 41.99°, 36 mm side on fence",
                 ),
-                (40.0, ["135°\nsaw 45°", "135°\nsaw 45°", "45°", "45°"]),
+                (
+                    40.0,
+                    ["135°", "135°", "45°", "45°"],
+                    "cut 45°, either side on fence",
+                ),
+                (
+                    50.0,
+                    ["128.66°", "141.34°", "38.66°", "51.34°"],
+                    "cut 38.66°, 40 mm side on fence",
+                ),
             ] {
                 let shown = in_mm(&camera, &[ramp(rise)]);
                 let place = format!("{rise} mm high from {bearing}°, {height}° up");
+                let is_either = cut.contains("either");
+                assert_eq!(shown.fences.len(), usize::from(!is_either), "{place}");
+                assert_eq!(shown.words().contains(&"fence"), !is_either, "{place}");
                 assert_eq!(shown.angles(), expected, "{place}");
+                assert_eq!(shown.cuts, [cut], "{place}");
                 let long_side = LengthUnit::Millimetre.describe(rise.hypot(40.0));
                 for length in [&*format!("{rise} mm"), "40 mm", &long_side] {
                     assert!(shown.words().contains(&length), "{length}, {place}");
@@ -1242,7 +1499,7 @@ mod tests {
                     let is_on_an_edge = |at| is_on(at, 0.0);
                     let (first, last) = (arc[0], arc[arc.len() - 1]);
                     let place = format!("{text} from {bearing}° at x{scale}");
-                    let is_outside = text.contains("saw");
+                    let is_outside = is_outside(text);
                     assert!(is_on(first, 1.0) && is_on_an_edge(last), "{place}");
                     assert_eq!(is_on_an_edge(first), !is_outside, "{place}");
                     assert!(!is_on_an_edge(arc[arc.len() / 2]), "{place}");
@@ -1284,14 +1541,27 @@ mod tests {
                         );
                         let words = shown.angles.iter().map(|angle| angle.text.text());
                         let (outside, inside): (Vec<_>, Vec<_>) =
-                            words.partition(|text| text.contains("saw"));
+                            words.partition(|text| is_outside(text));
                         assert_eq!(outside.len(), 2, "from {place}");
+                        let is_brief = shown.cuts().any(|(_, cut)| cut.is_short);
+                        let is_named = shown.fences.iter().any(|fence| fence.label.is_some());
+                        assert!(is_named || !is_brief, "which side, from {place}");
+                        for fence in &shown.fences {
+                            let [start, end] = fence.mark.ends();
+                            for step in 0..=20_u8 {
+                                let at = start.lerp(end, f32::from(step) / 20.0);
+                                let at = DVec2::new(at.x.into(), at.y.into());
+                                let hit = body.nearest_to(camera.ray(at, VIEWPORT));
+                                assert!(hit.is_none(), "a fence across it, from {place}");
+                            }
+                        }
+                        assert_eq!(shown.cuts().count(), 1, "from {place}");
                         // Seen at a steep slant, there may be no room left inside.
                         let sight = camera.sight_to(RAMP_MIDDLE).normalize();
                         if sight.x.abs() > 0.7 {
                             assert_eq!(inside.len(), 2, "from {place}");
                         }
-                        let sizes = shown.sizes.iter().map(|size| size.text.text());
+                        let sizes = shown.sizes.iter().map(|size| &size.says);
                         let sizes: BTreeSet<_> = sizes.collect();
                         // From the end, how deep it is can hardly be seen.
                         let least = if sight.x.abs() > 0.95 { 3 } else { 4 };
@@ -1327,14 +1597,27 @@ mod tests {
         let camera = around(RAMP_MIDDLE, 0.0, 5.0, 120.0);
         let beside_foot = [Vec3::new(-90.0, -20.0, -30.0), Vec3::new(-69.0, 19.9, 60.0)];
         let shown = in_mm(&camera, &[ramp(30.0), body(beside_foot)]);
-        assert_eq!(shown.angles(), ["126.87°\nsaw 36.87°", "36.87°", "53.13°"]);
+        assert_eq!(shown.angles(), ["126.87°", "36.87°", "53.13°"]);
     }
 
     #[test]
-    fn a_block_shows_no_angles() {
+    fn a_block_shows_no_angles_and_no_cuts() {
         for bearing in (0..360).step_by(30) {
             let shown = in_mm(&from(bearing.into(), 30.0, 200.0), &[body(BLOCK)]);
-            assert!(shown.arcs.is_empty());
+            assert!(shown.arcs.is_empty() && shown.cuts.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_cut_names_the_side_to_hold_in_the_unit_chosen() {
+        let camera = around(RAMP_MIDDLE, 15.0, 10.0, 120.0);
+        for (unit, expected) in [
+            (LengthUnit::Centimetre, "cut 36.87°, 3 cm side on fence"),
+            (LengthUnit::Inch, "cut 36.87°, 1.1811 in side on fence"),
+        ] {
+            let ctx = egui::Context::default();
+            let shown = sizes(&ctx, &camera, &[ramp(30.0)], unit, 1.0);
+            assert_eq!(shown.cuts, [expected]);
         }
     }
 

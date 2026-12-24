@@ -11,9 +11,9 @@ use super::mesh::Mesh;
 /// Points closer than this many millimetres are the same.
 const SAME_POINT: f64 = 1e-5;
 /// The sine of the widest angle between two directions that count as the same.
-const SAME_WAY: f64 = 1e-6;
+pub(super) const SAME_WAY: f64 = 1e-6;
 /// An angle this near to a square corner, a straight line or nothing, in degrees, is one.
-const PLAIN: f64 = 0.005;
+pub(super) const PLAIN: f64 = 0.005;
 
 /// Where two straight edges of a flat side meet.
 #[derive(Clone, Copy, Debug)]
@@ -43,7 +43,8 @@ impl Corner {
         pairs.filter(|corner| !corner.is_plain()).collect()
     }
 
-    fn between(first: &Edge, sticks_out: bool, second: &Edge) -> Option<Self> {
+    /// Where two edges meet, if they are of the same flat side. `sticks_out` is of the first one.
+    pub(super) fn between(first: &Edge, sticks_out: bool, second: &Edge) -> Option<Self> {
         let [a, b] = [first, second].map(|edge| edge.ends);
         let is_shared = |[a, b]: &[DVec3; 2]| a.distance_squared(*b) < SAME_POINT * SAME_POINT;
         let ends = [[a[0], b[0]], [a[0], b[1]], [a[1], b[0]], [a[1], b[1]]];
@@ -120,7 +121,7 @@ impl Corner {
         self.axes[0] * cosine + self.axes[1] * sine
     }
 
-    fn is_plain(&self) -> bool {
+    pub(super) fn is_plain(&self) -> bool {
         let from_square = self.degrees() % 90.0;
         from_square < PLAIN || from_square > 90.0 - PLAIN
     }

@@ -3,6 +3,7 @@
 pub mod angle_marks;
 pub mod body_menu;
 pub mod compass;
+mod cut_marks;
 pub mod drag_label;
 pub mod edge_numbers;
 pub mod floor_tags;
