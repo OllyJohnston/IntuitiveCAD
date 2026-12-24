@@ -68,11 +68,6 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
             color,
             ..
         } => Shape::prism(outline, *sweep, *color),
-        KernelCommand::ExtrudeFace {
-            body,
-            face,
-            distance,
-        } => shape(body)?.extrude(*face, *distance),
         KernelCommand::ResizeBody {
             body, size, length, ..
         } => {

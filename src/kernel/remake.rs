@@ -2,10 +2,10 @@
 
 use std::collections::HashMap;
 
-use cadrum::{Edge, Face, Solid, Surface, SurfaceKind};
+use cadrum::{Edge, Face, Solid, Surface, SurfaceKind, Tessellation};
 use glam::DVec3;
 
-use super::shape::{Names, Outcome, Shape, check_length, check_point, explain, loops_of};
+use super::shape::{Names, Outcome, Shape, check_length, check_point, explain};
 use crate::viewport::stretch::Remake;
 
 impl Shape {
@@ -126,6 +126,45 @@ fn remade_edge(edge: &Edge, remake: &impl Remake) -> Outcome<Edge> {
     check_point(to)?;
     check_length(from.distance(to))?;
     Edge::line(from, to).map_err(explain)
+}
+
+/// The edges around a face, each list one after another: first its outer edge, then any holes.
+fn loops_of(face: &Face) -> Vec<Vec<&Edge>> {
+    let meets = |a: DVec3, b: DVec3| a.distance(b) <= Edge::precision_distance();
+    let mut rest: Vec<_> = face.iter_edge().collect();
+    let mut loops = Vec::new();
+    while let Some(first) = rest.pop() {
+        let (start, mut end) = (first.start_point(), first.end_point());
+        let mut around = vec![first];
+        while !meets(start, end)
+            && let Some(next) = rest
+                .iter()
+                .position(|edge| meets(end, edge.start_point()) || meets(end, edge.end_point()))
+        {
+            let next = rest.swap_remove(next);
+            end = if meets(end, next.start_point()) {
+                next.end_point()
+            } else {
+                next.start_point()
+            };
+            around.push(next);
+        }
+        loops.push(around);
+    }
+    // A hole takes up less room than what it is in.
+    loops.sort_by(|a, b| room_taken(b).total_cmp(&room_taken(a)));
+    loops
+}
+
+/// The diagonal of the box around some edges.
+fn room_taken(edges: &[&Edge]) -> f64 {
+    let points = edges
+        .iter()
+        .flat_map(|edge| edge.approximation_segments(Tessellation::default()));
+    points
+        .map(|point| (point, point))
+        .reduce(|(min, max), (point, _)| (min.min(point), max.max(point)))
+        .map_or(0.0, |(min, max)| min.distance(max))
 }
 
 /// The same face between the edges that have been remade, which go by their old identities.

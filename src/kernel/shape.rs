@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::slice;
 
-use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind, Tessellation};
+use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind};
 use glam::{DVec3, Vec3};
 
 use super::distance::smallest_gap;
@@ -92,32 +92,6 @@ impl Shape {
         }
     }
 
-    pub fn extrude(&self, face: u32, distance: f64) -> Outcome<Self> {
-        check_length(distance.abs())?;
-        let face = self.face(face)?;
-        let is_flat =
-            |face: &Face| matches!(face.surface(), Some(s) if s.kind == SurfaceKind::Plane);
-        if !is_flat(face) {
-            return Err("Only a flat face can be extruded.".into());
-        }
-        let (_, outwards) = face.project(face.center());
-        if self.runs_straight_out(&[face], outwards)
-            && let Some(moved) = self.moved(&[face], outwards, distance)
-        {
-            return Ok(self.becomes(moved));
-        }
-        let mut added = swept(loops_of(face).concat(), outwards * distance)?;
-        if let Some(&color) = self.solid.colormap().get(&face.id()) {
-            paint_faces(&mut added, color);
-        }
-        let joined = if distance > 0.0 {
-            &self.solid + &added
-        } else {
-            &self.solid - &added
-        };
-        self.becomes(joined.build().map_err(explain)?).seamless()
-    }
-
     /// Whether everything beside these flat faces runs the way that they look.
     fn runs_straight_out(&self, faces: &[&Face], outwards: DVec3) -> bool {
         let beside = self.faces_beside_edges();
@@ -133,9 +107,8 @@ impl Shape {
         })
     }
 
-    /// The body with flat faces that run straight out moved to where extruding would put them, if
-    /// that comes to the same. Unlike adding or cutting away a part, this leaves every face its
-    /// number.
+    /// The body with flat faces that run straight out moved straight out, if nothing else is in their
+    /// way. Unlike adding or cutting away a part, this leaves every face its number.
     fn moved(&self, faces: &[&Face], outwards: DVec3, distance: f64) -> Option<Solid> {
         let looks_out = |face: &&Face| face.project(face.center()).1.dot(outwards) > 0.0;
         debug_assert!(faces.iter().all(looks_out));
@@ -334,13 +307,6 @@ impl Shape {
         })
     }
 
-    fn face(&self, number: u32) -> Outcome<&Face> {
-        self.solid
-            .iter_face()
-            .find(|face| self.names.faces.get(&face.id()) == Some(&number))
-            .ok_or_else(|| "That face is no longer there.".into())
-    }
-
     fn edge(&self, number: u32) -> Outcome<&Edge> {
         self.solid
             .iter_edge()
@@ -401,45 +367,6 @@ fn swept<'a>(outline: impl IntoIterator<Item = &'a Edge>, sweep: DVec3) -> Outco
     let solid = Solid::extrude(outline, sweep).map_err(explain)?;
     // The library uses one face, in two places, for both ends. A copy gives each its own identity.
     Ok(solid.clone())
-}
-
-/// The edges around a face, each list one after another: first its outer edge, then any holes.
-pub fn loops_of(face: &Face) -> Vec<Vec<&Edge>> {
-    let meets = |a: DVec3, b: DVec3| a.distance(b) <= Edge::precision_distance();
-    let mut rest: Vec<_> = face.iter_edge().collect();
-    let mut loops = Vec::new();
-    while let Some(first) = rest.pop() {
-        let (start, mut end) = (first.start_point(), first.end_point());
-        let mut around = vec![first];
-        while !meets(start, end)
-            && let Some(next) = rest
-                .iter()
-                .position(|edge| meets(end, edge.start_point()) || meets(end, edge.end_point()))
-        {
-            let next = rest.swap_remove(next);
-            end = if meets(end, next.start_point()) {
-                next.end_point()
-            } else {
-                next.start_point()
-            };
-            around.push(next);
-        }
-        loops.push(around);
-    }
-    // A hole takes up less room than what it is in.
-    loops.sort_by(|a, b| room_taken(b).total_cmp(&room_taken(a)));
-    loops
-}
-
-/// The diagonal of the box around some edges.
-fn room_taken(edges: &[&Edge]) -> f64 {
-    let points = edges
-        .iter()
-        .flat_map(|edge| edge.approximation_segments(Tessellation::default()));
-    points
-        .map(|point| (point, point))
-        .reduce(|(min, max), (point, _)| (min.min(point), max.max(point)))
-        .map_or(0.0, |(min, max)| min.distance(max))
 }
 
 fn paint_faces(solid: &mut Solid, color: Color) {
@@ -517,6 +444,11 @@ pub mod test_support {
         pub fn own_box(&self) -> OwnBox {
             let mesh = mesh_of(self).expect("can be drawn");
             OwnBox::of(&mesh, &FloorContact::of(&mesh).expect("not empty"))
+        }
+
+        pub fn face(&self, number: u32) -> Option<&Face> {
+            let mut faces = self.solid.iter_face();
+            faces.find(|face| self.names.faces[&face.id()] == number)
         }
 
         pub fn face_towards(&self, direction: DVec3) -> u32 {
@@ -600,12 +532,11 @@ mod tests {
     fn every_face_and_edge_has_an_identity_of_its_own() {
         let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
         let swept = Shape::prism(&outline, DVec3::X * 20.0, GREY).expect("a good prism");
-        let slope = swept.face_towards(DVec3::new(0.0, -0.6, 0.8));
-        let raised = swept.extrude(slope, 10.0).expect("room to grow");
+        let wider = resized(&swept, Size::Along(Axis::X, End::Max), 30.0).expect("a good size");
         let joined = cube(20.0)
             .combine(&[&swept], Boolean::Union)
             .expect("they touch");
-        for shape in [cube(20.0), rod(5.0, 20.0), swept, raised, joined] {
+        for shape in [cube(20.0), rod(5.0, 20.0), swept, wider, joined] {
             let numbers: HashSet<_> = shape.names.faces.values().collect();
             assert_eq!(numbers.len(), shape.solid.iter_face().count());
             assert_eq!(shape.names.edges.len(), shape.solid.iter_edge().count());
@@ -627,7 +558,6 @@ mod tests {
         }
         for bad in [0.0, f64::NAN, f64::INFINITY, 1e-9, 1e12] {
             assert!(Shape::cylinder(DVec3::ZERO, DVec3::Z * bad, 5.0, GREY).is_err());
-            assert!(cube(50.0).extrude(0, bad).is_err());
         }
         for bad in [f64::NAN, f64::INFINITY, 1e12] {
             assert!(Shape::cuboid(DVec3::splat(bad), DVec3::ONE, GREY).is_err());
@@ -638,103 +568,12 @@ mod tests {
     }
 
     #[test]
-    fn pushing_a_50_mm_cube_out_by_30_makes_exactly_80() {
-        let cube = cube(50.0);
-        let pushed = cube.extrude(cube.face_towards(DVec3::Z), 30.0);
-        let pushed = pushed.expect("room to grow");
-        assert_reach(&pushed, DVec3::ZERO, DVec3::new(50.0, 50.0, 80.0));
-        assert_volume(&pushed, 200_000.0);
-        // Still a plain box, with no seam where the new part joins on.
-        assert_eq!(pushed.solid.iter_face().count(), 6);
-        assert_eq!(pushed.solid.iter_edge().count(), 12);
-
-        let back = pushed.extrude(pushed.face_towards(DVec3::Z), -30.0);
-        let back = back.expect("room to shrink");
-        assert_reach(&back, DVec3::ZERO, DVec3::splat(50.0));
-        assert_volume(&back, 125_000.0);
-    }
-
-    #[test]
-    fn a_sloping_face_moves_straight_out() {
-        let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0]].map(|[y, z]| DVec3::new(0.0, y, z));
-        let ramp = Shape::prism(&outline, DVec3::X * 20.0, GREY).expect("a good prism");
-        let slope = ramp.face_towards(DVec3::new(0.0, -0.6, 0.8));
-        let raised = ramp.extrude(slope, 10.0).expect("room to grow");
-        assert_volume(&raised, 12_000.0 + 50.0 * 20.0 * 10.0);
-    }
-
-    #[test]
-    fn a_pushed_face_keeps_its_number_and_goes_straight_even_from_leaning_sides() {
-        let outline = [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
-        let outline = outline.map(|[x, y]| DVec3::new(x, y, 0.0));
-        for (lean, end) in [(0.0, 20.0), (10.0, 30.0)] {
-            let sweep = DVec3::new(lean, 0.0, 20.0);
-            let block = Shape::prism(&outline, sweep, GREY).expect("a good prism");
-            let top = block.face_towards(DVec3::Z);
-            let pushed = block.extrude(top, 10.0).expect("room to grow");
-            assert_volume(&pushed, 8000.0 + 4000.0);
-            let [_, max] = pushed.solid.bounding_box();
-            assert!(max.abs_diff_eq(DVec3::new(end, 20.0, 30.0), 1e-5), "{max}");
-            assert!(lean != 0.0 || pushed.face_towards(DVec3::Z) == top);
-        }
-    }
-
-    #[test]
-    fn pushing_a_face_into_another_part_of_the_body_joins_them() {
-        // A 20 mm slot, 30 mm deep, in the top of a cube. Its floor rises out of it.
-        let slot = Shape::cuboid(
-            DVec3::new(10.0, -5.0, 20.0),
-            DVec3::new(20.0, 60.0, 40.0),
-            GREY,
-        );
-        let slotted = cube(50.0).combine(&[&slot.expect("a good box")], Boolean::Subtract);
-        let slotted = slotted.expect("a slot");
-        let wall = slotted.solid.iter_face().find(|face| {
-            let (_, normal) = face.project(face.center());
-            normal.abs_diff_eq(DVec3::X, 1e-9) && face.center().x < 20.0
-        });
-        let wall = slotted.names.faces[&wall.expect("a wall in the slot").id()];
-        let filled = slotted.extrude(wall, 25.0).expect("room to grow");
-        assert_volume(&filled, 125_000.0);
-        // Cuts the wider side of the slot down to below its floor.
-        let wider = DVec3::new(40.0, 25.0, 50.0);
-        let mut faces = slotted.solid.iter_face();
-        let side = faces.find(|face| face.center().abs_diff_eq(wider, 1e-6));
-        let side = slotted.names.faces[&side.expect("a top beside the slot").id()];
-        let deeper = slotted.extrude(side, -40.0).expect("something left");
-        assert_volume(&deeper, 125_000.0 - 30_000.0 - 1000.0 * 40.0);
-    }
-
-    #[test]
-    fn a_face_with_a_hole_keeps_it_when_pushed_out() {
-        let at = |x, y| DVec3::new(x, y, -5.0);
-        let mut plate = cube(50.0);
-        for (place, radius) in [(at(15.0, 15.0), 5.0), (at(35.0, 30.0), 8.0)] {
-            let drill = Shape::cylinder(place, DVec3::Z * 60.0, radius, GREY);
-            let drill = drill.expect("a good cylinder");
-            plate = plate.combine(&[&drill], Boolean::Subtract).expect("holes");
-        }
-        let thicker = plate.extrude(plate.face_towards(DVec3::Z), 10.0);
-        let thicker = thicker.expect("room to grow");
-        assert_volume(&thicker, (2500.0 - PI * (25.0 + 64.0)) * 60.0);
-        // Four sides, two ends and two holes, all without seams.
-        assert_eq!(thicker.solid.iter_face().count(), 8);
-    }
-
-    #[test]
-    fn a_round_side_cannot_be_pushed_straight_out() {
-        let rod = rod(5.0, 20.0);
-        let side = rod.solid.iter_face().find(|face| face.area() > 200.0);
-        let side = rod.names.faces[&side.expect("a round side").id()];
-        assert!(rod.extrude(side, 5.0).is_err());
-        let top = rod.extrude(rod.face_towards(DVec3::Z), 5.0);
-        assert_volume(&top.expect("a flat end"), PI * 25.0 * 25.0);
-    }
-
-    #[test]
     fn cutting_a_body_away_completely_is_turned_down() {
-        let cube = cube(50.0);
-        assert!(cube.extrude(cube.face_towards(DVec3::Z), -50.0).is_err());
+        assert!(
+            cube(20.0)
+                .combine(&[&cube(50.0)], Boolean::Subtract)
+                .is_err()
+        );
     }
 
     /// A wide block with a longer and higher one across it.
@@ -749,6 +588,38 @@ mod tests {
 
     fn resized(shape: &Shape, size: Size, length: f64) -> Outcome<Shape> {
         shape.resize(&shape.own_box(), size, length)
+    }
+
+    #[test]
+    fn a_box_made_longer_and_shorter_is_still_the_same_plain_box() {
+        let cube = cube(50.0);
+        let up = Size::Along(Axis::Z, End::Max);
+        let longer = resized(&cube, up, 80.0).expect("room to grow");
+        assert_reach(&longer, DVec3::ZERO, DVec3::new(50.0, 50.0, 80.0));
+        let back = resized(&longer, up, 50.0).expect("room to shrink");
+        assert_reach(&back, DVec3::ZERO, DVec3::splat(50.0));
+        for (made, volume) in [(longer, 200_000.0), (back, 125_000.0)] {
+            assert_volume(&made, volume);
+            assert_eq!(made.solid.iter_face().count(), 6);
+            assert_eq!(made.solid.iter_edge().count(), 12);
+            assert_eq!(made.face_towards(DVec3::Z), cube.face_towards(DVec3::Z));
+        }
+    }
+
+    #[test]
+    fn a_side_with_holes_keeps_them_when_it_is_pulled_out() {
+        let at = |x, y| DVec3::new(x, y, -5.0);
+        let mut plate = cube(50.0);
+        for (place, radius) in [(at(15.0, 15.0), 5.0), (at(35.0, 30.0), 8.0)] {
+            let drill = Shape::cylinder(place, DVec3::Z * 60.0, radius, GREY);
+            let drill = drill.expect("a good cylinder");
+            plate = plate.combine(&[&drill], Boolean::Subtract).expect("holes");
+        }
+        let thicker = resized(&plate, Size::Along(Axis::Z, End::Max), 60.0);
+        let thicker = thicker.expect("room to grow");
+        assert_volume(&thicker, (2500.0 - PI * (25.0 + 64.0)) * 60.0);
+        // Four sides, two ends and two holes, all without seams.
+        assert_eq!(thicker.solid.iter_face().count(), 8);
     }
 
     #[test]

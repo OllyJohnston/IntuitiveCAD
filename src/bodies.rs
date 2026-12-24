@@ -330,8 +330,8 @@ mod tests {
             update(1, 10.0, None),
             KernelResult::KernelError {
                 body: Some(BodyId(1)),
-                command: "ExtrudeFace",
-                message: "That face is no longer there.".into(),
+                command: "FilletEdges",
+                message: "That edge is no longer there.".into(),
             },
         ]);
         assert_eq!(listed(&bodies), [(1, 10.0)]);

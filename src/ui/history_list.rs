@@ -267,10 +267,6 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             [format!("Add {name}"), format!("Ø {across} × {length}")]
         }
         KernelCommand::CreatePrism { .. } => [format!("Add {name}"), nothing()],
-        KernelCommand::ExtrudeFace { distance, .. } => {
-            let by = unit.describe_change(*distance);
-            [format!("Extrude a face of {name}"), by]
-        }
         KernelCommand::ResizeBody {
             size,
             called,

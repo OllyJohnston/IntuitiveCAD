@@ -501,14 +501,6 @@ mod tests {
         });
         let (_, mesh, _) = updated(resized);
         assert_eq!(highest(&mesh), 35.0);
-        let top = mesh.vertices.iter().find(|vertex| vertex.normal == Vec3::Z);
-        let extruded = modeler.execute(KernelCommand::ExtrudeFace {
-            body: BLOCK,
-            face: top.expect("a top").face,
-            distance: 5.0,
-        });
-        let (_, mesh, _) = updated(extruded);
-        assert_eq!(highest(&mesh), 40.0);
         let corners = mesh.indices.len();
         let rounded = modeler.execute(KernelCommand::FilletEdges {
             body: BLOCK,
@@ -560,10 +552,10 @@ mod tests {
         let mut modeler = modeler();
         let before = modeler.bodies[&BLOCK].shape.solid.id();
         for command in [
-            KernelCommand::ExtrudeFace {
+            KernelCommand::FilletEdges {
                 body: BLOCK,
-                face: 9999,
-                distance: 5.0,
+                edges: vec![9999],
+                radius: 1.0,
             },
             KernelCommand::FilletEdges {
                 body: BodyId(77),
@@ -696,10 +688,11 @@ mod tests {
     /// A block with a hole, moved and stretched.
     fn edited() -> Modeler {
         let mut modeler = modeler();
-        let stretch = KernelCommand::ExtrudeFace {
+        let stretch = KernelCommand::ResizeBody {
             body: BLOCK,
-            face: 0,
-            distance: 7.0,
+            size: Size::Along(Axis::Z, End::Max),
+            called: Axis::Z,
+            length: 27.0,
         };
         for command in [
             stretch,
@@ -897,10 +890,10 @@ mod tests {
     fn an_edit_that_fails_at_first_never_enters_the_history() {
         let mut modeler = modeler();
         let before = modeler.past();
-        assert_refused(modeler.execute(KernelCommand::ExtrudeFace {
+        assert_refused(modeler.execute(KernelCommand::FilletEdges {
             body: BLOCK,
-            face: 9999,
-            distance: 5.0,
+            edges: vec![9999],
+            radius: 1.0,
         }));
         assert_eq!(modeler.past(), before);
     }

@@ -50,12 +50,6 @@ pub enum KernelCommand {
         sweep: DVec3,
         color: Vec3,
     },
-    /// Pushes a flat face straight out, or with a negative distance cuts straight in.
-    ExtrudeFace {
-        body: BodyId,
-        face: u32,
-        distance: f64,
-    },
     /// Gives a body one new size, and leaves its others as they are.
     ResizeBody {
         body: BodyId,
@@ -158,7 +152,6 @@ impl KernelCommand {
             Self::CreateBox { body, .. }
             | Self::CreateCylinder { body, .. }
             | Self::CreatePrism { body, .. }
-            | Self::ExtrudeFace { body, .. }
             | Self::ResizeBody { body, .. }
             | Self::ScaleBody { body, .. }
             | Self::RotateBody { body, .. }
@@ -202,7 +195,6 @@ impl KernelCommand {
             Self::CreateBox { .. } => "CreateBox",
             Self::CreateCylinder { .. } => "CreateCylinder",
             Self::CreatePrism { .. } => "CreatePrism",
-            Self::ExtrudeFace { .. } => "ExtrudeFace",
             Self::ResizeBody { .. } => "ResizeBody",
             Self::ScaleBody { .. } => "ScaleBody",
             Self::RotateBody { .. } => "RotateBody",

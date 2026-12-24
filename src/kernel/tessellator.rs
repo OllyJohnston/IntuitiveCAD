@@ -296,36 +296,6 @@ mod tests {
     }
 
     #[test]
-    fn a_face_pushed_past_what_is_beside_it_leaves_no_wall_inside_out() {
-        let block = |min: [f64; 3], size: [f64; 3]| {
-            Shape::cuboid(min.into(), size.into(), GREY).expect("a good box")
-        };
-        let push = |shape: &Shape, middle: [f64; 3], distance: f64| {
-            let mut faces = shape.solid.iter_face();
-            let face = faces.find(|face| face.center().abs_diff_eq(middle.into(), 1e-6));
-            let number = shape.names.faces[&face.expect("a face there").id()];
-            shape.extrude(number, distance).expect("a good shape")
-        };
-        let slot = block([10.0, -5.0, 20.0], [20.0, 60.0, 40.0]);
-        let slotted = cube(50.0).combine(&[&slot], Boolean::Subtract);
-        let slotted = slotted.expect("a slot");
-        let step = block([0.0; 3], [50.0, 50.0, 20.0]);
-        let step = step.combine(&[&block([0.0; 3], [25.0, 50.0, 50.0])], Boolean::Union);
-        let step = step.expect("they overlap");
-        for (shape, volume, faces) in [
-            // The slot filled from one side, and then some.
-            (push(&slotted, [10.0, 25.0, 35.0], 25.0), 125_000.0, 6),
-            // One side of the slot cut down to below its floor.
-            (push(&slotted, [40.0, 25.0, 50.0], -40.0), 55_000.0, 10),
-            // The low half of a step raised above the high half.
-            (push(&step, [37.5, 25.0, 20.0], 40.0), 137_500.0, 8),
-        ] {
-            assert_encloses(&meshed(&shape), volume, 1.0);
-            assert_eq!(shape.solid.iter_face().count(), faces);
-        }
-    }
-
-    #[test]
     fn a_ray_meets_a_mesh_where_it_meets_its_triangles() {
         let mesh = meshed(&rod());
         let mut unsorted = Mesh::default();
