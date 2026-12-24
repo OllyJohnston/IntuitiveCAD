@@ -5,6 +5,7 @@ use glam::DVec3;
 use crate::viewport::axes::Axis;
 use crate::viewport::faces::is_same_way;
 use crate::viewport::joins::Join;
+use crate::viewport::landmarks::Kind;
 use crate::viewport::surroundings::InLine;
 
 /// Another body that the one being moved touches or is in line with.
@@ -91,6 +92,12 @@ fn is_along(ways: &[DVec3], side: DVec3) -> bool {
     ways.any(|&way| is_same_way(way, side) || is_same_way(-way, side))
 }
 
+/// Says that the point a body is held by is on one of the body with this name.
+pub fn landing(held: Kind, on: Kind, name: &str) -> String {
+    let on = on.name().to_lowercase();
+    format!("{} on {on} of {name}", held.name())
+}
+
 /// One line for each thing there is to say.
 pub fn describe(met: &[Met]) -> Vec<String> {
     let touching: Vec<_> = met.iter().filter(|met| met.is_touching).collect();
@@ -159,6 +166,14 @@ mod tests {
     const X: DVec3 = DVec3::X;
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
+
+    #[test]
+    fn a_point_on_a_point_is_said_in_plain_words() {
+        let said = landing(Kind::Corner, Kind::Corner, "box 2");
+        assert_eq!(said, "Corner on corner of box 2");
+        let said = landing(Kind::FaceMiddle, Kind::EdgeMiddle, "shape 1");
+        assert_eq!(said, "Middle of face on middle of edge of shape 1");
+    }
 
     #[test]
     fn a_body_that_is_touched_is_told_of_once_and_has_marks_of_its_own() {

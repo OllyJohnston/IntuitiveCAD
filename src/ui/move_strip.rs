@@ -16,6 +16,7 @@ use crate::selection::Edit;
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::Change;
+use crate::viewport::landmarks::Kind;
 use crate::viewport::sizes::Listed;
 use crate::viewport::wedge::{Steepness, Wedge};
 
@@ -31,6 +32,8 @@ pub fn strip_id() -> Id {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
     pub position: DVec3,
+    /// What that is the place of, if the body is moved by a point that was chosen.
+    pub point: Option<Kind>,
     pub by: DVec3,
     pub sizes: [Option<Listed>; 3],
     /// The triangle that it is, if its slope has an angle to set.
@@ -82,7 +85,8 @@ pub fn show(
             .min_col_width(0.0);
         let rows = rows.show(ui, |ui| match edit {
             Edit::Move => {
-                let to = distances(ui, numbers, "Position", place.position, unit);
+                let title = place.point.map_or("Position", Kind::name);
+                let to = distances(ui, numbers, title, place.position, unit);
                 ui.end_row();
                 let by = to + distances(ui, numbers, "Move by", place.by, unit);
                 (by != DVec3::ZERO).then_some(Entry::Change(Change::Move(by)))
@@ -290,6 +294,7 @@ mod tests {
         next_body: Option<BodyId>,
         next_sizes: Option<Sizes>,
         position: DVec3,
+        point: Option<Kind>,
         sizes: Sizes,
         scale: f64,
         enter_sizes: bool,
@@ -326,6 +331,7 @@ mod tests {
                 next_body: None,
                 next_sizes: None,
                 position,
+                point: None,
                 sizes: Sizes::of_box([DVec3::ZERO, DVec3::new(30.0, 25.0, 17.0)]),
                 scale: 1.0,
                 enter_sizes: false,
@@ -368,6 +374,7 @@ mod tests {
                 let bar = toolbar::show(ctx, &mut tools, &past, WorkPlane::XY, self.unit).rect;
                 let place = Place {
                     position: self.position,
+                    point: self.point,
                     by: self.dragged_by,
                     sizes: self.sizes.listed(),
                     wedge: self.sizes.wedge,
@@ -429,6 +436,19 @@ mod tests {
         let mut rig = Rig::new(START);
         rig.change_to(Edit::Rotate);
         rig
+    }
+
+    #[test]
+    fn the_strip_says_where_the_point_is_that_the_body_is_moved_by() {
+        let mut rig = Rig::new(START);
+        assert!(rig.screen.shows("Position") && !rig.screen.shows("Corner"));
+        rig.point = Some(Kind::Corner);
+        rig.settle();
+        assert!(rig.screen.shows("Corner") && !rig.screen.shows("Position"));
+        rig.type_at(0, "50");
+        rig.press(Key::Enter);
+        rig.settle();
+        assert_eq!(rig.moves, [DVec3::X * (50.0 - START.x)]);
     }
 
     #[test]

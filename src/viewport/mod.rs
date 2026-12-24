@@ -14,6 +14,7 @@ pub mod guide_renderer;
 pub mod guides;
 pub mod handles;
 pub mod joins;
+pub mod landing;
 pub mod landmarks;
 pub mod mesh;
 pub mod navigation;

@@ -7,7 +7,6 @@ use egui::{Align2, Color32, LayerId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use glam::{DVec2, DVec3};
 
 use super::drag_label::DragLabel;
-use super::met::{self, Met};
 use super::{to_color, to_point};
 use crate::mover::Grip;
 use crate::units::LengthUnit;
@@ -83,14 +82,14 @@ fn arrow(painter: &Painter, tail: Pos2, tip: Pos2, color: Color32, wider: f32) {
     ));
 }
 
-/// Says how far a body has come and what it has `met`, one thing to a line, beside the arrow it is
-/// dragged by or else beside its dot.
+/// Says how far a body has come and then whatever is in `notes`, one thing to a line, beside the arrow
+/// it is dragged by or else beside its dot.
 pub fn distance_label(
     ctx: &egui::Context,
     handles: &[Handle],
     origin: Option<DVec2>,
     (grip, change): (Grip, Option<Change>),
-    met: &[Met],
+    notes: &[String],
     unit: LengthUnit,
     room: Rect,
 ) -> Option<DragLabel> {
@@ -113,8 +112,8 @@ pub fn distance_label(
         _ => DVec3::ZERO,
     };
     let distance = wording(grip, by, unit);
-    let text = iter::once(distance).chain(met::describe(met));
-    let text = text.collect::<Vec<_>>().join("\n");
+    let lines: Vec<_> = iter::once(distance).chain(notes.iter().cloned()).collect();
+    let text = lines.join("\n");
     Some(DragLabel::place(ctx, beside, side, color, text, room))
 }
 
@@ -123,8 +122,12 @@ fn wording(grip: Grip, by: DVec3, unit: LengthUnit) -> String {
     match grip {
         Grip::Arrow(axis) => along(axis),
         Grip::Body(plane) => {
-            let [a, b] = plane.axes();
-            format!("{} {}   {} {}", a.name(), along(a), b.name(), along(b))
+            // Going onto a point of another body can take it off the plane.
+            let is_told =
+                |axis: &Axis| plane.axes().contains(axis) || unit.figure(by[*axis as usize]) != "0";
+            let told = Axis::ALL.into_iter().filter(is_told);
+            let told = told.map(|axis| format!("{} {}", axis.name(), along(axis)));
+            told.collect::<Vec<_>>().join("   ")
         }
         Grip::Size(_) | Grip::Ring(_) => String::new(),
     }
@@ -152,7 +155,11 @@ mod tests {
             "+1.5 cm"
         );
         let slide = said(Grip::Body(WorkPlane::XY), UNIT);
-        assert_eq!(slide, "X +5 mm   Y -3.25 mm");
+        assert_eq!(slide, "X +5 mm   Y -3.25 mm   Z +15 mm");
+        // Sliding level with a plane goes no other way, but for rounding.
+        let level = DVec3::new(5.0, 0.0, 1e-12);
+        let slide = wording(Grip::Body(WorkPlane::XY), level, UNIT);
+        assert_eq!(slide, "X +5 mm   Y 0 mm");
         assert_eq!(wording(Grip::Arrow(Axis::X), DVec3::ZERO, UNIT), "0 mm");
     }
 
@@ -186,12 +193,8 @@ mod tests {
             screen.settle(&mut |ctx| {
                 show(ctx, &[handle], Some(Axis::Z), None);
                 let moved = (Grip::Arrow(Axis::Z), Some(Change::Move(DVec3::Z * 15.0)));
-                let met = Met {
-                    name: "box 2".into(),
-                    is_touching: true,
-                    sides: Vec::new(),
-                };
-                label = distance_label(ctx, &[handle], None, moved, &[met], UNIT, room)
+                let notes = ["Touching box 2".to_owned()];
+                label = distance_label(ctx, &[handle], None, moved, &notes, UNIT, room)
                     .map(|label| label.show(ctx));
             });
             let label = label.expect("shown");

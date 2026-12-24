@@ -21,7 +21,7 @@ use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past}
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
 use crate::mitring::Mitring;
-use crate::mover::{Aids, Carried, Grip, Hinge, Mover};
+use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover};
 use crate::opening_scene;
 use crate::pivot::Pivot;
 use crate::redraw::{NextRedraw, event_needs_redraw};
@@ -30,15 +30,16 @@ use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::snap::Snap;
 use crate::ui;
 use crate::ui::angle_marks::{corners_shown, light_corner};
-use crate::ui::body_menu::{BodyMenu, Choice, Target};
+use crate::ui::body_menu::{BodyMenu, Choice, Spot, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::drag_label::DragLabel;
 use crate::ui::floor_tags::Space;
 use crate::ui::join_marks::JoinMarks;
 use crate::ui::marker::Marker;
-use crate::ui::met::{self, Met};
+use crate::ui::met;
 use crate::ui::move_strip::{Entry, Place, Turning};
 use crate::ui::painter::EguiPainter;
+use crate::ui::point_dots;
 use crate::ui::size_labels::SizeLabels;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
@@ -58,7 +59,8 @@ use crate::viewport::handles::{
     self, EndHandle, Handle, SizeHandle, end_handle_under, handle_under, size_handle_under,
 };
 use crate::viewport::joins::{self, Join};
-use crate::viewport::landmarks::{self, Landmark};
+use crate::viewport::landing::points_near;
+use crate::viewport::landmarks::{self, Kind, Landmark};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::navigation::{Click, Navigator, Over};
 use crate::viewport::picking::{Aim, Part, Ray, body_under, edge_near, part_under, surface_under};
@@ -80,6 +82,8 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How near an edge, in points, the pointer must be to be on it.
 const EDGE_REACH: f64 = 6.0;
+/// How close to a corner, in points, counts as being on it.
+const CORNER_REACH: f64 = 9.0;
 /// How near a corner, or the like, brings a pivot being dragged onto it.
 const LANDMARK_REACH: f64 = 12.0;
 /// How near to touching another body, or to being in line with it, one being moved goes there of its
@@ -248,6 +252,10 @@ struct Session {
     preview: Option<Preview>,
     selection: Selection,
     mover: Mover,
+    /// The point that a body is moved by, wherever it is taken hold of, if one was chosen.
+    anchor: Option<(BodyId, Anchor)>,
+    /// The points on other bodies that the one held by a point can go to.
+    goals: Vec<Goal>,
     pivot: Pivot,
     /// The end of a body being mitred.
     mitring: Option<Mitring>,
@@ -319,6 +327,8 @@ impl Session {
             preview: None,
             selection: Selection::default(),
             mover: Mover::default(),
+            anchor: None,
+            goals: Vec::new(),
             pivot: Pivot::default(),
             mitring: None,
             merger: Merger::default(),
@@ -390,6 +400,18 @@ impl Session {
                     let mesh = &self.bodies.meshes()[index];
                     self.pivot.check(&landmarks::landmarks(mesh, middle));
                 }
+                if is_rebuilt
+                    && let Some((_, anchor)) = self.anchor.filter(|(own, _)| *own == body)
+                    && let Some(index) = self.bodies.index_of(body)
+                {
+                    // It may have another shape now, without that point.
+                    let mesh = &self.bodies.meshes()[index];
+                    let marks = landmarks::landmarks(mesh, middle_of(&self.bodies, index));
+                    let at = anchor.at(sizes_of(&self.bodies, index).position);
+                    if !landmarks::is_among(&marks, anchor.kind, at) {
+                        self.anchor = None;
+                    }
+                }
             }
             any = true;
         }
@@ -437,6 +459,7 @@ impl Session {
             match (held, self.sizes(body)) {
                 (Held::Body(grip, near), Some(sizes)) => {
                     self.mover.grab(body, grip, &sizes, near, ray);
+                    self.mover.hold_by(self.anchor.map(|(_, anchor)| anchor));
                 }
                 (Held::Body(..), None) => {}
                 (Held::Pivot, _) => self.pivot.grab(),
@@ -653,12 +676,30 @@ impl Session {
         let index = index.filter(|_| snap.is_on && !carried.grip.ways().is_empty());
         let seen = Seen { camera, viewport };
         let around = index.map(|index| surroundings_of(&self.bodies, index, seen));
-        let reach = PULL_REACH * self.window.scale_factor();
+        let scale = self.window.scale_factor();
+        let held_at = self.mover.anchor_under(ray);
+        let held_at = held_at.and_then(|at| camera.pixel_of(at, viewport));
+        let held_at = held_at.zip(index);
+        self.goals = held_at.map_or_else(Vec::new, |(pixel, index)| {
+            goals_near(&self.bodies, index, seen, pixel, scale)
+        });
+        let onto = held_at.and_then(|(cursor, _)| {
+            let aim = Aim {
+                viewport,
+                cursor,
+                reach: PULL_REACH * scale,
+            };
+            let marks: Vec<_> = self.goals.iter().map(|goal| goal.mark).collect();
+            let mark = landmarks::nearest(camera, aim, &marks)?;
+            self.goals.iter().copied().find(|goal| goal.mark == mark)
+        });
+        let reach = PULL_REACH * scale;
         let share = share_on_screen(camera, viewport, carried.held_point(), reach);
         let aids = Aids {
             around: around
                 .as_ref()
                 .zip(share.as_ref().map(|share| share as Share<'_>)),
+            onto,
             ..Aids::steps(snap, self.workspace.unit)
         };
         self.mover.carry(ray, aids);
@@ -723,6 +764,9 @@ impl Session {
         self.navigator.advance(Instant::now());
         let turned = self.edited().filter(|edited| edited.edit == Edit::Rotate);
         self.pivot.follow(turned.map(|edited| edited.body));
+        let moved = self.edited().filter(|edited| edited.edit == Edit::Move);
+        let moved = moved.map(|edited| edited.body);
+        self.anchor.take_if(|(body, _)| Some(*body) != moved);
         if self.navigator.is_carrying() {
             self.carry();
         }
@@ -832,8 +876,10 @@ impl Session {
                 let carried = self.mover.carried();
                 let change = carried.and_then(|carried| carried.change);
                 let middle = middle_of(&self.bodies, index);
+                let anchor = self.anchor.map(|(_, anchor)| anchor);
                 let place = Place {
-                    position: sizes.position,
+                    position: anchor.map_or(sizes.position, |anchor| anchor.at(sizes.position)),
+                    point: anchor.map(|anchor| anchor.kind),
                     by: match change {
                         Some(Change::Move(by)) => by,
                         _ => DVec3::ZERO,
@@ -912,7 +958,8 @@ impl Session {
                 self.kernel.send(check);
             }
             let verdict = self.merger.verdict();
-            let (mut met, mut in_line_with) = (Vec::new(), Vec::new());
+            // What there is to say of where the body in hand has come to, and lines to go with that.
+            let (mut notes, mut in_line_with) = (Vec::new(), Vec::new());
             let mut joins = joins_among(&self.bodies, several.as_deref().unwrap_or_default());
             if let Some(several) = several.as_ref().filter(|_| self.tools.shape.is_none()) {
                 let (space, merge) =
@@ -965,15 +1012,22 @@ impl Session {
                 let found = joins_of(self.bodies.shown(index), Some(index), &self.bodies);
                 let found: Vec<_> = found.collect();
                 let moving = self.mover.carried().filter(|_| is_carrying);
-                let ways = moving.map_or_else(Vec::new, |carried| carried.grip.ways());
+                let ways = moving.map_or_else(Vec::new, Carried::ways);
                 if !ways.is_empty() {
                     let seen = Seen { camera, viewport };
                     let in_line = surroundings_of(&self.bodies, index, seen).in_line(&ways);
-                    (met, in_line_with) = met::gather(&found, in_line, |other| {
-                        let body = self.bodies.id(other);
+                    let name = |body: Option<BodyId>| {
                         let name = body.and_then(|body| self.past.names.get(&body));
                         name.map_or("another object", String::as_str).to_owned()
-                    });
+                    };
+                    let met;
+                    (met, in_line_with) =
+                        met::gather(&found, in_line, |other| name(self.bodies.id(other)));
+                    let landed = moving.and_then(|moving| moving.anchor.zip(moving.landed));
+                    notes.extend(landed.map(|(anchor, Goal { body, mark })| {
+                        met::landing(anchor.kind, mark.kind, &name(Some(body)))
+                    }));
+                    notes.extend(met::describe(&met));
                 }
                 joins = found.into_iter().flat_map(|(_, joins)| joins).collect();
             }
@@ -1030,7 +1084,7 @@ impl Session {
                     seen,
                     &self.bodies,
                     (&pulls, &corners.unwrap_or_default()),
-                    (edited, carried, &met),
+                    (edited, carried, &notes),
                     unit,
                     room,
                 )
@@ -1118,11 +1172,21 @@ impl Session {
                 } else {
                     let shown = Handles {
                         edit,
+                        is_anchored: self.anchor.is_some(),
                         pulls: &pulls,
                         carried,
                         hovered: hovered.and_then(Held::grip),
                     };
                     taken.extend(show_handles(ctx, seen, bodies, index, shown));
+                    let goals = carried.map_or(&[][..], |_| &self.goals);
+                    let goals = goals.iter().map(|goal| goal.mark);
+                    point_dots::show(ctx, seen, goals);
+                    let position = sizes_of(bodies, index).position;
+                    let anchor =
+                        carried.map_or(self.anchor.map(|(_, anchor)| anchor), |it| it.anchor);
+                    if let Some(anchor) = anchor {
+                        point_dots::show_lit(ctx, seen, anchor.at(position));
+                    }
                 }
                 if carried.is_some() || is_dragging_pivot || held.is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1284,7 +1348,14 @@ impl Session {
     /// Selects what was right-clicked and says what can be done with it. There is nothing to do with
     /// empty space, and a shape being added comes first.
     fn open_menu(&mut self, ctx: &egui::Context, click: Click) {
-        let on = self.selectable_at(click.cursor);
+        // Half of the space around a corner is beside the body, or in front of another one.
+        let selected = self.selection.body();
+        let corner = selected.and_then(|body| self.corner_at(click.cursor, body));
+        let cornered = selected.filter(|_| corner.is_some()).map(|body| {
+            let part = Part::Whole;
+            Selected { body, part }
+        });
+        let on = cornered.or_else(|| self.selectable_at(click.cursor));
         let Some(on) = on.filter(|_| self.tools.shape.is_none()) else {
             return;
         };
@@ -1306,7 +1377,48 @@ impl Session {
         let is_end = shown.zip(face).is_some_and(|(((mesh, _), sizes), face)| {
             Timber::end_of(mesh, &sizes.own, face).is_some()
         });
-        self.menu.open(ctx, at, face, is_end);
+        let corner = corner.or_else(|| self.corner_at(click.cursor, on.body));
+        let spot = Spot {
+            face,
+            is_end,
+            corner,
+        };
+        self.menu.open(ctx, at, spot);
+    }
+
+    /// The corner of a body that the pointer is on.
+    fn corner_at(&self, cursor: DVec2, body: BodyId) -> Option<Landmark> {
+        let index = self.bodies.index_of(body)?;
+        let (camera, viewport) = (self.navigator.camera(), self.viewport());
+        let scale = self.window.scale_factor();
+        let mut corners = landmarks_shown(Seen { camera, viewport }, &self.bodies, index);
+        corners.retain(|mark| mark.kind == Kind::Corner);
+        let corners = landmarks::spread(camera, viewport, corners, scale);
+        let aim = Aim {
+            viewport,
+            cursor,
+            reach: CORNER_REACH * scale,
+        };
+        landmarks::nearest(camera, aim, &corners)
+    }
+
+    /// Starts moving a body, by one `corner` of it if there is any.
+    fn start_move(&mut self, body: BodyId, corner: Option<Landmark>) {
+        let position = self.sizes(body).map(|sizes| sizes.position);
+        let anchor = corner.zip(position);
+        self.anchor = anchor.map(|(corner, position)| (body, Anchor::new(corner, position)));
+        self.selection.start_edit(body, Edit::Move);
+        self.tools.select = true;
+    }
+
+    /// Starts turning a body, about one `corner` of it if there is any.
+    fn start_rotate(&mut self, body: BodyId, corner: Option<Landmark>) {
+        self.selection.start_edit(body, Edit::Rotate);
+        self.tools.select = true;
+        if let Some((corner, index)) = corner.zip(self.bodies.index_of(body)) {
+            self.pivot.follow(Some(body));
+            self.pivot.put(corner.at, middle_of(&self.bodies, index));
+        }
     }
 
     fn choose(&mut self, choice: Choice) {
@@ -1336,14 +1448,10 @@ impl Session {
                 self.selection.start_edit(body, Edit::Size);
                 self.enter_sizes = true;
             }
-            (Choice::Move, Some(body)) => {
-                self.selection.start_edit(body, Edit::Move);
-                self.tools.select = true;
-            }
-            (Choice::Rotate, Some(body)) => {
-                self.selection.start_edit(body, Edit::Rotate);
-                self.tools.select = true;
-            }
+            (Choice::Move, Some(body)) => self.start_move(body, None),
+            (Choice::MoveBy(corner), Some(body)) => self.start_move(body, Some(corner)),
+            (Choice::Rotate, Some(body)) => self.start_rotate(body, None),
+            (Choice::RotateAbout(corner), Some(body)) => self.start_rotate(body, Some(corner)),
             (Choice::Mitre(face), Some(body)) => self.start_mitre(body, face),
             (Choice::Duplicate, Some(body)) => self.duplicate(body),
             (Choice::Delete, Some(body)) => self.delete(body),
@@ -1590,6 +1698,23 @@ fn surroundings_of<'a>(
     Surroundings::new((mesh, contact), position_of(mesh, contact), others)
 }
 
+/// The points on other bodies close to a pixel, for the one at `index` to be put on.
+fn goals_near(
+    bodies: &Bodies<GpuMesh>,
+    index: usize,
+    Seen { camera, viewport }: Seen<'_>,
+    pixel: DVec2,
+    scale: f64,
+) -> Vec<Goal> {
+    let shown = (bodies.meshes(), bodies.contacts());
+    let points = points_near(camera, viewport, pixel, shown, index, scale);
+    let goals = points.into_iter().filter_map(|(other, mark)| {
+        let body = bodies.id(other)?;
+        Some(Goal { body, mark })
+    });
+    goals.collect()
+}
+
 /// The body being moved, resized or turned, and its place among the others.
 #[derive(Clone, Copy)]
 struct Edited {
@@ -1610,6 +1735,8 @@ impl Edited {
 /// What a selected body can be dragged by, which depends on what is being done to it.
 struct Handles<'a> {
     edit: Edit,
+    /// Whether it is moved by a point that was chosen.
+    is_anchored: bool,
     pulls: &'a [SizeHandle],
     carried: Option<&'a Carried>,
     hovered: Option<Grip>,
@@ -1661,7 +1788,7 @@ fn drag_label_of(
     seen: Seen<'_>,
     bodies: &Bodies<GpuMesh>,
     (pulls, corners): (&[SizeHandle], &[egui::Pos2]),
-    (edited, carried, met): (Edited, &Carried, &[Met]),
+    (edited, carried, notes): (Edited, &Carried, &[String]),
     unit: LengthUnit,
     room: egui::Rect,
 ) -> Option<DragLabel> {
@@ -1670,9 +1797,13 @@ fn drag_label_of(
     }
     let sizes = sizes_of(bodies, edited.index);
     let arrows = arrows_shown(seen, &sizes, edited.edit, ctx);
-    let origin = seen.camera.pixel_of(sizes.position, seen.viewport);
+    let position = sizes.position;
+    let dot = carried
+        .anchor
+        .map_or(position, |anchor| anchor.at(position));
+    let origin = seen.camera.pixel_of(dot, seen.viewport);
     let moved = (carried.grip, carried.change);
-    move_arrows::distance_label(ctx, &arrows, origin, moved, met, unit, room)
+    move_arrows::distance_label(ctx, &arrows, origin, moved, notes, unit, room)
 }
 
 /// Draws whatever the body at `index` can be dragged by, along with what has come of that so far.
@@ -1686,14 +1817,16 @@ fn show_handles(
 ) -> Vec<egui::Rect> {
     let Handles {
         edit,
+        is_anchored,
         pulls,
         carried,
         hovered,
     } = shown;
     let Seen { camera, viewport } = seen;
     let sizes = sizes_of(bodies, index);
-    // Where its position is measured from.
-    let origin = camera.pixel_of(sizes.position, viewport);
+    // Where its position is measured from, unless that is a point that was chosen.
+    let position = (!is_anchored).then_some(sizes.position);
+    let origin = position.and_then(|position| camera.pixel_of(position, viewport));
     let (lit_arrow, lit_pull) = match carried.map(|carried| carried.grip).or(hovered) {
         Some(Grip::Arrow(axis)) => (Some(axis), None),
         Some(Grip::Size(pull)) => (None, Some(pull)),
@@ -1721,7 +1854,7 @@ fn landmarks_shown(
     index: usize,
 ) -> Vec<Landmark> {
     let all = landmarks::landmarks(&bodies.meshes()[index], middle_of(bodies, index));
-    landmarks::in_sight(camera, viewport, all, bodies.meshes())
+    landmarks::in_sight(camera, viewport, all, &[bodies.meshes()])
 }
 
 /// The line along an axis to turn a body with this middle about.

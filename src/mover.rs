@@ -11,6 +11,7 @@ use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::changes::{Change, Size, slope};
 use crate::viewport::frame::OwnBox;
+use crate::viewport::landmarks::{Kind, Landmark};
 use crate::viewport::picking::{MIN_SLOPE, Ray, plane_under};
 use crate::viewport::rotation::{FULL_TURN, Rotation};
 use crate::viewport::sizes::{Pull, Side, Sizes};
@@ -64,6 +65,35 @@ impl Grip {
     }
 }
 
+/// The point that a body is moved by, which goes along with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Anchor {
+    pub kind: Kind,
+    /// Where it is as seen from the position of the body.
+    offset: DVec3,
+}
+
+impl Anchor {
+    pub fn new(mark: Landmark, position: DVec3) -> Self {
+        Self {
+            kind: mark.kind,
+            offset: mark.at - position,
+        }
+    }
+
+    /// Where it is on a body at this position.
+    pub fn at(&self, position: DVec3) -> DVec3 {
+        position + self.offset
+    }
+}
+
+/// A point on another body for an anchor to go to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Goal {
+    pub body: BodyId,
+    pub mark: Landmark,
+}
+
 /// The point on a line that a ray passes nearest to. There is none when it is aimed too nearly
 /// along the line, or when that point is behind it.
 pub fn nearest_on_line(from: DVec3, along: DVec3, ray: Ray) -> Option<DVec3> {
@@ -84,6 +114,8 @@ pub struct Aids<'a> {
     /// What there is to touch and line up with, which goes before the steps, and how near that is. It
     /// is only for moving, and there while snapping is on.
     pub around: Option<(&'a Surroundings<'a>, Share<'a>)>,
+    /// What the point that the body is held by is near enough to, which goes before all else.
+    pub onto: Option<Goal>,
 }
 
 impl Aids<'_> {
@@ -93,6 +125,7 @@ impl Aids<'_> {
             snap,
             unit,
             around: None,
+            onto: None,
         }
     }
 }
@@ -109,6 +142,10 @@ pub struct Carried {
     held: DVec3,
     /// How far it has been turned in all, in degrees, which can be more than once round.
     wound: f64,
+    /// The point it is moved by, if one was chosen.
+    pub anchor: Option<Anchor>,
+    /// What that has come to.
+    pub landed: Option<Goal>,
     /// What has come of it so far.
     pub change: Option<Change>,
 }
@@ -141,7 +178,8 @@ impl Carried {
         let by = aimed_at - self.held;
         match self.grip {
             Grip::Arrow(_) | Grip::Body(_) => {
-                let by = self.goes_to(by, aids) - self.from;
+                let landing = self.landed.and_then(|goal| self.landing_on(goal));
+                let by = landing.unwrap_or_else(|| self.goes_to(by, aids) - self.from);
                 (by.length() > SAME).then_some(Change::Move(by))
             }
             Grip::Size(Pull::Side(side)) => {
@@ -177,13 +215,39 @@ impl Carried {
         }
     }
 
+    /// The directions that it has gone in, or could have.
+    pub fn ways(&self) -> Vec<DVec3> {
+        if self.landed.is_some() {
+            return Axis::ALL.map(Axis::direction).to_vec();
+        }
+        self.grip.ways()
+    }
+
+    /// The point that it is held by, if that can go to one on another body, before it has moved.
+    fn free_point(&self) -> Option<DVec3> {
+        let is_free = matches!(self.grip, Grip::Body(_));
+        let anchor = self.anchor.filter(|_| is_free)?;
+        Some(anchor.at(self.from))
+    }
+
+    /// How far it has to go to put the point that it is held by on another one.
+    fn landing_on(&self, goal: Goal) -> Option<DVec3> {
+        let by = goal.mark.at - self.free_point()?;
+        ((self.from + by).abs().max_element() <= REACH).then_some(by)
+    }
+
     /// Where to put a body that is moved by about this much.
-    fn goes_to(&self, by: DVec3, Aids { snap, unit, around }: Aids<'_>) -> DVec3 {
+    fn goes_to(&self, by: DVec3, aids: Aids<'_>) -> DVec3 {
+        let Aids {
+            snap, unit, around, ..
+        } = aids;
         let ways = self.grip.ways();
         let wanted = self.from + ways.iter().map(|way| way * by.dot(*way)).sum::<DVec3>();
         let pulled = around.and_then(|(around, share)| around.pull(wanted, &ways, share));
         let pulled = pulled.filter(|pulled| pulled.to.abs().max_element() <= REACH);
         let (mut to, free) = pulled.map_or((wanted, ways), |pulled| (pulled.to, pulled.free));
+        // Whole steps are for the point that it is held by.
+        let beside = self.anchor.map_or(DVec3::ZERO, |anchor| anchor.offset);
         for axis in Axis::ALL {
             // Going on at an angle never meets the steps of more than one axis at once.
             if free
@@ -191,7 +255,9 @@ impl Carried {
                 .any(|way| way.dot(axis.direction()).abs() > ALONG)
             {
                 let axis = axis as usize;
-                to[axis] = snap.round(to[axis], unit).clamp(-REACH, REACH);
+                let beside = beside[axis];
+                let rounded = snap.round(to[axis] + beside, unit) - beside;
+                to[axis] = rounded.clamp(-REACH, REACH);
             }
         }
         to
@@ -321,10 +387,27 @@ impl Mover {
             from: sizes.position,
             held: near,
             wound: 0.0,
+            anchor: None,
+            landed: None,
             change: None,
         };
         carried.held = carried.aimed_at(near, ray).unwrap_or(near);
         self.carried = Some(carried);
+    }
+
+    /// Goes on with the body in hand by one point on it.
+    pub fn hold_by(&mut self, anchor: Option<Anchor>) {
+        if let Some(carried) = &mut self.carried {
+            carried.anchor = anchor;
+        }
+    }
+
+    /// Where the pointer would take the point that the body in hand is held by if there were nothing
+    /// for it to go to. There is none while the body can only go one way.
+    pub fn anchor_under(&self, ray: Ray) -> Option<DVec3> {
+        let carried = self.carried.as_ref()?;
+        let by = carried.aimed_at(carried.held, ray)? - carried.held;
+        Some(carried.free_point()? + by)
     }
 
     /// Follows the pointer in whole steps from the origin, so that a body comes to rest exactly on
@@ -336,6 +419,8 @@ impl Mover {
             if let Grip::Ring(hinge) = carried.grip {
                 carried.wind(hinge, aimed_at);
             }
+            let goal = aids.onto;
+            carried.landed = goal.filter(|goal| carried.landing_on(*goal).is_some());
             carried.change = carried.change_for(aimed_at, aids);
         }
     }
@@ -701,6 +786,123 @@ mod tests {
             let expected = DVec3::new(expected[0], expected[1], 0.0);
             assert!(to.abs_diff_eq(expected, 1e-6), "{by:?}: {to}");
         }
+    }
+
+    const CORNER: DVec3 = DVec3::new(30.0, 0.0, 10.0);
+
+    fn goal(at: DVec3) -> Goal {
+        let kind = Kind::Corner;
+        Goal {
+            body: OTHER,
+            mark: Landmark { kind, at },
+        }
+    }
+
+    /// Takes hold of the block a little beside its corner, moves it by typing, and drags it on.
+    fn by_its_corner(grip: Grip, typed: DVec3, to: DVec3, onto: Option<Goal>, snap: Snap) -> Mover {
+        let camera = Camera::close_up();
+        let beside = CORNER + DVec3::new(-0.7, 0.4, 0.0);
+        let mut mover = Mover::default();
+        let at = DVec3::new(0.0, 5.0, 0.3);
+        let sizes = block(at);
+        mover.grab(
+            BODY,
+            grip,
+            &sizes,
+            at + CORNER,
+            towards(&camera, at + beside),
+        );
+        let mark = goal(at + CORNER).mark;
+        mover.hold_by(Some(Anchor::new(mark, at)));
+        if typed != DVec3::ZERO {
+            shove(&mut mover, BODY, typed);
+        }
+        let aids = Aids {
+            onto,
+            ..plain(snap)
+        };
+        mover.carry(towards(&camera, at + beside + to), aids);
+        mover
+    }
+
+    #[test]
+    fn a_body_held_by_a_corner_puts_that_exactly_on_the_other_one() {
+        let slide = Grip::Body(WorkPlane::XY);
+        let corner = DVec3::new(61.234_567, 12.0 / 7.0, 33.3);
+        let to = DVec3::new(31.0, -3.0, 0.0);
+        let starts_at = DVec3::new(0.0, 5.0, 0.3) + CORNER;
+        for typed in [DVec3::ZERO, DVec3::new(0.0, 2.0, 1.0)] {
+            let mover = by_its_corner(slide, typed, to, Some(goal(corner)), whole());
+            let landed = starts_at + offset(&mover, BODY);
+            assert!(landed.abs_diff_eq(corner, 1e-12), "{landed}");
+            let carried = mover.carried().expect("held");
+            assert_eq!(carried.landed, Some(goal(corner)));
+            assert_eq!(carried.ways().len(), 3, "all of which it may have gone");
+        }
+        // Going on past it lets go of it again, back on the plane.
+        let mut mover = by_its_corner(slide, DVec3::ZERO, to, Some(goal(corner)), whole());
+        let camera = Camera::close_up();
+        let further = starts_at + DVec3::new(39.3, 0.4, 0.0);
+        mover.carry(towards(&camera, further), plain(whole()));
+        assert_eq!(mover.carried().expect("held").landed, None);
+        assert_eq!((by(&mover).x, by(&mover).z), (40.0, 0.0));
+        // Past the end of the world there is nothing to land on.
+        let beyond = goal(DVec3::X * 2.0 * REACH);
+        let mover = by_its_corner(slide, DVec3::ZERO, to, Some(beyond), whole());
+        assert_eq!(mover.carried().expect("held").landed, None);
+        // An arrow only ever goes its own way.
+        let arrow = Grip::Arrow(Axis::X);
+        let mover = by_its_corner(arrow, DVec3::ZERO, to, Some(goal(corner)), whole());
+        assert_eq!(mover.carried().expect("held").landed, None);
+        assert_eq!((by(&mover).y, by(&mover).z), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_body_held_by_a_corner_and_near_no_other_puts_that_on_whole_steps() {
+        let at = DVec3::new(0.25, 5.5, 0.3);
+        let slide = Grip::Body(WorkPlane::XY);
+        let camera = Camera::close_up();
+        let mark = Landmark {
+            kind: Kind::Corner,
+            at: DVec3::new(30.6, 5.9, 10.3),
+        };
+        for (grip, to, expected) in [
+            (
+                slide,
+                DVec3::new(7.2, -3.4, 0.0),
+                DVec3::new(38.0, 3.0, 10.3),
+            ),
+            (
+                Grip::Arrow(Axis::X),
+                DVec3::X * 7.2,
+                DVec3::new(38.0, 5.9, 10.3),
+            ),
+        ] {
+            let mut mover = Mover::default();
+            mover.grab(BODY, grip, &block(at), mark.at, towards(&camera, mark.at));
+            mover.hold_by(Some(Anchor::new(mark, at)));
+            mover.carry(towards(&camera, mark.at + to), plain(whole()));
+            let ends_at = mark.at + by(&mover);
+            assert!(ends_at.abs_diff_eq(expected, 1e-9), "{ends_at}");
+        }
+    }
+
+    #[test]
+    fn what_a_corner_is_near_goes_by_where_it_would_be_and_not_by_where_it_was_pulled() {
+        let slide = Grip::Body(WorkPlane::XY);
+        let to = DVec3::new(31.25, -3.5, 0.0);
+        let camera = Camera::close_up();
+        let starts_at = DVec3::new(0.0, 5.0, 0.3) + CORNER;
+        let ray = towards(&camera, starts_at + DVec3::new(-0.7, 0.4, 0.0) + to);
+        for onto in [None, Some(goal(DVec3::new(61.0, 1.0, 33.0)))] {
+            let mover = by_its_corner(slide, DVec3::ZERO, to, onto, whole());
+            let wanted = mover.anchor_under(ray).expect("on the plane");
+            assert!(wanted.abs_diff_eq(starts_at + to, 1e-9), "{wanted}");
+        }
+        let mover = by_its_corner(Grip::Arrow(Axis::X), DVec3::ZERO, to, None, whole());
+        assert_eq!(mover.anchor_under(ray), None);
+        let plain = carried(slide, DVec3::ZERO, HELD, whole());
+        assert_eq!(plain.anchor_under(ray), None);
     }
 
     #[test]

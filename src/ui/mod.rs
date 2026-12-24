@@ -19,6 +19,7 @@ mod mitre_strip;
 pub mod move_arrows;
 pub mod move_strip;
 pub mod painter;
+pub mod point_dots;
 pub mod shape_strip;
 pub mod size_handles;
 pub mod size_labels;

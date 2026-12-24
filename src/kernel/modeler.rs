@@ -215,12 +215,15 @@ mod tests {
 
     use super::super::protocol::{Boolean, Fit, RowState};
     use super::*;
+    use crate::mover::Anchor;
     use crate::viewport::axes::Axis;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::frame::OwnBox;
+    use crate::viewport::landmarks::{Kind, landmarks};
     use crate::viewport::mesh::Mesh;
     use crate::viewport::rotation::Rotation;
+    use crate::viewport::sizes::position_of;
     use crate::viewport::timber::{Mitre, Timber};
     use crate::viewport::wedge::Slope;
 
@@ -870,6 +873,97 @@ mod tests {
             names.len(),
             shape.names.faces.len() + shape.names.edges.len()
         );
+    }
+
+    #[test]
+    fn bodies_put_together_by_the_middles_of_their_faces_can_be_merged() {
+        let mut modeler = Modeler::default();
+        let size = DVec3::new(20.0 / 3.0, 10.0 / 7.0, 5.1);
+        for (body, min) in [(BLOCK, DVec3::splat(0.7)), (NEXT, DVec3::splat(33.3))] {
+            updated(modeler.execute(KernelCommand::CreateBox {
+                body,
+                min,
+                size,
+                color: Vec3::ONE,
+            }));
+            for (axis, degrees) in [(Axis::Z, 30.0), (Axis::X, 20.0)] {
+                let rotation = Rotation {
+                    axis,
+                    degrees,
+                    pivot: None,
+                };
+                updated(modeler.execute(KernelCommand::RotateBody { body, rotation }));
+            }
+        }
+        let side = |body: BodyId, outwards: f64| {
+            let Body { mesh, contact, .. } = &*modeler.bodies[&body];
+            let middle = mesh.balance_point(contact.bounds);
+            let there = middle + mesh.frame.direction(Axis::X) * size.x / 2.0 * outwards;
+            let marks = landmarks(mesh, middle).into_iter();
+            let mut marks = marks.filter(|mark| mark.kind == Kind::FaceMiddle);
+            marks
+                .find(|mark| mark.at.distance(there) < 1e-3)
+                .expect("a face")
+                .at
+        };
+        let by = side(BLOCK, 1.0) - side(NEXT, -1.0);
+        updated(modeler.execute(KernelCommand::MoveBody { body: NEXT, by }));
+        updated(modeler.execute(merge(&[NEXT])));
+        let faces = modeler.bodies[&BLOCK].shape.solid.iter_face().count();
+        assert_eq!(faces, 6, "nothing sticks out where they meet");
+    }
+
+    #[test]
+    fn a_point_chosen_to_move_by_stays_on_its_corner_move_after_move() {
+        let mut modeler = Modeler::default();
+        updated(modeler.execute(KernelCommand::CreateBox {
+            body: BLOCK,
+            min: DVec3::splat(0.7),
+            size: DVec3::new(20.0 / 3.0, 10.0 / 7.0, 5.1),
+            color: Vec3::ONE,
+        }));
+        updated(modeler.execute(KernelCommand::CreateCylinder {
+            body: NEXT,
+            base: DVec3::splat(33.3),
+            height: DVec3::Z * 7.7,
+            radius: 10.0 / 3.0,
+            color: Vec3::ONE,
+        }));
+        for body in [BLOCK, NEXT] {
+            for (axis, degrees) in [(Axis::Z, 30.0), (Axis::X, 20.0)] {
+                let rotation = Rotation {
+                    axis,
+                    degrees,
+                    pivot: None,
+                };
+                updated(modeler.execute(KernelCommand::RotateBody { body, rotation }));
+            }
+            let seen = |modeler: &Modeler| {
+                let Body { mesh, contact, .. } = &*modeler.bodies[&body];
+                let marks = landmarks(mesh, mesh.balance_point(contact.bounds));
+                (marks, position_of(mesh, contact))
+            };
+            let (marks, position) = seen(&modeler);
+            let anchors: Vec<_> = marks
+                .into_iter()
+                .filter(|mark| mark.kind != Kind::BodyMiddle)
+                .map(|mark| Anchor::new(mark, position))
+                .collect();
+            assert!(!anchors.is_empty());
+            for by in [
+                DVec3::new(123.4, -56.7, 1.0 / 3.0),
+                DVec3::splat(-400.0 / 7.0),
+            ] {
+                updated(modeler.execute(KernelCommand::MoveBody { body, by }));
+                let (marks, position) = seen(&modeler);
+                for anchor in &anchors {
+                    let there = marks.iter().filter(|mark| mark.kind == anchor.kind);
+                    let off = there.map(|mark| mark.at.distance(anchor.at(position)));
+                    let off = off.fold(f64::INFINITY, f64::min);
+                    assert!(off < 1e-7, "{body:?} {:?}: {off}", anchor.kind);
+                }
+            }
+        }
     }
 
     #[test]

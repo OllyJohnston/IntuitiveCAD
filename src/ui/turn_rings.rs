@@ -4,7 +4,7 @@ use egui::{Align2, Color32, FontId, LayerId, Mesh, Painter, Pos2, Rect, Shape, S
 use glam::{DQuat, DVec2, DVec3};
 
 use super::drag_label::DragLabel;
-use super::{to_color, to_point};
+use super::{point_dots, to_color, to_point};
 use crate::mover::{Carried, Grip, Hinge, TURN_STEP};
 use crate::units;
 use crate::viewport::camera::Camera;
@@ -32,7 +32,6 @@ const FAN_STEP: f64 = 5.0;
 const PIVOT_RADIUS: f32 = 6.0;
 const LIT_PIVOT_RADIUS: f32 = 8.0;
 const HELD_RADIUS: f32 = 5.0;
-const MARK_RADIUS: f32 = 2.5;
 const DARK: Color32 = Color32::from_black_alpha(200);
 const HINT: &str = "Pivot: drag it to a point on the object";
 
@@ -44,7 +43,7 @@ pub struct Seen<'a> {
 }
 
 impl Seen<'_> {
-    fn place(self, point: DVec3, scale: f32) -> Option<Pos2> {
+    pub fn place(self, point: DVec3, scale: f32) -> Option<Pos2> {
         let pixel = self.camera.pixel_of(point, self.viewport)?;
         Some(to_point(pixel, scale))
     }
@@ -127,11 +126,7 @@ pub fn show_landmarks(
 ) -> Option<Rect> {
     let painter = ctx.layer_painter(LayerId::background());
     let scale = ctx.pixels_per_point();
-    for mark in marks {
-        if let Some(at) = seen.place(mark.at, scale) {
-            painter.circle(at, MARK_RADIUS, Color32::WHITE, Stroke::new(1.5, DARK));
-        }
-    }
+    point_dots::show(ctx, seen, marks.iter().copied());
     let at = seen.place(pivot, scale)?;
     show_pivot(&painter, at, true);
     let on = marks.iter().find(|mark| mark.at == pivot)?;

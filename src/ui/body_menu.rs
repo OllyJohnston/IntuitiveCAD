@@ -10,14 +10,19 @@ use crate::kernel::protocol::Fit;
 use crate::merger::Verdict;
 use crate::units::LengthUnit;
 use crate::viewport::floor_contact::Standing;
+use crate::viewport::landmarks::Landmark;
 
 const WIDTH: f32 = 170.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
     SelectWhole,
     /// The face that was right-clicked.
     SelectFace(u32),
+    /// Move it with this corner going onto others.
+    MoveBy(Landmark),
+    /// Turn it with the pivot on this corner.
+    RotateAbout(Landmark),
     SnapToFloor,
     ChangeSize,
     Move,
@@ -45,10 +50,16 @@ pub enum Target<'a> {
 #[derive(Debug, Default)]
 pub struct BodyMenu {
     at: Pos2,
-    /// The face there.
-    face: Option<u32>,
+    on: Spot,
+}
+
+/// What was right-clicked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Spot {
+    pub face: Option<u32>,
     /// Whether that is an end that can be mitred.
-    is_end: bool,
+    pub is_end: bool,
+    pub corner: Option<Landmark>,
 }
 
 impl BodyMenu {
@@ -56,12 +67,10 @@ impl BodyMenu {
         Id::unique("body menu")
     }
 
-    /// Opens the menu at a position in points, or moves it there. `face` is what is under it, and
-    /// `is_end` whether that can be mitred.
-    pub fn open(&mut self, ctx: &egui::Context, at: Pos2, face: Option<u32>, is_end: bool) {
+    /// Opens the menu at a position in points, or moves it there. `on` is what is under it.
+    pub fn open(&mut self, ctx: &egui::Context, at: Pos2, on: Spot) {
         self.at = at;
-        self.face = face;
-        self.is_end = is_end;
+        self.on = on;
         Popup::open_id(ctx, Self::id());
     }
 
@@ -83,18 +92,17 @@ impl BodyMenu {
             .open_memory(None)
             .close_behavior(PopupCloseBehavior::CloseOnClick)
             .width(WIDTH)
-            .show(|ui| rows(ui, target, self.face, self.is_end, unit));
+            .show(|ui| rows(ui, target, self.on, unit));
         shown.and_then(|shown| shown.inner)
     }
 }
 
-fn rows(
-    ui: &mut Ui,
-    target: Target<'_>,
-    face: Option<u32>,
-    is_end: bool,
-    unit: LengthUnit,
-) -> Option<Choice> {
+fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<Choice> {
+    let Spot {
+        face,
+        is_end,
+        corner,
+    } = on;
     pad_rows(ui);
     // Rather a wider menu than a row on two lines.
     ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
@@ -107,6 +115,11 @@ fn rows(
             ui.close();
         }
     };
+    if let Some(corner) = corner.filter(|_| !matches!(target, Target::Several(..))) {
+        row(Some(Choice::MoveBy(corner)), "Move by this corner", "");
+        let about = Some(Choice::RotateAbout(corner));
+        row(about, "Rotate about this corner", "");
+    }
     match target {
         Target::Part => row(Some(Choice::SelectWhole), "Select whole object", ""),
         Target::Whole(standing) => {
@@ -145,12 +158,19 @@ fn rows(
 #[cfg(test)]
 mod tests {
     use egui::{Key, pos2, vec2};
+    use glam::DVec3;
 
     use super::*;
     use crate::ui::test_support::Screen;
+    use crate::viewport::landmarks::Kind;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const AT: Pos2 = pos2(300.0, 200.0);
+    const ON_FACE: Spot = Spot {
+        face: Some(3),
+        is_end: false,
+        corner: None,
+    };
 
     struct Rig {
         screen: Screen,
@@ -168,7 +188,7 @@ mod tests {
                 chosen: Vec::new(),
             };
             rig.settle();
-            rig.menu.open(&rig.screen.ctx, at, Some(3), false);
+            rig.menu.open(&rig.screen.ctx, at, ON_FACE);
             rig.settle();
             rig
         }
@@ -210,7 +230,7 @@ mod tests {
         rig.settle();
         rig.with(|screen, ui| screen.click("Single face", 0, ui));
         assert_eq!(rig.chosen, [Choice::SelectFace(3)]);
-        rig.menu.open(&rig.screen.ctx, AT, None, false);
+        rig.menu.open(&rig.screen.ctx, AT, Spot::default());
         rig.settle();
         assert!(rig.screen.shows("Move") && !rig.screen.shows("Single face"));
     }
@@ -284,13 +304,46 @@ mod tests {
     }
 
     #[test]
+    fn a_corner_that_is_right_clicked_comes_first() {
+        let corner = Landmark {
+            kind: Kind::Corner,
+            at: DVec3::X,
+        };
+        for (words, choice) in [
+            ("Move by this corner", Choice::MoveBy(corner)),
+            ("Rotate about this corner", Choice::RotateAbout(corner)),
+        ] {
+            for target in [Target::Part, Target::Whole(Standing::Touching)] {
+                let mut rig = Rig::opened_at(AT);
+                assert!(!rig.screen.shows(words));
+                rig.target = target;
+                let on = Spot {
+                    corner: Some(corner),
+                    ..ON_FACE
+                };
+                rig.menu.open(&rig.screen.ctx, AT, on);
+                rig.settle();
+                assert!(rig.screen.shows("Move"), "as well as without a corner");
+                let first = rig.screen.words.iter().find(|(words, _)| !words.is_empty());
+                assert_eq!(first.expect("a row").0, "Move by this corner");
+                rig.with(|screen, ui| screen.click(words, 0, ui));
+                assert_eq!(rig.chosen, [choice]);
+            }
+        }
+    }
+
+    #[test]
     fn only_the_end_of_a_timber_can_be_mitred() {
         for target in [Target::Part, Target::Whole(Standing::Touching)] {
             let mut rig = Rig::opened_at(AT);
             rig.target = target;
             rig.settle();
             assert!(!rig.screen.shows("Mitre end"), "{target:?}");
-            rig.menu.open(&rig.screen.ctx, AT, Some(3), true);
+            let end = Spot {
+                is_end: true,
+                ..ON_FACE
+            };
+            rig.menu.open(&rig.screen.ctx, AT, end);
             rig.settle();
             rig.with(|screen, ui| screen.click("Mitre end", 0, ui));
             assert_eq!(rig.chosen, [Choice::Mitre(3)], "{target:?}");
@@ -345,7 +398,7 @@ mod tests {
     fn the_menu_moves_when_it_is_opened_again_somewhere_else() {
         let mut rig = Rig::opened_at(AT);
         rig.menu
-            .open(&rig.screen.ctx, pos2(100.0, 100.0), None, false);
+            .open(&rig.screen.ctx, pos2(100.0, 100.0), Spot::default());
         rig.settle();
         let area = rig.screen.area(BodyMenu::id());
         assert!(area.min.distance(pos2(100.0, 100.0)) < 4.0, "{area}");
