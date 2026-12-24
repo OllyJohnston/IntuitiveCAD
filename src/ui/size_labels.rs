@@ -532,6 +532,8 @@ mod tests {
     use glam::{DVec3, Vec3};
 
     use super::*;
+    use crate::kernel::protocol::BodyId;
+    use crate::mover::{Grip, Mover};
     use crate::ui::{owns_pointer, size_handles};
     use crate::viewport::camera::StandardView;
     use crate::viewport::floor_contact::FloorContact;
@@ -767,6 +769,57 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn sizes_keep_clear_of_the_label_that_says_how_far_a_drag_has_come() {
+        let mut block = body([Vec3::ZERO, Vec3::new(12.0, 12.0, 34.0)]);
+        block.sort_triangles();
+        let sizes = Sizes::of(&block, &FloorContact::of(&block).expect("not empty"));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
+        let input = || RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut would_be_covered = 0;
+        for bearing in 0..12 {
+            let middle = sizes.own.middle();
+            let camera = around(middle, f64::from(bearing) * 30.0, 30.0, 150.0);
+            for handle in size_handles(&camera, VIEWPORT, &sizes, 1.0) {
+                let ray = camera.ray(handle.at, VIEWPORT);
+                let mut mover = Mover::default();
+                mover.grab(
+                    BodyId(1),
+                    Grip::Size(handle.pull),
+                    &sizes,
+                    handle.place,
+                    ray,
+                );
+                let carried = mover.carried().expect("in hand");
+                let mut output = ctx.run_pass(input(), |ctx| {
+                    let unit = LengthUnit::Millimetre;
+                    let label = size_handles::change_label(ctx, &handle, carried, unit, screen);
+                    let label = label.expect("a label").space;
+                    let covered = |taken: Vec<Rect>| {
+                        let space = Space {
+                            room: screen,
+                            taken,
+                        };
+                        let bodies = slice::from_ref(&block);
+                        let labels =
+                            SizeLabels::place(ctx, &camera, VIEWPORT, bodies, 0, unit, &space);
+                        assert!(!labels.sizes.is_empty());
+                        let mut sizes = labels.sizes.iter();
+                        sizes.any(|size| size.label.intersects(label))
+                    };
+                    would_be_covered += u32::from(covered(Vec::new()));
+                    assert!(!covered(vec![label]), "from {bearing}");
+                });
+                output.textures_delta.clear();
+            }
+        }
+        assert!(would_be_covered > 0, "they had something to avoid");
     }
 
     #[test]

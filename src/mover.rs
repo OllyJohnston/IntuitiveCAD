@@ -7,10 +7,11 @@ use crate::shape_maker::SIZE_LIMITS;
 use crate::snap::Snap;
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
-use crate::viewport::changes::{Change, Size};
+use crate::viewport::changes::{Change, Size, slope};
+use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::{MIN_SLOPE, Ray, plane_under};
 use crate::viewport::rotation::{FULL_TURN, Rotation};
-use crate::viewport::sizes::{Pull, Side, Sizes, corner_of};
+use crate::viewport::sizes::{Pull, Side, Sizes};
 
 /// How far from the origin, in millimetres, a body can be moved.
 pub const REACH: f64 = 100_000.0;
@@ -18,6 +19,8 @@ pub const REACH: f64 = 100_000.0;
 const SCALE_STEP: f64 = 0.01;
 /// The steps, in degrees, that dragging turns a body in while snapping is on.
 pub const TURN_STEP: f64 = 15.0;
+/// Lengths closer together than this many millimetres are the same.
+const SAME: f64 = 1e-9;
 /// How many steps to a degree there are while it is off.
 const FINE_STEPS: f64 = 10.0;
 
@@ -71,8 +74,8 @@ fn nearest_on_line(from: DVec3, along: DVec3, ray: Ray) -> Option<DVec3> {
 pub struct Carried {
     pub body: BodyId,
     pub grip: Grip,
-    /// The box around the body, and where it was, when it was taken hold of.
-    pub bounds: [DVec3; 2],
+    /// The box of its own around the body, and where it was, when it was taken hold of.
+    pub own: OwnBox,
     pub from: DVec3,
     /// The point that stays under the pointer.
     held: DVec3,
@@ -96,9 +99,9 @@ impl Carried {
                 return plane_under(Ray { origin, ..ray }, across).map(|by| at + by);
             }
             Grip::Arrow(axis) => axis.direction(),
-            Grip::Size(Pull::Side(side)) => side.end.outwards(side.axis),
+            Grip::Size(Pull::Side(side)) => side.outwards,
             Grip::Size(Pull::Corner(ends)) => {
-                (corner_of(self.bounds, ends) - self.from).try_normalize()?
+                (self.own.corner(ends) - self.from).try_normalize()?
             }
         };
         nearest_on_line(from, along, ray)
@@ -124,17 +127,22 @@ impl Carried {
             Grip::Size(Pull::Side(side)) => {
                 let length = self.length_for(side, by, snap, unit);
                 let size = side.size;
-                (length != size.within(self.bounds)).then_some(Change::Resize { size, length })
+                let is_new = (length - size.within(&self.own)).abs() > SAME;
+                is_new.then_some(Change::Resize {
+                    size,
+                    called: side.axis,
+                    length,
+                })
             }
             Grip::Size(Pull::Corner(ends)) => {
-                let reach = corner_of(self.bounds, ends) - self.from;
+                let reach = self.own.corner(ends) - self.from;
                 let factor = 1.0 + by.dot(reach) / reach.length_squared();
                 let factor = if snap.is_on {
                     (factor / SCALE_STEP).round() * SCALE_STEP
                 } else {
                     factor
                 };
-                let [least, most] = scale_limits(self.bounds);
+                let [least, most] = scale_limits(&self.own);
                 let factor = factor.clamp(least, most);
                 (factor != 1.0).then_some(Change::Scale(factor))
             }
@@ -168,22 +176,24 @@ impl Carried {
         [from, to]
     }
 
-    /// How long to make a size by pulling a side this far. Flat sides come to rest on whole steps
-    /// from the origin, and diameters are whole steps themselves.
+    /// How long to make a size by pulling a side this far. Flat sides that look along an axis come to
+    /// rest on whole steps from the origin. Those at an angle never line up with anything, so they
+    /// make whole steps of the size itself, and so do diameters.
     fn length_for(&self, side: Side, by: DVec3, snap: Snap, unit: LengthUnit) -> f64 {
-        let outwards = side.end.outwards(side.axis);
-        let before = side.size.within(self.bounds);
+        let outwards = side.outwards;
+        let before = side.size.within(&self.own);
         let length = match side.size {
-            Size::Along(axis, end) => {
-                let axis = axis as usize;
-                let wanted = self.bounds[end as usize][axis] + by[axis];
-                let opposite = self.bounds[1 - end as usize][axis];
-                (snap.round(wanted, unit) - opposite) * outwards[axis]
+            Size::Along(_, end) if outwards[side.axis as usize].abs() == 1.0 => {
+                let axis = side.axis as usize;
+                let [side, opposite] =
+                    [end, end.opposite()].map(|end| self.own.corner([end; 3])[axis]);
+                (snap.round(side + by[axis], unit) - opposite) * outwards[axis]
             }
-            Size::Diameter(_) => {
-                // One that lies on something only grows upwards, by all of the diameter.
-                let share = if side.axis == Axis::Z { 1.0 } else { 2.0 };
-                snap.round(before + by.dot(outwards) * share, unit)
+            Size::Along(..) => snap.round(before + by.dot(outwards), unit),
+            Size::Diameter(about) => {
+                // The middle of one that lies on something goes up as well.
+                let rise = slope(self.own.frame.direction(about)) * outwards.z;
+                snap.round(before + by.dot(outwards) * 2.0 / (1.0 + rise), unit)
             }
         };
         let least = side.least.max(SIZE_LIMITS.0);
@@ -192,7 +202,8 @@ impl Carried {
 }
 
 /// The least and the most times as big that a body can be made.
-fn scale_limits([min, max]: [DVec3; 2]) -> [f64; 2] {
+fn scale_limits(own: &OwnBox) -> [f64; 2] {
+    let [min, max] = own.reach;
     let size = max - min;
     let least = SIZE_LIMITS.0 / size.min_element();
     let most = SIZE_LIMITS.1 / size.max_element();
@@ -206,7 +217,7 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
     let is_within = match change {
         // What they come to is put right as they are asked for.
         Change::Move(_) | Change::Rotate(_) => true,
-        Change::Resize { size, length } => {
+        Change::Resize { size, length, .. } => {
             let side = sizes.sides.iter().find(|side| side.size == size);
             if length >= least && side.is_some_and(|side| length < side.least) {
                 return Some("Another part of the object is in the way.".into());
@@ -214,7 +225,7 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
             (least..=most).contains(&length)
         }
         Change::Scale(factor) => {
-            let [least, most] = scale_limits(sizes.bounds);
+            let [least, most] = scale_limits(&sizes.own);
             (least..=most).contains(&factor)
         }
     };
@@ -237,7 +248,7 @@ impl Mover {
         let mut carried = Carried {
             body,
             grip,
-            bounds: sizes.bounds,
+            own: sizes.own,
             from: sizes.position,
             held: near,
             wound: 0.0,
@@ -295,7 +306,7 @@ impl Mover {
         let is_turned = matches!(change, Change::Rotate(_));
         let carried = self.carried.as_mut().filter(|carried| carried.body == body);
         if let Some(carried) = carried.filter(|_| !is_turned) {
-            carried.bounds = change.bounds(carried.bounds, carried.from);
+            carried.own = change.own_box(carried.own, carried.from);
             if let Change::Move(by) = change {
                 carried.from += by;
             }
@@ -776,15 +787,20 @@ mod tests {
 
     fn resize(axis: Axis, end: End, length: f64) -> Option<Change> {
         let size = Size::Along(axis, end);
-        Some(Change::Resize { size, length })
+        Some(Change::Resize {
+            size,
+            called: axis,
+            length,
+        })
     }
 
     #[test]
     fn a_side_follows_the_pointer_and_stops_on_whole_steps() {
         for axis in Axis::ALL {
             for end in End::ALL {
-                let before = Size::Along(axis, end).within(block(DVec3::ZERO).bounds);
-                let to = HELD + end.outwards(axis) * 4.3;
+                let sizes = block(DVec3::ZERO);
+                let before = Size::Along(axis, end).within(&sizes.own);
+                let to = HELD + sizes.own.frame.outwards(axis, end) * 4.3;
                 let pulled = carried(side(axis, end), DVec3::ZERO, to, whole());
                 assert_eq!(change(&pulled), resize(axis, end, before + 4.0));
                 let pulled = carried(side(axis, end), DVec3::ZERO, to, FREE);
@@ -831,15 +847,62 @@ mod tests {
                 unreachable!();
             };
             part.size = Size::Diameter(about);
-            let before = part.size.within(block(DVec3::ZERO).bounds);
+            let before = part.size.within(&block(DVec3::ZERO).own);
             let to = HELD + axis.direction() * 3.1;
             let pulled = carried(Grip::Size(Pull::Side(part)), DVec3::ZERO, to, whole());
             let expected = Change::Resize {
                 size: part.size,
+                called: axis,
                 length: before + f64::round(3.1 * share),
             };
             assert_eq!(change(&pulled), Some(expected));
         }
+    }
+
+    /// Pulls that side of a box at an angle this far straight out.
+    fn pulled_at_an_angle(axis: Axis, end: End, by: f64, snap: Snap) -> Option<Change> {
+        let turn = Rotation::new(Axis::Z, 30.0, None).expect("a turn");
+        let mut mesh = Mesh::default();
+        mesh.push_box(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.25), Vec3::ONE);
+        let contact = FloorContact::of(&mesh).expect("not empty");
+        // As exact as from the kernel.
+        mesh.own_reach = Some(contact.bounds);
+        let (mesh, contact) = turn.apply(&mesh, &contact).expect("something is left");
+        let sizes = Sizes::of(&mesh, &contact);
+        let mut sides = sizes.sides.iter();
+        let side = sides.find(|side| side.size == Size::Along(axis, end));
+        let side = *side.expect("a flat side");
+        let camera = Camera::close_up();
+        let mut mover = Mover::default();
+        let ray = towards(&camera, side.middle);
+        let grip = Grip::Size(Pull::Side(side));
+        mover.grab(BODY, grip, &sizes, side.middle, ray);
+        let to = side.middle + side.outwards * by;
+        mover.carry(towards(&camera, to), snap, UNIT);
+        change(&mover)
+    }
+
+    #[test]
+    fn a_side_at_an_angle_is_pulled_straight_out_in_whole_steps_of_its_size() {
+        for (axis, before) in [(Axis::X, 30.0), (Axis::Y, 20.0)] {
+            for end in End::ALL {
+                for (snap, by) in [(whole(), 4.0), (FREE, 4.3)] {
+                    let pulled = pulled_at_an_angle(axis, end, 4.3, snap);
+                    let Some(Change::Resize { size, length, .. }) = pulled else {
+                        panic!("{pulled:?}");
+                    };
+                    assert_eq!(size, Size::Along(axis, end));
+                    assert!((length - before - by).abs() < 1e-4, "{length}");
+                }
+                assert_eq!(pulled_at_an_angle(axis, end, 0.0, whole()), None);
+            }
+        }
+        // Its top still looks straight up, and so stops level with everything else.
+        let pulled = pulled_at_an_angle(Axis::Z, End::Max, 4.3, whole());
+        let Some(Change::Resize { length, .. }) = pulled else {
+            panic!("{pulled:?}");
+        };
+        assert!((length - 15.0).abs() < 1e-4, "{length}");
     }
 
     #[test]
@@ -847,7 +910,7 @@ mod tests {
         let camera = Camera::close_up();
         let sizes = block(DVec3::ZERO);
         let ends = [End::Max, End::Min, End::Max];
-        let corner = corner_of(sizes.bounds, ends);
+        let corner = sizes.own.corner(ends);
         assert_eq!(corner, DVec3::new(30.0, 0.0, 10.0));
         let pull = |factor: f64, snap: Snap| {
             let mut mover = Mover::default();
@@ -900,8 +963,13 @@ mod tests {
             mover.failure(BODY).expect("a reason").to_owned()
         };
         let size = Size::Along(Axis::Y, End::Max);
+        let resize = |length| Change::Resize {
+            size,
+            called: Axis::Y,
+            length,
+        };
         for length in [0.0, -5.0, 1e9] {
-            let reason = refused(Change::Resize { size, length }, &sizes);
+            let reason = refused(resize(length), &sizes);
             assert_eq!(reason, "Sizes can be from 0.001 cm to 10000 cm.");
         }
         for factor in [0.0, -1.0, 1e-4, 1e6] {
@@ -910,7 +978,7 @@ mod tests {
         for side in &mut sizes.sides {
             side.least = 15.0;
         }
-        let reason = refused(Change::Resize { size, length: 14.0 }, &sizes);
+        let reason = refused(resize(14.0), &sizes);
         assert_eq!(reason, "Another part of the object is in the way.");
     }
 }

@@ -110,7 +110,7 @@ pub fn size_handles(
     }
     let can_be_pulled = |side: &&Side| {
         let sight = camera.sight_to(side.middle).normalize();
-        let away = side.end.outwards(side.axis).dot(sight);
+        let away = side.outwards.dot(sight);
         let end_on = (1.0 - (SHORTEST / LENGTH).powi(2)).sqrt();
         (-end_on..FACING_AWAY).contains(&away)
     };
@@ -133,7 +133,8 @@ fn ring(
     let stays = camera.pixel_of(sizes.position, viewport)?;
     let distance = |corner: &SizeHandle| corner.at.distance(stays);
     let upper = corners.iter().copied();
-    let upper = upper.filter(|corner| matches!(corner.pull, Pull::Corner([.., End::Max])));
+    let upper =
+        upper.filter(|corner| matches!(corner.pull, Pull::Corner(ends) if sizes.is_upper(ends)));
     let furthest = upper.max_by(|a, b| distance(a).total_cmp(&distance(b)));
     furthest.filter(|corner| distance(corner) >= SHORTEST * scale)
 }
@@ -254,8 +255,10 @@ mod tests {
         let camera = Camera::close_up();
         let seen = sides(&pulls(&camera, &sizes));
         assert_eq!(seen.len(), 3);
-        for (axis, end) in seen {
-            assert!(camera.sight_to(DVec3::ZERO).dot(end.outwards(axis)) < 0.0);
+        for pull in pulls(&camera, &sizes) {
+            if let Pull::Side(side) = pull {
+                assert!(camera.sight_to(DVec3::ZERO).dot(side.outwards) < 0.0);
+            }
         }
     }
 

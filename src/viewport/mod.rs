@@ -6,6 +6,7 @@ pub mod camera;
 pub mod changes;
 pub mod floor_contact;
 pub mod focus;
+pub mod frame;
 pub mod guide_renderer;
 pub mod guides;
 pub mod handles;

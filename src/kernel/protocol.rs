@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use glam::{DVec3, Vec3};
 
+use crate::viewport::axes::Axis;
 use crate::viewport::changes::{Change, Size};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
@@ -57,6 +58,8 @@ pub enum KernelCommand {
     ResizeBody {
         body: BodyId,
         size: Size,
+        /// The axis that it went most nearly along, which it is called after.
+        called: Axis,
         length: f64,
     },
     /// Makes all of a body this many times as big, keeping the point it is placed by.
@@ -120,7 +123,16 @@ impl Change {
     pub fn command(self, body: BodyId) -> KernelCommand {
         match self {
             Self::Move(by) => KernelCommand::MoveBody { body, by },
-            Self::Resize { size, length } => KernelCommand::ResizeBody { body, size, length },
+            Self::Resize {
+                size,
+                called,
+                length,
+            } => KernelCommand::ResizeBody {
+                body,
+                size,
+                called,
+                length,
+            },
             Self::Scale(factor) => KernelCommand::ScaleBody { body, factor },
             Self::Rotate(rotation) => KernelCommand::RotateBody { body, rotation },
         }

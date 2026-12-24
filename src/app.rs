@@ -29,6 +29,7 @@ use crate::snap::Snap;
 use crate::ui;
 use crate::ui::body_menu::{BodyMenu, Choice, Target};
 use crate::ui::compass::{self, ViewStatus};
+use crate::ui::drag_label::DragLabel;
 use crate::ui::floor_tags::Space;
 use crate::ui::join_marks::JoinMarks;
 use crate::ui::marker::Marker;
@@ -865,6 +866,19 @@ impl Session {
                 room,
                 taken: size_handles::spaces(&pulls, ctx.pixels_per_point()),
             };
+            let label = edited.zip(carried).and_then(|(edited, carried)| {
+                let sizes = sizes_of(&self.bodies, edited.index);
+                drag_label_of(
+                    ctx,
+                    seen,
+                    &sizes,
+                    &pulls,
+                    (edited.edit, carried),
+                    unit,
+                    room,
+                )
+            });
+            space.taken.extend(label.as_ref().map(|label| label.space));
             let marks = {
                 let arrows = edited.map_or_else(Vec::new, |Edited { index, edit, .. }| {
                     arrows_shown(seen, &sizes_of(&self.bodies, index), edit, ctx)
@@ -925,8 +939,9 @@ impl Session {
                         pulls: &pulls,
                         carried,
                         hovered: hovered.and_then(Held::grip),
+                        label,
                     };
-                    taken.extend(show_handles(ctx, seen, bodies, index, shown, unit, room));
+                    taken.extend(show_handles(ctx, seen, bodies, index, shown));
                 }
                 if carried.is_some() || is_dragging_pivot {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -1316,12 +1331,13 @@ impl Edited {
 }
 
 /// What a selected body can be dragged by, which depends on what is being done to it.
-#[derive(Clone, Copy)]
 struct Handles<'a> {
     edit: Edit,
     pulls: &'a [SizeHandle],
     carried: Option<&'a Carried>,
     hovered: Option<Grip>,
+    /// Says what has come of the drag so far.
+    label: Option<DragLabel>,
 }
 
 /// The arrows to show on a body with these sizes while it is being moved.
@@ -1363,6 +1379,25 @@ fn pulls_shown(
     }
 }
 
+/// Says beside whatever a body with these sizes is `carried` by what has come of that so far.
+fn drag_label_of(
+    ctx: &egui::Context,
+    seen: Seen<'_>,
+    sizes: &Sizes,
+    pulls: &[SizeHandle],
+    (edit, carried): (Edit, &Carried),
+    unit: LengthUnit,
+    room: egui::Rect,
+) -> Option<DragLabel> {
+    if let Some(held) = pulls.first() {
+        return size_handles::change_label(ctx, held, carried, unit, room);
+    }
+    let arrows = arrows_shown(seen, sizes, edit, ctx);
+    let origin = seen.camera.pixel_of(sizes.position, seen.viewport);
+    let moved = (carried.grip, carried.change);
+    move_arrows::distance_label(ctx, &arrows, origin, moved, unit, room)
+}
+
 /// Draws whatever the body at `index` can be dragged by, along with what has come of that so far.
 /// Returns the space besides the squares and the ring that labels must keep clear of.
 fn show_handles(
@@ -1371,14 +1406,13 @@ fn show_handles(
     bodies: &Bodies<GpuMesh>,
     index: usize,
     shown: Handles<'_>,
-    unit: LengthUnit,
-    room: egui::Rect,
 ) -> Vec<egui::Rect> {
     let Handles {
         edit,
         pulls,
         carried,
         hovered,
+        label,
     } = shown;
     let Seen { camera, viewport } = seen;
     let sizes = sizes_of(bodies, index);
@@ -1396,14 +1430,7 @@ fn show_handles(
         size_handles::show_before(ctx, camera, viewport, before, resized);
     }
     size_handles::show(ctx, pulls, lit_pull);
-    let label = carried.and_then(|carried| {
-        if let Some(held) = pulls.first() {
-            return size_handles::show_change(ctx, held, carried, unit, room);
-        }
-        let moved = (carried.grip, carried.change);
-        move_arrows::show_distance(ctx, &arrows, origin, moved, unit, room)
-    });
-    taken.extend(label);
+    taken.extend(label.map(|label| label.show(ctx)));
     taken
 }
 

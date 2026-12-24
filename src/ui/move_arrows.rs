@@ -4,7 +4,8 @@
 use egui::{Align2, Color32, LayerId, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use glam::{DVec2, DVec3};
 
-use super::{drag_label, to_color, to_point};
+use super::drag_label::DragLabel;
+use super::{to_color, to_point};
 use crate::mover::Grip;
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
@@ -79,16 +80,15 @@ fn arrow(painter: &Painter, tail: Pos2, tip: Pos2, color: Color32, wider: f32) {
     ));
 }
 
-/// Says how far a body has come, beside the arrow it is dragged by or else beside its dot, and
-/// returns the space that takes up.
-pub fn show_distance(
+/// Says how far a body has come, beside the arrow it is dragged by or else beside its dot.
+pub fn distance_label(
     ctx: &egui::Context,
     handles: &[Handle],
     origin: Option<DVec2>,
     (grip, change): (Grip, Option<Change>),
     unit: LengthUnit,
     room: Rect,
-) -> Option<Rect> {
+) -> Option<DragLabel> {
     let scale = ctx.pixels_per_point();
     let (color, beside, side) = match grip {
         Grip::Arrow(axis) => {
@@ -108,7 +108,7 @@ pub fn show_distance(
         _ => DVec3::ZERO,
     };
     let text = wording(grip, by, unit);
-    Some(drag_label::show(ctx, beside, side, color, text, room))
+    Some(DragLabel::place(ctx, beside, side, color, text, room))
 }
 
 fn wording(grip: Grip, by: DVec3, unit: LengthUnit) -> String {
@@ -128,6 +128,7 @@ mod tests {
     use egui::vec2;
 
     use super::*;
+    use crate::ui::drag_label::GAP;
     use crate::ui::test_support::Screen;
     use crate::viewport::axes::WorkPlane;
 
@@ -178,7 +179,8 @@ mod tests {
             screen.settle(&mut |ctx| {
                 show(ctx, &[handle], Some(Axis::Z), None);
                 let moved = (Grip::Arrow(Axis::Z), Some(Change::Move(DVec3::Z * 15.0)));
-                label = show_distance(ctx, &[handle], None, moved, UNIT, room);
+                label = distance_label(ctx, &[handle], None, moved, UNIT, room)
+                    .map(|label| label.show(ctx));
             });
             let label = label.expect("shown");
             assert!(
@@ -186,7 +188,7 @@ mod tests {
                 "{label}"
             );
             let tip = Pos2::new(tip.x as f32, tip.y as f32);
-            assert!(label.distance_to_pos(tip) <= drag_label::GAP + 0.5);
+            assert!(label.distance_to_pos(tip) <= GAP + 0.5);
         }
     }
 }

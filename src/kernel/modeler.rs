@@ -505,6 +505,7 @@ mod tests {
         let resized = modeler.execute(KernelCommand::ResizeBody {
             body: BLOCK,
             size: Size::Along(Axis::Z, End::Max),
+            called: Axis::Z,
             length: 35.0,
         });
         let (_, mesh, _) = updated(resized);
@@ -680,6 +681,7 @@ mod tests {
         let resize = |axis, length| KernelCommand::ResizeBody {
             body: BLOCK,
             size: Size::Along(axis, End::Max),
+            called: axis,
             length,
         };
         let double = KernelCommand::ScaleBody {

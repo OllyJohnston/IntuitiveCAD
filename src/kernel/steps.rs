@@ -8,6 +8,7 @@ use super::shape::{Outcome, Shape, explain};
 use super::tessellator::mesh_of;
 use super::timeline::Trouble;
 use crate::viewport::floor_contact::FloorContact;
+use crate::viewport::frame::OwnBox;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::position_of;
@@ -70,9 +71,12 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
             face,
             distance,
         } => shape(body)?.extrude(*face, *distance),
-        KernelCommand::ResizeBody { body, size, length } => {
+        KernelCommand::ResizeBody {
+            body, size, length, ..
+        } => {
             let body = there(body)?;
-            body.shape.resize(body.contact.bounds, *size, *length)
+            let own = OwnBox::of(&body.mesh, &body.contact);
+            body.shape.resize(&own, *size, *length)
         }
         KernelCommand::ScaleBody { body, factor } => {
             let body = there(body)?;
@@ -181,6 +185,17 @@ mod tests {
         })
     }
 
+    /// Ways to leave a body standing at an angle.
+    fn tilts() -> Vec<Vec<Change>> {
+        vec![
+            vec![turn(Axis::X, 30.0)],
+            vec![turn(Axis::Y, 45.0)],
+            vec![turn(Axis::Z, 60.0)],
+            vec![turn(Axis::Z, 30.0), turn(Axis::X, 20.0)],
+            vec![turn(Axis::Y, -115.0), turn(Axis::Z, 200.0)],
+        ]
+    }
+
     /// Two boards that make an L, which the box around does not show the middle of.
     fn bracket(min: DVec3) -> Vec<KernelCommand> {
         vec![
@@ -241,15 +256,6 @@ mod tests {
         let mut examples = vec![vec![block], joined, vec![ramp]];
         examples.extend(rods);
         examples
-    }
-
-    /// Every point of a list, in an order that does not depend on how it was made.
-    fn sorted(points: impl Iterator<Item = DVec3>) -> Vec<[i64; 3]> {
-        let mut points: Vec<_> = points
-            .map(|point| (point * 100.0).round().as_i64vec3().to_array())
-            .collect();
-        points.sort_unstable();
-        points
     }
 
     fn ends(body: &Body) -> Vec<DVec3> {
@@ -438,21 +444,195 @@ mod tests {
         }
     }
 
+    /// What typing a new length for the size called this asks for.
+    fn typed(body: &Body, called: Axis, length: f64) -> Change {
+        let listed = Sizes::of(&body.mesh, &body.contact).listed();
+        let size = listed[called as usize].expect("a size").size;
+        Change::Resize {
+            size,
+            called,
+            length,
+        }
+    }
+
     #[test]
-    fn after_a_quarter_turn_sizes_can_be_changed_as_before() {
+    fn after_a_quarter_turn_sizes_are_called_by_how_they_stand_now() {
         for axis in Axis::ALL {
-            let block = cuboid(
-                BODY,
-                DVec3::new(3.0, 4.0, 0.0),
-                DVec3::new(30.0, 20.0, 10.0),
-            );
-            let longer = Change::Resize {
-                size: Size::Along(Axis::X, End::Max),
-                length: 55.0,
+            let min = DVec3::new(3.0, 4.0, 0.0);
+            let block = cuboid(BODY, min, DVec3::new(30.0, 20.0, 10.0));
+            let body = made_of(slice::from_ref(&block), &[turn(axis, 90.0)]);
+            let before = body.contact.bounds;
+            for called in Axis::ALL {
+                let longer = typed(&body, called, 55.0);
+                let body = made_of(slice::from_ref(&block), &[turn(axis, 90.0), longer]);
+                let mut expected = before;
+                expected[1][called as usize] = before[0][called as usize] + 55.0;
+                for (found, expected) in body.contact.bounds.iter().zip(expected) {
+                    assert!(found.abs_diff_eq(expected, 1e-9), "{axis:?} {called:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_size_at_an_angle_leaves_the_opposite_side_and_the_other_sizes_alone() {
+        let block = cuboid(
+            BODY,
+            DVec3::new(3.0, 4.0, 0.0),
+            DVec3::new(30.0, 20.0, 10.0),
+        );
+        for turns in tilts() {
+            let before = made_of(slice::from_ref(&block), &turns);
+            let own = |body: &Body| OwnBox::of(&body.mesh, &body.contact);
+            for side in Sizes::of(&before.mesh, &before.contact).sides {
+                let longer = Change::Resize {
+                    size: side.size,
+                    called: side.axis,
+                    length: 55.0,
+                };
+                let changes: Vec<_> = turns.iter().copied().chain([longer]).collect();
+                let after = made_of(slice::from_ref(&block), &changes);
+                let Size::Along(axis, end) = side.size else {
+                    panic!("{side:?}");
+                };
+                let (was, is) = (own(&before), own(&after));
+                let mut expected = was.reach[1] - was.reach[0];
+                expected[axis as usize] = 55.0;
+                let size = is.reach[1] - is.reach[0];
+                assert!(size.abs_diff_eq(expected, 1e-9), "{turns:?} {side:?}");
+                // A corner of the opposite side, which is one of the others as well.
+                let stays = [&was, &is].map(|own| own.corner([end.opposite(); 3]));
+                let moved = stays[1] - stays[0];
+                assert!(moved.length() < 1e-9, "{turns:?} {side:?}: {moved}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_size_typed_for_a_body_on_the_floor_leaves_it_there() {
+        let rod = |axis: Axis| {
+            vec![KernelCommand::CreateCylinder {
+                body: BODY,
+                base: DVec3::Z * 4.0,
+                height: axis.direction() * 25.0,
+                radius: 4.0,
+                color: Vec3::ONE,
+            }]
+        };
+        let block = cuboid(BODY, DVec3::ZERO, DVec3::new(30.0, 20.0, 10.0));
+        for example in [vec![block], rod(Axis::X), rod(Axis::Y)] {
+            for turns in tilts() {
+                let body = made_of(&example, &turns);
+                assert_eq!(body.contact.standing, Standing::Touching);
+                let listed = Sizes::of(&body.mesh, &body.contact).listed();
+                let there = Axis::ALL.into_iter().zip(listed);
+                for (called, _) in there.filter(|(_, listed)| listed.is_some()) {
+                    for length in [55.0, 5.0] {
+                        let change = typed(&body, called, length);
+                        let changes: Vec<_> = turns.iter().copied().chain([change]).collect();
+                        let after = made_of(&example, &changes);
+                        let what = format!("{turns:?} {change:?}");
+                        let height = after.contact.bounds[0].z;
+                        assert!(height.abs() < 1e-9, "{what}: {height}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_merged_body_has_its_sizes_along_the_one_merged_into() {
+        // A brace that leans against an upright board.
+        let board = |body| cuboid(body, DVec3::ZERO, DVec3::new(10.0, 40.0, 80.0));
+        let brace = |body| {
+            cuboid(
+                body,
+                DVec3::new(-20.0, 5.0, 30.0),
+                DVec3::new(50.0, 20.0, 10.0),
+            )
+        };
+        let lean = |body| turn(Axis::Y, 35.0).command(body);
+        let merge = KernelCommand::BooleanOp {
+            body: BODY,
+            tools: vec![TOOL],
+            operation: Boolean::Union,
+        };
+        let into_board = [board(BODY), brace(TOOL), lean(TOOL), merge.clone()];
+        let into_brace = [brace(BODY), lean(BODY), board(TOOL), merge];
+        // Along the brace, the board only ends in corners.
+        for (commands, is_square, expected) in [
+            (into_board, true, &[Axis::Y, Axis::Z][..]),
+            (into_brace, false, &[Axis::Y]),
+        ] {
+            let body = made(&commands);
+            assert_eq!(body.mesh.frame.is_square(), is_square);
+            let sizes = Sizes::of(&body.mesh, &body.contact).listed();
+            let can_change =
+                |axis: &Axis| sizes[*axis as usize].is_some_and(|size| size.can_change);
+            let axes: Vec<_> = Axis::ALL.into_iter().filter(can_change).collect();
+            assert_eq!(axes, expected);
+            assert_shown_as_made(&commands, &[]);
+        }
+    }
+
+    #[test]
+    fn a_new_size_is_of_the_same_side_when_an_earlier_turn_is_left_out() {
+        let size = DVec3::new(30.0, 20.0, 10.0);
+        let block = cuboid(BODY, DVec3::ZERO, size);
+        // It is the width that goes most nearly along Y by now, and so is called the depth.
+        let turned = made_of(slice::from_ref(&block), &[turn(Axis::Z, 60.0)]);
+        let deeper = typed(&turned, Axis::Y, 55.0);
+        let [min, max] = made_of(slice::from_ref(&block), &[deeper]).contact.bounds;
+        assert!((max - min).abs_diff_eq(size.with_x(55.0), 1e-9));
+    }
+
+    #[test]
+    fn turning_a_cylinder_about_itself_does_not_show_in_how_it_is_pulled() {
+        for axis in Axis::ALL {
+            let rod = KernelCommand::CreateCylinder {
+                body: BODY,
+                base: DVec3::new(3.0, 4.0, 9.0),
+                height: axis.direction() * 25.0,
+                radius: 4.0,
+                color: Vec3::ONE,
             };
-            let body = made_of(slice::from_ref(&block), &[turn(axis, 90.0), longer]);
-            let [min, max] = body.contact.bounds;
-            assert!((max.x - min.x - 55.0).abs() < 1e-9, "{axis:?}");
+            let sizes = |changes: &[Change]| {
+                let body = made_of(slice::from_ref(&rod), changes);
+                Sizes::of(&body.mesh, &body.contact)
+            };
+            let (before, after) = (sizes(&[]), sizes(&[turn(axis, 65.0)]));
+            assert_eq!(
+                before.listed().map(|l| l.map(|l| l.size)),
+                after.listed().map(|l| l.map(|l| l.size))
+            );
+            assert_eq!(before.sides.len(), after.sides.len());
+            for (before, after) in before.sides.iter().zip(&after.sides) {
+                assert_eq!((before.size, before.axis), (after.size, after.axis));
+                assert!(
+                    before.outwards.abs_diff_eq(after.outwards, 1e-9),
+                    "{axis:?}"
+                );
+                assert!(before.middle.abs_diff_eq(after.middle, 1e-3), "{axis:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_at_an_angle_still_has_its_own_sizes() {
+        let size = DVec3::new(30.0, 20.0, 10.0);
+        let block = cuboid(BODY, DVec3::new(3.0, 4.0, 0.0), size);
+        for turns in tilts() {
+            let body = made_of(slice::from_ref(&block), &turns);
+            let sizes = Sizes::of(&body.mesh, &body.contact);
+            assert_eq!(sizes.sides.len(), 6, "{turns:?}");
+            let mut lengths = sizes.listed().map(|listed| {
+                let listed = listed.expect("three sizes");
+                assert!(listed.can_change, "{turns:?}");
+                listed.length
+            });
+            lengths.sort_by(f64::total_cmp);
+            let close = DVec3::from(lengths).abs_diff_eq(DVec3::new(10.0, 20.0, 30.0), 1e-6);
+            assert!(close, "{turns:?}: {lengths:?}");
         }
     }
 
@@ -470,61 +650,99 @@ mod tests {
         }
     }
 
+    /// That every point of either list is in the other as well, in whatever order.
+    fn assert_same_points(one: &[DVec3], other: &[DVec3], what: &str) {
+        assert_eq!(one.len(), other.len(), "{what}");
+        let is_in = |point: &DVec3, all: &[DVec3]| all.iter().any(|p| p.abs_diff_eq(*point, 1e-3));
+        assert!(one.iter().all(|point| is_in(point, other)), "{what}");
+        assert!(other.iter().all(|point| is_in(point, one)), "{what}");
+    }
+
+    /// Every way to change the sizes of a body, and some others.
+    fn changes_to(body: &Body) -> Vec<Change> {
+        let sizes = Sizes::of(&body.mesh, &body.contact);
+        assert!(!sizes.sides.is_empty());
+        let resized = sizes.sides.iter().flat_map(|side| {
+            let length = side.size.within(&sizes.own);
+            [length + 12.5, side.least.midpoint(length)].map(|length| Change::Resize {
+                size: side.size,
+                called: side.axis,
+                length,
+            })
+        });
+        let others = [
+            Change::Move(DVec3::new(3.0, -7.0, 11.0)),
+            Change::Scale(1.75),
+            Change::Scale(0.25),
+        ];
+        resized.chain(others).collect()
+    }
+
+    fn assert_shown_as_made(example: &[KernelCommand], turns: &[Change]) {
+        let body = made_of(example, turns);
+        for change in changes_to(&body) {
+            let what = format!("{change:?} after {turns:?} of {:?}", example.last());
+            let changes: Vec<_> = turns.iter().copied().chain([change]).collect();
+            let exact = made_of(example, &changes);
+            let applied = change.apply(&body.mesh, &body.contact);
+            let (mesh, contact) = applied.expect("something is left");
+            let own = OwnBox::of(&mesh, &contact);
+            let exact_own = OwnBox::of(&exact.mesh, &exact.contact);
+            for end in 0..2 {
+                let [shown, exact] = [&contact, &exact.contact].map(|c| c.bounds[end]);
+                assert!(shown.abs_diff_eq(exact, CLOSE), "{what}: {shown} {exact}");
+                let [shown, exact] = [&own, &exact_own].map(|own| own.corner([End::ALL[end]; 3]));
+                assert!(shown.abs_diff_eq(exact, 1e-6), "{what}: {shown} {exact}");
+            }
+            assert_stands_alike(&contact, &exact.contact, &what);
+            assert!(!contact.corners.is_empty(), "{what}");
+            let position = position_of(&mesh, &contact);
+            let exactly = position_of(&exact.mesh, &exact.contact);
+            assert!(position.abs_diff_eq(exactly, CLOSE), "{what}");
+            let ends = |mesh: &Mesh| {
+                mesh.edges
+                    .iter()
+                    .flat_map(|edge| edge.ends)
+                    .collect::<Vec<_>>()
+            };
+            assert_same_points(&ends(&mesh), &ends(&exact.mesh), &what);
+            assert_eq!(mesh.rounds.len(), exact.mesh.rounds.len());
+            for (shown, exact) in mesh.rounds.iter().zip(&exact.mesh.rounds) {
+                assert!((shown.radius - exact.radius).abs() < CLOSE, "{what}");
+                assert_same_points(&shown.ends, &exact.ends, &what);
+            }
+            let is_round = matches!(
+                change,
+                Change::Resize {
+                    size: Size::Diameter(_),
+                    ..
+                } | Change::Scale(_)
+            ) && !mesh.rounds.is_empty();
+            // A bigger circle is made of more short lines.
+            if !is_round {
+                let outline =
+                    |mesh: &Mesh| mesh.pieces().flat_map(|(_, ends)| ends).collect::<Vec<_>>();
+                assert_same_points(&outline(&mesh), &outline(&exact.mesh), &what);
+            }
+            let hit = mesh.bounds().expect("sorted");
+            assert!(hit[0].cmple(contact.bounds[1]).all());
+        }
+    }
+
     #[test]
     fn what_is_shown_at_once_is_what_the_kernel_then_makes() {
         for example in examples() {
-            let body = made(&example);
-            let sizes = Sizes::of(&body.mesh, &body.contact);
-            assert!(!sizes.sides.is_empty());
-            let resized = sizes.sides.iter().flat_map(|side| {
-                let length = side.size.within(sizes.bounds);
-                [length + 12.5, side.least.midpoint(length)].map(|length| Change::Resize {
-                    size: side.size,
-                    length,
-                })
-            });
-            let others = [
-                Change::Move(DVec3::new(3.0, -7.0, 11.0)),
-                Change::Scale(1.75),
-                Change::Scale(0.25),
-            ];
-            for change in resized.chain(others) {
-                let mut commands = example.clone();
-                commands.push(change.command(BODY));
-                let exact = made(&commands);
-                let applied = change.apply(&body.mesh, &body.contact);
-                let (mesh, contact) = applied.expect("something is left");
-                let what = format!("{change:?} of {:?}", example.last());
-                for end in 0..2 {
-                    let [shown, exact] = [&contact, &exact.contact].map(|c| c.bounds[end]);
-                    assert!(shown.abs_diff_eq(exact, CLOSE), "{what}: {shown} {exact}");
-                    let shown = change.bounds(sizes.bounds, sizes.position)[end];
-                    assert!(shown.abs_diff_eq(exact, CLOSE), "{what}: {shown} {exact}");
-                }
-                assert_eq!(contact.standing, exact.contact.standing, "{what}");
-                let position = position_of(&mesh, &contact);
-                let exactly = position_of(&exact.mesh, &exact.contact);
-                assert!(position.abs_diff_eq(exactly, CLOSE), "{what}");
-                let ends = |mesh: &Mesh| sorted(mesh.edges.iter().flat_map(|edge| edge.ends));
-                assert_eq!(ends(&mesh), ends(&exact.mesh), "{what}");
-                assert_eq!(mesh.rounds.len(), exact.mesh.rounds.len());
-                for (shown, exact) in mesh.rounds.iter().zip(&exact.mesh.rounds) {
-                    assert!((shown.radius - exact.radius).abs() < CLOSE, "{what}");
-                }
-                let is_round = matches!(
-                    change,
-                    Change::Resize {
-                        size: Size::Diameter(_),
-                        ..
-                    } | Change::Scale(_)
-                ) && !mesh.rounds.is_empty();
-                // A bigger circle is made of more short lines.
-                if !is_round {
-                    let outline = |mesh: &Mesh| sorted(mesh.pieces().flat_map(|(_, ends)| ends));
-                    assert_eq!(outline(&mesh), outline(&exact.mesh), "{what}");
-                }
-                let hit = mesh.bounds().expect("sorted");
-                assert!(hit[0].cmple(contact.bounds[1]).all());
+            assert_shown_as_made(&example, &[]);
+        }
+    }
+
+    #[test]
+    fn and_so_it_is_for_a_body_at_an_angle() {
+        let mut examples = examples();
+        examples.push(bracket(DVec3::new(900.0, -700.0, 0.0)));
+        for example in examples {
+            for turns in tilts() {
+                assert_shown_as_made(&example, &turns);
             }
         }
     }

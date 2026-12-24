@@ -3,7 +3,8 @@
 use egui::{Align2, Color32, FontId, LayerId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 use glam::{DQuat, DVec2, DVec3};
 
-use super::{drag_label, to_color, to_point};
+use super::drag_label::DragLabel;
+use super::{to_color, to_point};
 use crate::mover::{Carried, Grip, Hinge, TURN_STEP};
 use crate::units;
 use crate::viewport::camera::Camera;
@@ -105,12 +106,12 @@ pub fn show(
                 Align2::LEFT_CENTER
             };
             let text = wording(degrees_of(carried));
-            taken.push(drag_label::show(ctx, held, side, color, text, room));
+            taken.push(DragLabel::place(ctx, held, side, color, text, room).show(ctx));
         }
     } else if is_lit {
         let white = Color32::WHITE;
         let side = Align2::LEFT_CENTER;
-        taken.push(drag_label::show(ctx, pivot, side, white, HINT.into(), room));
+        taken.push(DragLabel::place(ctx, pivot, side, white, HINT.into(), room).show(ctx));
     }
     taken
 }
@@ -135,7 +136,7 @@ pub fn show_landmarks(
     show_pivot(&painter, at, true);
     let on = marks.iter().find(|mark| mark.at == pivot)?;
     let (side, text) = (Align2::LEFT_CENTER, on.kind.name().into());
-    Some(drag_label::show(ctx, at, side, Color32::WHITE, text, room))
+    Some(DragLabel::place(ctx, at, side, Color32::WHITE, text, room).show(ctx))
 }
 
 /// How far a body in hand has been turned.

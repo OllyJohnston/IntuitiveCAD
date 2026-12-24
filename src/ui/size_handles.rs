@@ -3,7 +3,8 @@
 use egui::{Align2, Color32, LayerId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
 use glam::DVec2;
 
-use super::{drag_label, to_color, to_point};
+use super::drag_label::DragLabel;
+use super::{to_color, to_point};
 use crate::mover::{Carried, Grip};
 use crate::units::{LengthUnit, percentage};
 use crate::viewport::camera::Camera;
@@ -56,14 +57,14 @@ pub fn show(ctx: &egui::Context, handles: &[SizeHandle], lit: Option<Pull>) {
     }
 }
 
-/// Says beside the handle what the size has come to, and returns the space that takes up.
-pub fn show_change(
+/// Says beside the handle what the size has come to.
+pub fn change_label(
     ctx: &egui::Context,
     handle: &SizeHandle,
     carried: &Carried,
     unit: LengthUnit,
     room: Rect,
-) -> Option<Rect> {
+) -> Option<DragLabel> {
     let color = match handle.pull {
         Pull::Side(side) => to_color(side.axis.color()),
         Pull::Corner(_) => Color32::WHITE,
@@ -71,19 +72,23 @@ pub fn show_change(
     let beside = to_point(handle.at, ctx.pixels_per_point());
     let text = wording(carried, unit)?;
     let side = Align2::LEFT_CENTER;
-    Some(drag_label::show(ctx, beside, side, color, text, room))
+    Some(DragLabel::place(ctx, beside, side, color, text, room))
 }
 
 fn wording(carried: &Carried, unit: LengthUnit) -> Option<String> {
     match carried.grip {
-        Grip::Size(Pull::Side(Side { size, .. })) => {
-            let before = size.within(carried.bounds);
+        Grip::Size(Pull::Side(Side { size, axis, .. })) => {
+            let before = size.within(&carried.own);
             let length = match carried.change {
                 Some(Change::Resize { length, .. }) => length,
                 _ => before,
             };
             let by = unit.describe_change(length - before);
-            Some(format!("{} {}   {by}", size.name(), unit.describe(length)))
+            Some(format!(
+                "{} {}   {by}",
+                size.name(axis),
+                unit.describe(length)
+            ))
         }
         Grip::Size(Pull::Corner(_)) => {
             let factor = match carried.change {
@@ -112,7 +117,7 @@ pub fn show_before(
     let painter = ctx.layer_painter(LayerId::background());
     let scale = ctx.pixels_per_point();
     for (_, ends) in before.pieces() {
-        let has_moved = |end| change.goes_to(end, carried.bounds, carried.from) != end;
+        let has_moved = |end| change.goes_to(end, &carried.own, carried.from) != end;
         if (is_turned || ends.into_iter().all(has_moved))
             && let [Some(from), Some(to)] = ends.map(|end| camera.pixel_of(end, viewport))
         {
@@ -135,6 +140,7 @@ mod tests {
     use crate::kernel::protocol::BodyId;
     use crate::mover::Mover;
     use crate::snap::Snap;
+    use crate::ui::drag_label::GAP;
     use crate::ui::test_support::Screen;
     use crate::viewport::axes::Axis;
     use crate::viewport::changes::End;
@@ -179,7 +185,13 @@ mod tests {
     #[test]
     fn the_label_says_the_new_size_and_how_much_that_is_more_or_less() {
         let said = |pull, change| wording(&carried(pull, change), UNIT);
-        let resize = |size, length| Some(Change::Resize { size, length });
+        let resize = |size, length| {
+            Some(Change::Resize {
+                size,
+                called: Axis::X,
+                length,
+            })
+        };
         for (end, length, expected) in [
             (End::Max, 45.0, "Width 45 mm   +15 mm"),
             (End::Min, 12.5, "Width 12.5 mm   -17.5 mm"),
@@ -211,12 +223,13 @@ mod tests {
             let carried = carried(RING, Some(Change::Scale(0.5)));
             let mut label = None;
             screen.settle(&mut |ctx| {
-                label = show_change(ctx, &handle, &carried, UNIT, room);
+                label =
+                    change_label(ctx, &handle, &carried, UNIT, room).map(|label| label.show(ctx));
             });
             let label = label.expect("shown");
             assert!(screen.shows("50%") && room.contains_rect(label), "{label}");
             let at = pos2(at.x as f32, at.y as f32);
-            assert!(label.distance_to_pos(at) <= drag_label::GAP + 0.5);
+            assert!(label.distance_to_pos(at) <= GAP + 0.5);
         }
     }
 
@@ -259,8 +272,12 @@ mod tests {
             dashes.len()
         };
         assert_eq!(lines(pull, None), 0);
-        let length = 45.0;
-        assert_eq!(lines(pull, Some(Change::Resize { size, length })), 4);
+        let longer = Change::Resize {
+            size,
+            called: Axis::X,
+            length: 45.0,
+        };
+        assert_eq!(lines(pull, Some(longer)), 4);
         // All but the three edges that meet at the point that stays.
         assert_eq!(lines(RING, Some(Change::Scale(1.5))), 9);
     }

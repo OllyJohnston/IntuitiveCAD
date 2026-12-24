@@ -271,11 +271,16 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let by = unit.describe_change(*distance);
             [format!("Extrude a face of {name}"), by]
         }
-        KernelCommand::ResizeBody { size, length, .. } => {
+        KernelCommand::ResizeBody {
+            size,
+            called,
+            length,
+            ..
+        } => {
             let length = unit.describe(*length);
             [
                 format!("Resize {name}"),
-                format!("{} {length}", size.name()),
+                format!("{} {length}", size.name(*called)),
             ]
         }
         KernelCommand::ScaleBody { factor, .. } => {
@@ -505,16 +510,23 @@ mod tests {
         let cut = combined(Boolean::Subtract, &["cylinder 1"]);
         assert_eq!(cut, "Cut into box 1 | with cylinder 1");
         let body = BodyId(6);
-        for (size, expected) in [
-            (Size::Along(Axis::X, End::Max), "Resize box 1 | Width 45 mm"),
+        let width = Size::Along(Axis::X, End::Max);
+        for (size, called, expected) in [
+            (width, Axis::X, "Resize box 1 | Width 45 mm"),
+            // Turned to stand on its end.
+            (width, Axis::Z, "Resize box 1 | Height 45 mm"),
             (
-                Size::Along(Axis::Z, End::Min),
-                "Resize box 1 | Height 45 mm",
+                Size::Diameter(Axis::Z),
+                Axis::X,
+                "Resize box 1 | Diameter 45 mm",
             ),
-            (Size::Diameter(Axis::Z), "Resize box 1 | Diameter 45 mm"),
         ] {
-            let length = 45.0;
-            let resize = KernelCommand::ResizeBody { body, size, length };
+            let resize = KernelCommand::ResizeBody {
+                body,
+                size,
+                called,
+                length: 45.0,
+            };
             assert_eq!(millimetre(resize), expected);
         }
         let factor = 1.255;

@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use glam::DVec3;
 
 use super::axes::Axis;
-use super::changes::{End, Size, rounding};
+use super::changes::{End, Size, slope};
 use super::floor_contact::FloorContact;
+use super::frame::{Frame, OwnBox};
 use super::mesh::{Mesh, Vertex};
 use super::round::Round;
 
@@ -40,11 +41,11 @@ fn whole_round(mesh: &Mesh, [min, max]: [DVec3; 2]) -> Option<&Round> {
     mesh.rounds.iter().find(|round| is_whole(round.bounds()))
 }
 
-/// The axis that a body is round about, if it is round all over and lies along one.
-fn round_about(mesh: &Mesh, bounds: [DVec3; 2]) -> Option<Axis> {
-    let round = whole_round(mesh, bounds)?;
-    let along = (round.ends[1] - round.ends[0]).normalize();
-    let is_along = |axis: &Axis| along.dot(axis.direction()).abs() > f64::from(STRAIGHT_OUT);
+/// Which of a body's own axes it is round about, if it is round all over.
+fn round_about(mesh: &Mesh, contact: &FloorContact, own: &OwnBox) -> Option<Axis> {
+    let along = whole_round(mesh, contact.bounds)?.axis();
+    let is_along =
+        |axis: &Axis| along.dot(own.frame.direction(*axis)).abs() > f64::from(STRAIGHT_OUT);
     Axis::ALL.into_iter().find(is_along)
 }
 
@@ -53,8 +54,11 @@ fn round_about(mesh: &Mesh, bounds: [DVec3; 2]) -> Option<Axis> {
 pub struct Side {
     /// What moving it changes.
     pub size: Size,
+    /// The axis that it looks most nearly along, which gives it its colour and its name.
     pub axis: Axis,
     pub end: End,
+    /// Which way it looks, and moves.
+    pub outwards: DVec3,
     /// The middle of the side itself.
     pub middle: DVec3,
     /// How short pushing it in can make that size before another part of the body is in the way.
@@ -66,7 +70,7 @@ pub struct Side {
 pub enum Pull {
     /// One side of it, to pull out or push in.
     Side(Side),
-    /// A corner of the box around it, to scale all of it.
+    /// A corner of the box of its own around it, to scale all of it.
     Corner([End; 3]),
 }
 
@@ -75,18 +79,14 @@ impl Pull {
     pub fn place(self, sizes: &Sizes) -> Option<DVec3> {
         match self {
             Self::Side(own) => {
-                let is_same = |side: &&Side| (side.axis, side.end) == (own.axis, own.end);
+                let is_same = |side: &&Side| {
+                    (side.size, side.axis, side.end) == (own.size, own.axis, own.end)
+                };
                 sizes.sides.iter().find(is_same).map(|side| side.middle)
             }
-            Self::Corner(ends) => Some(corner_of(sizes.bounds, ends)),
+            Self::Corner(ends) => Some(sizes.own.corner(ends)),
         }
     }
-}
-
-/// The corner of a box at these ends.
-pub fn corner_of(bounds: [DVec3; 2], ends: [End; 3]) -> DVec3 {
-    let along = |axis: usize| bounds[ends[axis] as usize][axis];
-    DVec3::new(along(0), along(1), along(2))
 }
 
 /// One size as it stands.
@@ -101,85 +101,132 @@ pub struct Listed {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sizes {
-    /// The box around the body.
+    /// The box around the body along the axes, and the one that is turned along with it.
     pub bounds: [DVec3; 2],
+    pub own: OwnBox,
     /// The point that it is placed by.
     pub position: DVec3,
     pub sides: Vec<Side>,
+    /// Which of its own axes it is round about, if any.
     round_about: Option<Axis>,
+    /// What to call each of its own axes.
+    called: [Axis; 3],
 }
 
 impl Sizes {
     pub fn of(mesh: &Mesh, contact: &FloorContact) -> Self {
-        let bounds = contact.bounds;
-        let round_about = round_about(mesh, bounds);
-        let sides = Axis::ALL.into_iter().flat_map(|axis| match round_about {
-            Some(about) if about != axis => round_sides(bounds, about, axis),
-            _ => flat_sides(mesh, bounds, axis),
+        let own = OwnBox::of(mesh, contact);
+        let round_about = round_about(mesh, contact, &own);
+        let across = round_about.map(|about| Across::of(&own, about));
+        let called = across
+            .as_ref()
+            .map_or(own.frame.called(), |across| across.called);
+        let sides = Axis::ALL.into_iter().flat_map(|axis| match &across {
+            Some(across) if across.about != axis => across.sides(&own, axis),
+            _ => flat_sides(mesh, &own, axis, called[axis as usize]),
         });
         Self {
-            bounds,
+            bounds: contact.bounds,
+            own,
             position: position_of(mesh, contact),
             sides: sides.collect(),
             round_about,
+            called,
         }
     }
 
     /// Those of a plain box.
     #[cfg(test)]
     pub fn of_box(bounds: [DVec3; 2]) -> Self {
-        let side = |axis: Axis, end: End| Side {
-            size: Size::Along(axis, end),
-            axis,
-            end,
-            middle: bounds[0].midpoint(bounds[1])
-                + end.outwards(axis) * (bounds[1] - bounds[0]) / 2.0,
-            least: 0.0,
+        let own = OwnBox::upright(bounds);
+        let side = |axis: Axis, end: End| {
+            let outwards = own.frame.outwards(axis, end);
+            Side {
+                size: Size::Along(axis, end),
+                axis,
+                end,
+                outwards,
+                middle: own.middle() + outwards * (bounds[1] - bounds[0]) / 2.0,
+                least: 0.0,
+            }
         };
         let sides = Axis::ALL.into_iter();
         Self {
             bounds,
+            own,
             position: bounds[0],
             sides: sides
                 .flat_map(|axis| End::ALL.map(|end| side(axis, end)))
                 .collect(),
             round_about: None,
+            called: Axis::ALL,
         }
     }
 
-    /// The sizes to show under X, Y and Z. A round body has only two.
+    /// The sizes to show under X, Y and Z, which are those that go most nearly along each. A round
+    /// body has only two.
     pub fn listed(&self) -> [Option<Listed>; 3] {
-        let is_across = |axis: &Axis| self.round_about.is_some_and(|about| about != *axis);
-        let first_across = Axis::ALL.into_iter().find(is_across);
+        let along = self.round_about.map(|about| self.called[about as usize]);
+        let first_across = Axis::ALL.into_iter().find(|axis| Some(*axis) != along);
         Axis::ALL.map(|axis| {
             let size = match self.round_about {
-                Some(about) if about != axis => {
+                Some(about) if along != Some(axis) => {
                     (first_across == Some(axis)).then_some(Size::Diameter(about))?
                 }
-                _ => Size::Along(axis, End::Max),
+                _ => {
+                    let own = self.own_axis(axis);
+                    Size::Along(own, self.upper_end(own))
+                }
             };
             Some(Listed {
                 size,
-                length: size.within(self.bounds),
+                length: size.within(&self.own),
                 can_change: self.sides.iter().any(|side| side.size == size),
             })
         })
     }
+
+    /// Which of the body's own axes goes by this name.
+    fn own_axis(&self, called: Axis) -> Axis {
+        let mut own = Axis::ALL.into_iter();
+        own.find(|own| self.called[*own as usize] == called)
+            .expect("each name is used once")
+    }
+
+    /// Which end of one of its own axes is higher up, or else further along the axis that it is
+    /// called after. A body on the floor stays on it when that side moves.
+    fn upper_end(&self, own: Axis) -> End {
+        let direction = self.own.frame.direction(own);
+        let is_level = direction.z.abs() < ROUNDING;
+        let along = if is_level {
+            direction[self.called[own as usize] as usize]
+        } else {
+            direction.z
+        };
+        if along < 0.0 { End::Min } else { End::Max }
+    }
+
+    /// Whether this corner of its own box is one of the four higher ones.
+    pub fn is_upper(&self, ends: [End; 3]) -> bool {
+        let upright = self.own_axis(Axis::Z);
+        ends[upright as usize] == self.upper_end(upright)
+    }
 }
 
-/// The two sides of a body across an axis, if both are flat.
-fn flat_sides(mesh: &Mesh, bounds: [DVec3; 2], axis: Axis) -> Vec<Side> {
-    let sides = End::ALL.map(|end| flat_side(mesh, bounds, axis, end));
+/// The two sides of a body across one of its own axes, if both are flat.
+fn flat_sides(mesh: &Mesh, own: &OwnBox, axis: Axis, called: Axis) -> Vec<Side> {
+    let sides = End::ALL.map(|end| flat_side(mesh, own, axis, called, end));
     let [Some(low), Some(high)] = sides else {
         return Vec::new();
     };
     vec![low, high]
 }
 
-fn flat_side(mesh: &Mesh, bounds: [DVec3; 2], axis: Axis, end: End) -> Option<Side> {
-    let outwards = end.outwards(axis);
-    let depth = |point: DVec3| (bounds[end as usize] - point).dot(outwards);
-    let is_on_side = |point: DVec3| depth(point) < rounding(bounds);
+fn flat_side(mesh: &Mesh, own: &OwnBox, axis: Axis, called: Axis, end: End) -> Option<Side> {
+    let outwards = own.frame.outwards(axis, end);
+    let depth = |point: DVec3| own.depth(point, axis, end);
+    let rounding = own.rounding();
+    let is_on_side = |point: DVec3| depth(point) < rounding;
     // The largest of the faces there, as the middle of them all may be beside the body.
     let mut faces = BTreeMap::<u32, (f64, DVec3)>::new();
     let looks_out = |vertex: &Vertex| vertex.normal.dot(outwards.as_vec3()) > STRAIGHT_OUT;
@@ -200,31 +247,72 @@ fn flat_side(mesh: &Mesh, bounds: [DVec3; 2], axis: Axis, end: End) -> Option<Si
         .vertices
         .iter()
         .map(|vertex| vertex.position.as_dvec3());
-    let next = points.map(depth).filter(|&depth| depth >= rounding(bounds));
+    let next = points.map(depth).filter(|&depth| depth >= rounding);
     let size = Size::Along(axis, end);
     Some(Side {
         size,
-        axis,
+        axis: called,
         end,
+        outwards,
         middle: sum / area,
-        least: size.within(bounds) - next.fold(f64::INFINITY, f64::min),
+        least: size.within(own) - next.fold(f64::INFINITY, f64::min),
     })
 }
 
-/// Where a body that is round about one axis reaches furthest along another.
-fn round_sides(bounds: [DVec3; 2], about: Axis, axis: Axis) -> Vec<Side> {
-    let [min, max] = bounds;
-    let ends = End::ALL.into_iter();
-    // One that lies on something stays on it.
-    let ends = ends.filter(|&end| axis != Axis::Z || end == End::Max);
-    let side = |end: End| Side {
-        size: Size::Diameter(about),
-        axis,
-        end,
-        middle: min.midpoint(max) + end.outwards(axis) * (max - min) / 2.0,
-        least: 0.0,
-    };
-    ends.map(side).collect()
+/// The ways to pull a round body wider. Turning it about its own axis does not show, so these do not
+/// follow that.
+struct Across {
+    about: Axis,
+    /// Which way they are, in place of the body's own axes.
+    frame: Frame,
+    called: [Axis; 3],
+}
+
+impl Across {
+    fn of(own: &OwnBox, about: Axis) -> Self {
+        let along = own.frame.direction(about);
+        let mut directions = [along; 3];
+        let [first, second] = [1, 2].map(|on| (about as usize + on) % 3);
+        // One goes level and the other as far up as it can, except across an upright body.
+        let up = DVec3::Z.reject_from_normalized(along);
+        [directions[first], directions[second]] = if up.length() < ROUNDING {
+            [DVec3::X, DVec3::Y]
+        } else {
+            let up = up.normalize();
+            [up.cross(along), up]
+        };
+        let called = Frame::along(directions).called();
+        // The level one goes the way of the axis that it is called after.
+        if directions[first][called[first] as usize] < 0.0 {
+            directions[first] = -directions[first];
+        }
+        Self {
+            about,
+            frame: Frame::along(directions),
+            called,
+        }
+    }
+
+    /// Where the body reaches furthest along one of these.
+    fn sides(&self, own: &OwnBox, axis: Axis) -> Vec<Side> {
+        let size = Size::Diameter(self.about);
+        let radius = size.within(own) / 2.0;
+        let slope = slope(own.frame.direction(self.about));
+        let side = |end: End| {
+            let outwards = self.frame.outwards(axis, end);
+            // One that lies on something stays on it.
+            let is_underneath = slope > ROUNDING && outwards.z < -ROUNDING;
+            (!is_underneath).then(|| Side {
+                size,
+                axis: self.called[axis as usize],
+                end,
+                outwards,
+                middle: own.middle() + outwards * radius,
+                least: 0.0,
+            })
+        };
+        End::ALL.into_iter().filter_map(side).collect()
+    }
 }
 
 #[cfg(test)]
@@ -287,9 +375,11 @@ mod tests {
         let listed = sizes.listed().map(|listed| {
             let listed = listed.expect("three sizes");
             assert!(listed.can_change);
-            (listed.size.name(), listed.length)
+            (listed.size, listed.length)
         });
-        assert_eq!(listed, [("Width", 30.0), ("Depth", 20.0), ("Height", 10.0)]);
+        let expected = [(Axis::X, 30.0), (Axis::Y, 20.0), (Axis::Z, 10.0)];
+        let expected = expected.map(|(axis, length)| (Size::Along(axis, End::Max), length));
+        assert_eq!(listed, expected);
     }
 
     #[test]
@@ -336,7 +426,8 @@ mod tests {
             let ends = [DVec3::Z * 4.0, DVec3::Z * 4.0 + axis.direction() * 25.0];
             let sizes = sizes(&Mesh::rod(ends, 4.0, Vec3::ONE));
             let listed = sizes.listed();
-            assert_eq!(listed.map(|listed| Some(listed?.size.name())), expected);
+            let name = |axis: Axis| Some(listed[axis as usize]?.size.name(axis));
+            assert_eq!(Axis::ALL.map(name), expected);
             for listed in listed.into_iter().flatten() {
                 let is_round = matches!(listed.size, Size::Diameter(_));
                 let length = if is_round { 8.0 } else { 25.0 };

@@ -173,7 +173,7 @@ fn sizes(
             ui.label("");
             continue;
         };
-        let name = name_of(ui, size.name(), axis);
+        let name = name_of(ui, size.name(axis), axis);
         let number = ui.add_enabled_ui(can_change, |ui| {
             if can_change && takes_typing(ui, enter) {
                 type_in_next(ui);
@@ -186,10 +186,14 @@ fn sizes(
             numbers.push(&number);
         } else {
             number.on_disabled_hover_text(
-                "Only sides that face straight along an axis can be moved. Scale still works.",
+                "Only flat sides straight across from each other can be moved. Scale still works.",
             );
         }
-        let entered = entered.map(|length| Change::Resize { size, length });
+        let entered = entered.map(|length| Change::Resize {
+            size,
+            called: axis,
+            length,
+        });
         change = change.or(entered);
     }
     change
@@ -326,7 +330,8 @@ mod tests {
                     Some(turn @ (Entry::Turn(..) | Entry::Pivot(_))) => self.turns.push(turn),
                     Some(Entry::Change(change)) => {
                         self.resized.push(change);
-                        self.sizes = Sizes::of_box(change.bounds(self.sizes.bounds, DVec3::ZERO));
+                        let after = change.own_box(self.sizes.own, DVec3::ZERO);
+                        self.sizes = Sizes::of_box(after.bounds());
                     }
                     None => {}
                 }
@@ -489,16 +494,21 @@ mod tests {
         }
     }
 
+    /// A box given a new size of 45 mm.
+    fn resized(axis: Axis) -> Change {
+        Change::Resize {
+            size: Size::Along(axis, End::Max),
+            called: axis,
+            length: 45.0,
+        }
+    }
+
     #[test]
     fn a_size_or_scale_is_typed_and_takes_effect_once() {
-        let resize = |axis| Change::Resize {
-            size: Size::Along(axis, End::Max),
-            length: 45.0,
-        };
         for (number, expected) in [
-            (0, resize(Axis::X)),
-            (1, resize(Axis::Y)),
-            (2, resize(Axis::Z)),
+            (0, resized(Axis::X)),
+            (1, resized(Axis::Y)),
+            (2, resized(Axis::Z)),
             (3, Change::Scale(0.45)),
         ] {
             let mut rig = Rig::resizing();
@@ -596,8 +606,7 @@ mod tests {
         assert!(rig.screen.shows("Diameter") && !rig.screen.shows("Width"));
         rig.type_at(1, "45");
         rig.press(Key::Enter);
-        let size = Size::Along(Axis::Z, End::Max);
-        assert_eq!(rig.resized, [Change::Resize { size, length: 45.0 }]);
+        assert_eq!(rig.resized, [resized(Axis::Z)]);
     }
 
     #[test]
@@ -610,7 +619,8 @@ mod tests {
         assert!(rig.screen.shows("40") && rig.screen.shows("33"));
         let at = rig.screen.find("40", 0);
         rig.with(|screen, ui| screen.hover(at, ui));
-        let reason = "Only sides that face straight along an axis can be moved. Scale still works.";
+        let reason =
+            "Only flat sides straight across from each other can be moved. Scale still works.";
         assert!(rig.screen.shows(reason));
         // Tab goes straight on to the scale.
         rig.type_at(1, "45");
@@ -631,8 +641,7 @@ mod tests {
             rig.with(|screen, ui| screen.type_in("45", ui));
             rig.press(Key::Enter);
             rig.settle();
-            let size = Size::Along(Axis::X, End::Max);
-            assert_eq!(rig.resized, [Change::Resize { size, length: 45.0 }]);
+            assert_eq!(rig.resized, [resized(Axis::X)]);
         }
     }
 

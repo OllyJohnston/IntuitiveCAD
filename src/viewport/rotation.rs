@@ -3,7 +3,6 @@
 use glam::{DMat3, DVec3};
 
 use super::axes::Axis;
-use super::changes::rounding;
 use super::floor_contact::{FloorContact, Standing};
 use super::mesh::Mesh;
 
@@ -48,19 +47,12 @@ impl Rotation {
         let pivot = mesh.balance_point(contact.bounds) + self.pivot.unwrap_or(DVec3::ZERO);
         let turned = mesh.turned(turn, pivot);
         let bounds = turned.exact_bounds()?;
-        let height = bounds[0].z;
         let lift = if self.is_kept_on_floor(contact) {
-            -height
+            -bounds[0].z
         } else {
             0.0
         };
-        // Level with the lowest point again, which single precision had told apart.
-        let slack = rounding(bounds);
-        let mut settled = turned.reshaped(|point| {
-            let is_lowest = (point.z - height).abs() < slack;
-            point.with_z(if is_lowest { height } else { point.z } + lift)
-        });
-        settled.reach = Some(bounds.map(|corner| corner + DVec3::Z * lift));
+        let settled = turned.settled(bounds, lift);
         let contact = FloorContact::of(&settled)?;
         Some((settled, contact))
     }

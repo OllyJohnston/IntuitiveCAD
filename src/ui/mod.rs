@@ -2,7 +2,7 @@
 
 pub mod body_menu;
 pub mod compass;
-mod drag_label;
+pub mod drag_label;
 pub mod edge_numbers;
 pub mod floor_tags;
 pub mod history_list;

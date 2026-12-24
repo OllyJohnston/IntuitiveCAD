@@ -38,6 +38,12 @@ pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
 fn add_faces(mesh: &mut Mesh, shape: &Shape) -> Result<(), Error> {
     let source = Solid::mesh([&shape.solid], DETAIL)?;
     mesh.reach = bounds_of(source.vertices.iter().copied());
+    mesh.frame = shape.frame;
+    let own = source
+        .vertices
+        .iter()
+        .map(|point| shape.frame.to_own(*point));
+    mesh.own_reach = bounds_of(own);
     mesh.vertices = source
         .vertices
         .iter()
@@ -64,7 +70,7 @@ fn add_faces(mesh: &mut Mesh, shape: &Shape) -> Result<(), Error> {
 }
 
 fn add_edges(mesh: &mut Mesh, shape: &Shape) {
-    let Shape { solid, names } = shape;
+    let Shape { solid, names, .. } = shape;
     let beside = shape.faces_beside_edges();
     for edge in solid.iter_edge() {
         // A seam, where a round face meets itself, has only one face beside it.

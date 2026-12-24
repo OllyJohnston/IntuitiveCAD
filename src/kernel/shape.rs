@@ -9,7 +9,8 @@ use glam::{DVec3, Vec3};
 use super::distance::smallest_gap;
 use super::protocol::{Boolean, Fit};
 use crate::viewport::axes::Axis;
-use crate::viewport::changes::{End, Size};
+use crate::viewport::changes::{End, Size, rise};
+use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::rotation::Rotation;
 
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
@@ -27,6 +28,8 @@ pub type Outcome<T> = Result<T, String>;
 pub struct Shape {
     pub solid: Solid,
     pub names: Names,
+    /// Which way its own sides look, seen from the origin.
+    pub frame: Frame,
 }
 
 impl Shape {
@@ -63,6 +66,7 @@ impl Shape {
         paint_faces(&mut solid, to_paint(color));
         Self {
             names: Names::default().carried_to(&solid),
+            frame: Frame::default(),
             solid,
         }
     }
@@ -71,6 +75,7 @@ impl Shape {
     fn becomes(&self, solid: Solid) -> Self {
         Self {
             names: self.names.carried_to(&solid),
+            frame: self.frame,
             solid,
         }
     }
@@ -80,6 +85,7 @@ impl Shape {
         // It still has the history of the change before, which must not be gone through again.
         Self {
             names: self.names.clone(),
+            frame: self.frame,
             solid,
         }
     }
@@ -161,46 +167,42 @@ impl Shape {
         Ok(self.becomes(self.solid.clean().map_err(explain)?))
     }
 
-    /// Gives a body that just fits inside `bounds` one new size.
-    pub fn resize(&self, bounds: [DVec3; 2], size: Size, length: f64) -> Outcome<Self> {
+    /// Gives a body that just fits inside a box of its own one new size.
+    pub fn resize(&self, own: &OwnBox, size: Size, length: f64) -> Outcome<Self> {
         check_length(length)?;
         match size {
-            Size::Along(axis, end) => self.with_side_moved(bounds, axis, end, length),
-            Size::Diameter(axis) => self.with_diameter(bounds, axis, length),
+            Size::Along(axis, end) => self.with_side_moved(own, axis, end, length),
+            Size::Diameter(axis) => self.with_diameter(own, axis, length),
         }
     }
 
-    fn with_side_moved(
-        &self,
-        bounds: [DVec3; 2],
-        axis: Axis,
-        end: End,
-        length: f64,
-    ) -> Outcome<Self> {
-        let (outwards, side) = (end.outwards(axis), bounds[end as usize]);
+    fn with_side_moved(&self, own: &OwnBox, axis: Axis, end: End, length: f64) -> Outcome<Self> {
+        let outwards = own.frame.outwards(axis, end);
+        let across = |point: DVec3| point[axis as usize];
+        let side = across(own.reach[end as usize]);
         let is_on_side = |face: &&Face| {
             matches!(face.surface(), Some(surface)
                 if surface.kind == SurfaceKind::Plane
-                    && is_along(surface.axis_z, axis)
-                    && is_same(surface.origin[axis as usize], side[axis as usize]))
+                    && is_along(surface.axis_z, outwards)
+                    && is_same(across(own.frame.to_own(surface.origin)), side))
         };
         let faces: Vec<_> = self.solid.iter_face().filter(is_on_side).collect();
         if faces.is_empty() || !self.runs_straight_out(&faces, outwards) {
             return Err("A side that slopes cannot be moved.".into());
         }
-        let by = length - Size::Along(axis, end).within(bounds);
+        let by = length - Size::Along(axis, end).within(own);
         let moved = self.moved(&faces, outwards, by);
         Ok(self.becomes(moved.ok_or(IN_THE_WAY)?))
     }
 
-    fn with_diameter(&self, bounds: [DVec3; 2], axis: Axis, diameter: f64) -> Outcome<Self> {
-        let radius = Size::Diameter(axis).within(bounds) / 2.0;
-        let middle = bounds[0].midpoint(bounds[1]);
+    fn with_diameter(&self, own: &OwnBox, axis: Axis, diameter: f64) -> Outcome<Self> {
+        let radius = Size::Diameter(axis).within(own) / 2.0;
+        let (middle, along) = (own.middle(), own.frame.direction(axis));
         let is_outside = |face: &&Face| {
             matches!(face.surface(), Some(surface)
                 if matches!(surface.kind, SurfaceKind::Cylinder { radius: own } if is_same(own, radius))
-                    && is_along(surface.axis_z, axis)
-                    && is_same((surface.origin - middle).cross(axis.direction()).length(), 0.0))
+                    && is_along(surface.axis_z, along)
+                    && is_same((surface.origin - middle).cross(along).length(), 0.0))
         };
         let faces: Vec<_> = self.solid.iter_face().filter(is_outside).collect();
         if faces.is_empty() {
@@ -211,11 +213,8 @@ impl Shape {
         let gain = area * grown * (1.0 + grown / (2.0 * radius));
         let resized = self.with_faces_offset(&faces, grown, gain);
         let resized = self.becomes(resized.ok_or(IN_THE_WAY)?);
-        if axis == Axis::Z {
-            return Ok(resized);
-        }
-        // Lying down, it stays on whatever is under it.
-        resized.moved_by(DVec3::Z * grown)
+        // It stays on whatever is under it.
+        resized.moved_by(rise(along, grown))
     }
 
     /// Makes a body that just fits inside `bounds` this many times as big, seen from `about`.
@@ -238,13 +237,17 @@ impl Shape {
             faces: faces.collect(),
             edges: edges.collect(),
         };
-        Ok(Self { solid, names })
+        Ok(Self {
+            solid,
+            names,
+            frame: self.frame,
+        })
     }
 
     /// Turns a body about a line through `pivot`, which is as seen from its middle.
     pub fn rotated(
         &self,
-        Rotation {
+        rotation @ Rotation {
             axis,
             degrees,
             pivot,
@@ -257,7 +260,10 @@ impl Shape {
         }
         let solid = self.solid.shallow();
         let solid = solid.rotate(pivot, axis.direction(), degrees.to_radians());
-        Ok(self.placed(solid))
+        Ok(Self {
+            frame: self.frame.tipped(rotation.matrix()),
+            ..self.placed(solid)
+        })
     }
 
     pub fn moved_by(&self, by: DVec3) -> Outcome<Self> {
@@ -433,8 +439,8 @@ fn is_same(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-5_f64.max(1e-9 * b.abs())
 }
 
-fn is_along(direction: DVec3, axis: Axis) -> bool {
-    direction.cross(axis.direction()).length() < 1e-9
+fn is_along(direction: DVec3, other: DVec3) -> bool {
+    direction.cross(other).length() < 1e-9
 }
 
 /// The library stops the whole program when given an impossible size, so none may reach it.
@@ -486,6 +492,12 @@ pub mod test_support {
         pub fn reach(&self) -> [DVec3; 2] {
             let mesh = mesh_of(self).expect("can be drawn");
             FloorContact::of(&mesh).expect("not empty").bounds
+        }
+
+        /// The box that just encloses the body and is turned along with it.
+        pub fn own_box(&self) -> OwnBox {
+            let mesh = mesh_of(self).expect("can be drawn");
+            OwnBox::of(&mesh, &FloorContact::of(&mesh).expect("not empty"))
         }
 
         pub fn face_towards(&self, direction: DVec3) -> u32 {
@@ -717,7 +729,7 @@ mod tests {
     const JOINED: f64 = 119_000.0;
 
     fn resized(shape: &Shape, size: Size, length: f64) -> Outcome<Shape> {
-        shape.resize(shape.reach(), size, length)
+        shape.resize(&shape.own_box(), size, length)
     }
 
     #[test]
@@ -729,7 +741,7 @@ mod tests {
             (Axis::Y, 20.0 * 40.0),
             (Axis::Z, 20.0 * 80.0),
         ] {
-            let before = Size::Along(axis, End::Max).within([min, max]);
+            let before = Size::Along(axis, End::Max).within(&joined.own_box());
             // The underside is that of the lower block alone.
             let below = if axis == Axis::Z { 2500.0 } else { area };
             for (end, area) in [(End::Max, area), (End::Min, below)] {
@@ -738,7 +750,7 @@ mod tests {
                     let pulled = resized(&joined, size, before + by).expect("a good size");
                     assert_volume(&pulled, JOINED + area * by);
                     let mut expected = [min, max];
-                    expected[end as usize] += end.outwards(axis) * by;
+                    expected[end as usize] += joined.frame.outwards(axis, end) * by;
                     assert_reach(&pulled, expected[0], expected[1]);
                 }
             }
@@ -835,10 +847,10 @@ mod tests {
             ] {
                 let scaled = shape.scaled(shape.reach(), DVec3::ZERO, factor);
                 let scaled = scaled.expect("within limits");
-                let length = 1.2 * size.within(scaled.reach());
+                let length = 1.2 * size.within(&scaled.own_box());
                 let resized = resized(&scaled, size, length);
                 let resized = resized.unwrap_or_else(|why| panic!("{factor} {size:?}: {why}"));
-                let reached = size.within(resized.reach());
+                let reached = size.within(&resized.own_box());
                 assert!(
                     (reached - length).abs() < 1e-6 * length,
                     "{reached} {length}"

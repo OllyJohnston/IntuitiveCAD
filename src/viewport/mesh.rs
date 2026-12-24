@@ -7,6 +7,7 @@ use glam::{DMat3, DVec3, Vec3};
 
 use super::box_edges::Edge;
 use super::changes::rounding;
+use super::frame::{Frame, OwnBox};
 use super::picking::{Part, Ray};
 use super::round::Round;
 use super::triangle_tree::{Hit, TriangleTree};
@@ -80,6 +81,10 @@ pub struct Mesh {
     pub rounds: Vec<Round>,
     /// The box around the exact points that `vertices` rounds, for a body from the kernel.
     pub reach: Option<[DVec3; 2]>,
+    /// Which way its own sides look.
+    pub frame: Frame,
+    /// The box around the exact points as seen in that frame, for a body from the kernel.
+    pub own_reach: Option<[DVec3; 2]>,
     /// The point it would balance on, for a body from the kernel.
     pub middle: Option<DVec3>,
     /// Every sharp edge, curved ones included, as a list of lines.
@@ -142,6 +147,7 @@ impl Mesh {
     pub fn moved(&self, by: DVec3) -> Self {
         let mut moved = self.with_points(|point| point + by);
         moved.tree.shift(by);
+        moved.frame = moved.frame.moved(by);
         moved
     }
 
@@ -163,7 +169,29 @@ impl Mesh {
         for edge in &mut turned.edges {
             edge.faces = edge.faces.map(|face| turn * face);
         }
+        turned.frame = turned.frame.turned(turn, pivot);
         turned
+    }
+
+    /// The same body inside `bounds` once it is this much higher, with its triangles sorted.
+    /// All of its lowest points are level again, which single precision had told apart.
+    pub fn settled(&self, bounds: [DVec3; 2], lift: f64) -> Self {
+        let height = bounds[0].z;
+        let slack = rounding(bounds);
+        let mut settled = self.reshaped(|point| {
+            let is_lowest = (point.z - height).abs() < slack;
+            point.with_z(if is_lowest { height } else { point.z } + lift)
+        });
+        let lift = DVec3::Z * lift;
+        settled.reach = Some(bounds.map(|corner| corner + lift));
+        settled.frame = settled.frame.moved(lift);
+        settled
+    }
+
+    /// Takes note of the box that is turned along with the body.
+    pub fn put_in(&mut self, own: OwnBox) {
+        self.frame = own.frame;
+        self.own_reach = Some(own.reach);
     }
 
     /// The point that the body would balance on, or if that is not known, the middle of its bounds.
@@ -190,8 +218,8 @@ impl Mesh {
         Some([low, high])
     }
 
-    /// Moves everything but the order that triangles are found in.
-    fn with_points(&self, goes_to: impl Fn(DVec3) -> DVec3) -> Self {
+    /// The same body with every point somewhere else, and its triangles still to be sorted.
+    pub fn with_points(&self, goes_to: impl Fn(DVec3) -> DVec3) -> Self {
         let mut mesh = self.clone();
         let vertices = mesh.vertices.iter_mut().map(|vertex| &mut vertex.position);
         let outline = mesh.outline.iter_mut().map(|end| &mut end.position);
