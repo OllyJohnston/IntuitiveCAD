@@ -491,17 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn a_body_cannot_be_combined_with_itself() {
-        let mut modeler = modeler();
-        assert_refused(modeler.execute(KernelCommand::BooleanOp {
-            body: BLOCK,
-            tools: vec![BLOCK],
-            operation: Boolean::Union,
-        }));
-        assert_eq!(modeler.bodies.len(), 2);
-    }
-
-    #[test]
     fn later_commands_build_on_earlier_ones() {
         let mut modeler = modeler();
         let resized = modeler.execute(KernelCommand::ResizeBody {

@@ -2,3 +2,11 @@
 # cadrum's build script also reads this flag to pick its matching static-CRT OCCT archive.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Building and testing leave most of the processor to whoever is at the computer. More of either at
+# once hardly makes them faster.
+[build]
+jobs = 6
+
+[env]
+RUST_TEST_THREADS = "6"

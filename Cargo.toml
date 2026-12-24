@@ -30,6 +30,10 @@ rfd = { version = "0.18", default-features = false }
 [dev-dependencies]
 tempfile = "3"
 
+# Libraries are compiled once and then kept, and tests take far less of the processor this way.
+[profile.dev.package."*"]
+opt-level = 1
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

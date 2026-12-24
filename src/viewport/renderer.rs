@@ -433,17 +433,17 @@ pub mod test_support {
         guides: &Guides,
     ) -> Image {
         let gpu = Gpu::headless();
-        let draw = |bodies: &[Mesh], selected, preview: Option<&Mesh>, guides: &Guides| {
-            let size =
-                TargetSize::new(viewport.x as u32, viewport.y as u32, 8192).expect("non-zero size");
-            let color = resolve_texture(&gpu, size);
-            let format = color.format().add_srgb_suffix();
-            let view = color.create_view(&wgpu::TextureViewDescriptor {
-                format: Some(format),
-                ..Default::default()
-            });
-            let mut renderer = SceneRenderer::new(&gpu.device, format);
-            let targets = RenderTargets::new(&gpu.device, size, format);
+        let size =
+            TargetSize::new(viewport.x as u32, viewport.y as u32, 8192).expect("non-zero size");
+        let color = resolve_texture(gpu, size);
+        let format = color.format().add_srgb_suffix();
+        let view = color.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(format),
+            ..Default::default()
+        });
+        let mut renderer = SceneRenderer::new(&gpu.device, format);
+        let targets = RenderTargets::new(&gpu.device, size, format);
+        let mut draw = |bodies: &[Mesh], selected, preview: Option<&Mesh>, guides: &Guides| {
             let meshes: Vec<_> = bodies
                 .iter()
                 .map(|body| GpuMesh::upload(&gpu.device, body))
@@ -459,7 +459,7 @@ pub mod test_support {
             };
             renderer.draw(&gpu.queue, &mut encoder, &targets, &view, &scene);
             gpu.queue.submit([encoder.finish()]);
-            read_pixels(&gpu, &color, size)
+            read_pixels(gpu, &color, size)
         };
         let empty = draw(&[], &[], None, &Guides::default())[0];
         Image {
@@ -506,7 +506,7 @@ mod tests {
     fn render(meshes: &[Mesh], overlay: Option<egui::Color32>) -> Vec<[u8; 4]> {
         let gpu = Gpu::headless();
         let size = TargetSize::new(SIZE, SIZE, 8192).expect("non-zero size");
-        let color = resolve_texture(&gpu, size);
+        let color = resolve_texture(gpu, size);
         let scene_view = color.create_view(&wgpu::TextureViewDescriptor {
             format: Some(color.format().add_srgb_suffix()),
             ..Default::default()
@@ -553,10 +553,10 @@ mod tests {
             });
             let mut painter = EguiPainter::new(&gpu.device, color.format());
             let view = color.create_view(&Default::default());
-            painter.paint(&gpu, &mut encoder, &view, size, &ctx, output);
+            painter.paint(gpu, &mut encoder, &view, size, &ctx, output);
         }
         gpu.queue.submit([encoder.finish()]);
-        read_pixels(&gpu, &color, size)
+        read_pixels(gpu, &color, size)
     }
 
     fn pixel(pixels: &[[u8; 4]], x: u32, y: u32) -> [u8; 4] {

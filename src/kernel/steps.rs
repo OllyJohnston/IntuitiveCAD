@@ -176,7 +176,17 @@ mod tests {
     const CLOSE: f64 = 1e-4;
 
     fn made(commands: &[KernelCommand]) -> Rc<Body> {
-        let mut bodies = Bodies::new();
+        carried_out(commands, Bodies::new())
+    }
+
+    /// What some changes make of a body that is there already. Bodies that were joined take long
+    /// to make, so a test of many changes makes its body once.
+    fn after(body: &Rc<Body>, changes: &[Change]) -> Rc<Body> {
+        let changes: Vec<_> = changes.iter().map(|change| change.command(BODY)).collect();
+        carried_out(&changes, Bodies::from([(BODY, Rc::clone(body))]))
+    }
+
+    fn carried_out(commands: &[KernelCommand], mut bodies: Bodies) -> Rc<Body> {
         for command in commands {
             let made = work_out(command, &bodies).unwrap_or_else(|_| panic!("{command:?}"));
             apply(command, made, &mut bodies);
@@ -185,8 +195,7 @@ mod tests {
     }
 
     fn made_of(example: &[KernelCommand], changes: &[Change]) -> Rc<Body> {
-        let changes = changes.iter().map(|change| change.command(BODY));
-        made(&example.iter().cloned().chain(changes).collect::<Vec<_>>())
+        after(&made(example), changes)
     }
 
     fn turn(axis: Axis, degrees: f64) -> Change {
@@ -382,7 +391,7 @@ mod tests {
             for axis in Axis::ALL {
                 for turns in [&[45.0, -45.0][..], &[90.0; 4], &[300.0, 60.0]] {
                     let turns: Vec<_> = turns.iter().map(|&by| turn(axis, by)).collect();
-                    let after = made_of(&bracket, &turns);
+                    let after = after(&before, &turns);
                     let what = format!("{turns:?} from {min}");
                     assert_same_place(&before, &after, &what);
                     assert_stands_alike(&after.contact, &before.contact, &what);
@@ -396,10 +405,11 @@ mod tests {
         for (height, stands_on) in [(0.0, true), (25.0, false), (-4.0, false)] {
             let bracket = bracket(DVec3::Z * height);
             let middle = |body: &Body| body.shape.solid.center();
-            let before = middle(&made(&bracket));
+            let bracket = made(&bracket);
+            let before = middle(&bracket);
             for axis in Axis::ALL {
                 for degrees in [30.0, 90.0, -115.0] {
-                    let after = made_of(&bracket, &[turn(axis, degrees)]);
+                    let after = after(&bracket, &[turn(axis, degrees)]);
                     let is_touching = after.contact.standing == Standing::Touching;
                     let what = format!("{axis:?} {degrees} from {height}");
                     assert!(is_touching || !stands_on, "{what}");
@@ -427,7 +437,7 @@ mod tests {
             {
                 let change = turn(axis, degrees);
                 let what = format!("{change:?} of {:?}", example.last());
-                let exact = made_of(&example, &[change]);
+                let exact = after(&body, &[change]);
                 let shown = change.apply(&body.mesh, &body.contact);
                 let (mesh, contact) = shown.expect("something is left");
                 // Single precision is less fine this far from the origin.
@@ -495,7 +505,7 @@ mod tests {
             let offset = pivot - before.shape.solid.center();
             for axis in Axis::ALL {
                 let change = turn_about(Some(offset), axis, 35.0);
-                let after = made_of(&bracket, &[change]);
+                let after = after(&before, &[change]);
                 for (from, to) in ends(&before).iter().zip(&ends(&after)) {
                     let [from, to] = [from, to].map(|end| end - pivot);
                     assert!((from.length() - to.length()).abs() < 1e-9);
@@ -557,8 +567,7 @@ mod tests {
                     called: side.axis,
                     length: 55.0,
                 };
-                let changes: Vec<_> = turns.iter().copied().chain([longer]).collect();
-                let after = made_of(slice::from_ref(&block), &changes);
+                let after = after(&before, &[longer]);
                 let (Size::Along(axis, end) | Size::Stretched(axis, end)) = side.size else {
                     panic!("{side:?}");
                 };
@@ -596,8 +605,7 @@ mod tests {
                 for (called, _) in there.filter(|(_, listed)| listed.is_some()) {
                     for length in [55.0, 5.0] {
                         let change = typed(&body, called, length);
-                        let changes: Vec<_> = turns.iter().copied().chain([change]).collect();
-                        let after = made_of(&example, &changes);
+                        let after = after(&body, &[change]);
                         let what = format!("{turns:?} {change:?}");
                         let height = after.contact.bounds[0].z;
                         assert!(height.abs() < 1e-9, "{what}: {height}");
@@ -707,9 +715,10 @@ mod tests {
             let edges = body.mesh.outline.iter().map(|end| end.edge);
             (faces.collect::<Vec<_>>(), edges.collect::<Vec<_>>())
         };
-        let before = numbers(&made(&bracket));
+        let bracket = made(&bracket);
+        let before = numbers(&bracket);
         for change in [turn(Axis::Y, 30.0), Change::Move(DVec3::X)] {
-            assert_eq!(numbers(&made_of(&bracket, &[change])), before);
+            assert_eq!(numbers(&after(&bracket, &[change])), before);
         }
     }
 
@@ -780,8 +789,7 @@ mod tests {
         let body = made_of(example, turns);
         for change in changes_to(&body) {
             let what = format!("{change:?} after {turns:?} of {:?}", example.last());
-            let changes: Vec<_> = turns.iter().copied().chain([change]).collect();
-            let exact = made_of(example, &changes);
+            let exact = after(&body, &[change]);
             let applied = change.apply(&body.mesh, &body.contact);
             let (mesh, contact) = applied.expect("something is left");
             let own = OwnBox::of(&mesh, &contact);

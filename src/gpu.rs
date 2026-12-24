@@ -140,13 +140,19 @@ impl WindowSurface {
 
 #[cfg(test)]
 pub mod test_support {
+    use std::sync::LazyLock;
+
     use super::*;
 
     const BYTES_PER_PIXEL: u32 = 4;
 
     impl Gpu {
-        pub fn headless() -> Self {
-            Self::request(create_instance(), None).expect("tests need a DirectX 12 adapter")
+        /// The one that all tests draw with, as it takes long to get ready.
+        pub fn headless() -> &'static Self {
+            static SHARED: LazyLock<Gpu> = LazyLock::new(|| {
+                Gpu::request(create_instance(), None).expect("tests need a DirectX 12 adapter")
+            });
+            &SHARED
         }
     }
 
