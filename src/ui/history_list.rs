@@ -327,6 +327,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         }
         KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
         KernelCommand::NewProject
+        | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
         | KernelCommand::SaveProject { .. }
         | KernelCommand::Spare(_)

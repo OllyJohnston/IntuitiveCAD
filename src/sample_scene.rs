@@ -61,6 +61,7 @@ mod tests {
     use super::*;
     use crate::bodies::Bodies;
     use crate::kernel::modeler::Modeler;
+    use crate::kernel::protocol::{KernelResult, RowState};
     use crate::viewport::floor_contact::{FloorContact, drops};
     use crate::viewport::mesh::Mesh;
     use crate::viewport::test_scene;
@@ -77,6 +78,29 @@ mod tests {
     /// To the nearest tenth of a micrometre, so that it can be compared.
     fn rounded(point: DVec3) -> [i64; 3] {
         (point * 1e4).round().as_i64vec3().to_array()
+    }
+
+    #[test]
+    fn the_app_can_start_with_them_as_a_project_with_nothing_to_save() {
+        let result = Modeler::default().execute(KernelCommand::StartWith(commands()));
+        let KernelResult::ProjectOpened {
+            path,
+            is_saved,
+            bodies,
+            next,
+            ..
+        } = result
+        else {
+            panic!("{result:?}");
+        };
+        assert_eq!((path, is_saved, bodies.len()), (None, true, 5));
+        assert_eq!(next, BodyId(6), "none of their numbers is used again");
+
+        let mut modeler = Modeler::default();
+        modeler.execute(KernelCommand::StartWith(commands()));
+        let rows = modeler.past().rows;
+        assert_eq!(rows.len(), commands().len());
+        assert!(rows.iter().all(|row| row.state == RowState::InEffect));
     }
 
     #[test]

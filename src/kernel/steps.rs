@@ -128,6 +128,7 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
             return Ok(None);
         }
         KernelCommand::NewProject
+        | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
         | KernelCommand::SaveProject { .. }
         | KernelCommand::Spare(_)

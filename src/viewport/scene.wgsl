@@ -51,16 +51,18 @@ struct Wood {
     /// How far apart the rings are, and how far they stray from round, in millimetres.
     ring: f32,
     stray: f32,
+    /// How clear the rings are, beside the streaks that are all through the wood.
+    rings: f32,
     /// How much of the small dark dashes there is.
     pores: f32,
 }
 
 /// In the order of `Material::WOODS`.
 const WOODS = array<Wood, 4>(
-    Wood(vec3<f32>(0.86, 0.66, 0.40), vec3<f32>(0.66, 0.40, 0.18), 5.0, 9.0, 0.0),
-    Wood(vec3<f32>(0.68, 0.49, 0.29), vec3<f32>(0.47, 0.31, 0.16), 3.2, 7.5, 0.5),
-    Wood(vec3<f32>(0.80, 0.61, 0.42), vec3<f32>(0.69, 0.49, 0.31), 2.6, 4.5, 0.25),
-    Wood(vec3<f32>(0.36, 0.22, 0.13), vec3<f32>(0.17, 0.095, 0.055), 4.2, 15.0, 0.35),
+    Wood(vec3<f32>(0.87, 0.69, 0.45), vec3<f32>(0.66, 0.43, 0.22), 2.4, 9.0, 0.5, 0.1),
+    Wood(vec3<f32>(0.70, 0.54, 0.36), vec3<f32>(0.43, 0.30, 0.18), 1.7, 8.0, 0.4, 0.6),
+    Wood(vec3<f32>(0.81, 0.63, 0.45), vec3<f32>(0.65, 0.46, 0.30), 1.4, 5.0, 0.25, 0.3),
+    Wood(vec3<f32>(0.39, 0.26, 0.17), vec3<f32>(0.15, 0.085, 0.05), 1.9, 12.0, 0.4, 0.5),
 );
 
 fn random(cell: vec3<i32>) -> f32 {
@@ -95,25 +97,55 @@ fn sharpness(times: f32) -> f32 {
     return 1.0 - smoothstep(0.3, 0.75, times);
 }
 
-/// The colour of some wood at a point in the tree. `pixel` is how far apart two pixels are there.
-fn wood_color(wood: Wood, at: vec3<f32>, pixel: vec3<f32>) -> vec3<f32> {
+/// Long streaks along the grain, about so many to a millimetre, as they are still to be seen.
+fn streaks(at: vec3<f32>, many: f32, across: f32) -> f32 {
+    // There is about half as much of a pattern here as there is in the rings, being less regular.
+    let shown = sharpness(0.65 * across * many);
+    if shown <= 0.0 {
+        return 0.0;
+    }
+    return (noise(at * vec3<f32>(0.012 * many, many, many) + 5.0 * many) - 0.5) * shown;
+}
+
+/// The colour of some wood at a point in the tree. `pixel` is how far apart two pixels are there,
+/// and `end` how much the surface is cut across the grain, from nothing to one.
+fn wood_color(wood: Wood, at: vec3<f32>, pixel: vec3<f32>, end: f32) -> vec3<f32> {
     let across = max(pixel.y, pixel.z);
     let slow = at * vec3<f32>(0.012, 0.05, 0.05);
     let stray = vec2<f32>(noise(slow), noise(slow + 7.0)) - 0.5;
     let from_heart = at.yz + stray * wood.stray;
     let distance = length(from_heart);
     let outwards = abs(from_heart) / max(distance, 0.001);
-    let rings = distance / wood.ring + 0.8 * noise(at * vec3<f32>(0.004, 0.1, 0.1) + 3.0);
+    let year = distance / wood.ring;
+    let year_step = dot(outwards, pixel.yz) / wood.ring;
+    let part = fract(year);
     // Each gets darker outwards, and stops all at once.
-    let part = fract(rings);
-    let ring = pow(part, 2.2) * saturate((1.0 - part) * 7.0);
-    let ring_shown = mix(0.27, ring, sharpness(dot(outwards, pixel.yz) / wood.ring));
-    let fibre = noise(at * vec3<f32>(0.03, 1.4, 1.4));
-    let fibre_shown = mix(0.5, fibre, sharpness(across * 1.4));
-    let color = mix(wood.pale, wood.dark, 0.75 * ring_shown + 0.25 * fibre_shown);
-    let pore = saturate((noise(at * vec3<f32>(0.09, 2.2, 2.2) + 11.0) - 0.66) * 5.0);
-    let pore_shown = mix(0.07, pore, sharpness(across * 2.2));
-    return pow(color * (1.0 - 0.55 * wood.pores * pore_shown), vec3<f32>(2.2));
+    let edge = max(0.06, 1.5 * year_step);
+    let ring = part * part * part * saturate((1.0 - part) / edge) - 0.2;
+    // So evenly spaced they would make patterns of their own from far away, so they go early.
+    let ring_shown = ring * sharpness(1.6 * across / wood.ring);
+    // Some years are darker than others, which shows for longer than the single rings.
+    let years = noise(vec3<f32>(0.45 * year, 0.5, 0.5)) - 0.5;
+    // Where the surface only grazes the rings these are wide bands, which must go no later.
+    let years_shown = years * sharpness(1.5 * across / wood.ring);
+    let rings = mix(wood.rings, 0.75, end) * ring_shown + mix(0.3, 0.45, end) * years_shown;
+    // There are streaks of every width, for some to show from near by as well as from far away.
+    // They wander about a little like the rings do.
+    let along = vec3<f32>(at.x, at.yz + 0.6 * stray * wood.stray);
+    let streaked = 0.12 * streaks(along, 0.09, across)
+        + 0.4 * streaks(along, 0.22, across)
+        + 0.5 * streaks(along, 0.5, across)
+        + 0.5 * streaks(along, 1.2, across)
+        + 0.5 * streaks(along, 4.0, across)
+        + 0.5 * streaks(along, 11.0, across);
+    let darkness = saturate(0.42 + rings + mix(1.0, 0.45, end) * streaked);
+    let color = mix(wood.pale, wood.dark, darkness);
+    // Pores are thin tubes, so they are dashes along the grain, and dots where it is cut across.
+    let pores = noise(along * vec3<f32>(0.4, 10.0, 10.0) + 11.0);
+    // Most of them are where a year begins.
+    let pore = smoothstep(0.6, 0.85, pores) * (1.0 - 0.6 * smoothstep(0.2, 0.7, part));
+    let pore_shown = mix(0.06, pore, sharpness(across * 10.0));
+    return pow(color * (1.0 - 0.65 * wood.pores * pore_shown), vec3<f32>(2.2));
 }
 
 const LIGHT_DIRECTION: vec3<f32> = vec3<f32>(0.45, -0.60, 0.66);
@@ -125,11 +157,17 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let facing = dot(normalize(in.normal), normalize(LIGHT_DIRECTION)) * 0.5 + 0.5;
     let light = AMBIENT + (1.0 - AMBIENT) * facing * facing;
     // This has to be asked for every pixel, even those that make no use of it.
-    let pixel = max(abs(dpdx(in.in_tree)), abs(dpdy(in.in_tree)));
+    let steps = array<vec3<f32>, 2>(dpdx(in.in_tree), dpdy(in.in_tree));
+    let pixel = max(abs(steps[0]), abs(steps[1]));
+    let facing_out = cross(steps[0], steps[1]);
+    let end = abs(facing_out.x) / max(length(facing_out), 1e-12);
     var color = in.color;
+    var tint = in.tint_and_opacity.x;
     if in.wood > 0u {
-        color = wood_color(WOODS[in.wood - 1u], in.in_tree, pixel);
+        color = wood_color(WOODS[in.wood - 1u], in.in_tree, pixel, end * end);
+        // More would hide the wood, and its edges are lit up as well.
+        tint *= tint * tint * 0.45;
     }
-    let tinted = mix(color, ACCENT, in.tint_and_opacity.x);
+    let tinted = mix(color, ACCENT, tint);
     return vec4<f32>(tinted * light, in.tint_and_opacity.y);
 }

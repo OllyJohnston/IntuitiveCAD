@@ -101,6 +101,13 @@ impl Modeler {
             KernelCommand::NewProject => {
                 Ok(self.replace(None, true, Workspace::default(), Timeline::default()))
             }
+            KernelCommand::StartWith(edits) => {
+                let mut timeline = Timeline::default();
+                for edit in edits {
+                    timeline.add(edit);
+                }
+                Ok(self.replace(None, true, Workspace::default(), timeline))
+            }
             KernelCommand::OpenProject { path } if project_file::is_gone(&path) => {
                 Ok(KernelResult::ProjectGone { path })
             }

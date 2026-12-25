@@ -837,8 +837,41 @@ mod tests {
         assert_eq!(plain, [0.0; 2]);
     }
 
+    /// How many streaks there are from the top of the middle of a picture to the bottom.
+    fn streaks(image: &Image) -> f64 {
+        let lightness = |x, y| image.rgb(x, y).iter().sum::<i32>();
+        let streaks = (100..300).map(|x| {
+            let steps = (50..250).map(|y| lightness(x, y + 2) - lightness(x, y));
+            let steps: Vec<_> = steps.filter(|step| step.abs() > 2).collect();
+            let turns = steps.windows(2).filter(|pair| pair[0] * pair[1] < 0);
+            turns.count() / 2
+        });
+        streaks.sum::<usize>() as f64 / 200.0
+    }
+
     #[test]
-    fn woods_look_like_themselves_and_turn_orange_like_anything_else() {
+    fn grain_is_mostly_fine_streaks_rather_than_a_few_broad_bands() {
+        for wood in Material::WOODS {
+            // This shows 25 mm of it.
+            let each_millimetre = streaks(&board_from_above(wood, 50.0)) / 25.0;
+            assert!(each_millimetre > 0.7, "{wood:?} {each_millimetre}");
+        }
+    }
+
+    #[test]
+    fn grain_looks_finer_on_something_larger_that_fills_the_view_as_much() {
+        for wood in Material::WOODS {
+            let [small, large] = [50.0, 500.0].map(|far| board_from_above(wood, far));
+            let [small, large] = [&small, &large].map(streaks);
+            assert!(large > 1.1 * small, "{wood:?} {small} {large}");
+            // From twice as far it is faint, but still there.
+            let [_, faint] = roughness(&board_from_above(wood, 1000.0));
+            assert!(faint > 1.0, "{wood:?} {faint}");
+        }
+    }
+
+    #[test]
+    fn woods_look_like_themselves() {
         let average = |wood| {
             let image = board_from_above(wood, 400.0);
             let pixels = (180..330).flat_map(|x| (90..230).map(move |y| (x, y)));
@@ -857,15 +890,36 @@ mod tests {
             "{pine:?} {beech:?}"
         );
         assert!(oak[0] > walnut[0] + 40, "{oak:?} {walnut:?}");
+    }
+
+    #[test]
+    fn wood_can_still_be_told_apart_once_it_is_selected() {
         let camera = front_right(70.0);
         let own = OwnBox::of(&block(), &FloorContact::of(&block()).expect("not empty"));
-        let oak = block().coated(Coat::new(Material::Oak, Axis::X, &own), &own);
+        let front = |material, chosen: &[(usize, Part)]| {
+            let body = block().coated(Coat::new(material, Axis::X, &own), &own);
+            let guides = Guides::default();
+            let image = render_scene(&camera, VIEWPORT, &[body], chosen, None, &guides);
+            let middle = pixel_at(&camera, [10.0, 0.0, 10.0]).as_ivec2();
+            let [x, y] = middle.to_array();
+            let around = (-15..15).flat_map(|down| (-15..15).map(move |at| (x + at, y + down)));
+            let sum = around.fold([0; 3], |sum, (x, y)| {
+                let pixel = image.rgb(x, y);
+                [0, 1, 2].map(|part| sum[part] + pixel[part])
+            });
+            sum.map(|part| part / 900)
+        };
         let whole = [(0, Part::Whole)];
-        let guides = Guides::default();
-        let bodies = slice::from_ref(&oak);
-        let image = render_scene(&camera, VIEWPORT, bodies, &whole, None, &guides);
-        let front = image.at(pixel_at(&camera, [10.0, 0.0, 10.0]));
-        assert!(is_orange(front), "{front:?}");
+        for wood in Material::WOODS {
+            let [before, after] = [front(wood, &[]), front(wood, &whole)];
+            let change = [0, 1, 2].map(|part| (after[part] - before[part]).abs());
+            assert!(
+                change.iter().max() < Some(&35),
+                "{wood:?} {before:?} {after:?}"
+            );
+            assert!(after[0] > before[0], "{wood:?} {before:?} {after:?}");
+        }
+        assert!(is_orange(front(Material::Plain, &whole)));
     }
 
     #[test]

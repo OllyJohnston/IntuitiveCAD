@@ -16,7 +16,6 @@ mod pivot;
 mod project;
 mod recent;
 mod redraw;
-#[cfg(test)]
 mod sample_scene;
 mod selection;
 mod shape_maker;
@@ -35,6 +34,7 @@ use winit::event_loop::EventLoop;
 
 use crate::app::{App, AppEvent};
 use crate::gpu::InitError;
+use crate::kernel::protocol::KernelCommand;
 use crate::kernel::worker::Kernel;
 use crate::recent::Recent;
 
@@ -66,6 +66,9 @@ fn run(started: Instant, show_stats: bool) -> Result<(), InitError> {
         // This only fails once the app has closed, when there is nothing left to show.
         let _ = waker.send_event(AppEvent::KernelReady);
     })?;
+    // For as long as the app is in development, there is something to try things on. It is asked for
+    // first, so that the kernel works on it while the window opens.
+    kernel.send(KernelCommand::StartWith(sample_scene::commands()));
     let recent = Recent::new(own("Recent.json"), env::home_dir());
     let mut app = App::new(started, show_stats, kernel, recent, app_waker);
     event_loop.run_app(&mut app)?;

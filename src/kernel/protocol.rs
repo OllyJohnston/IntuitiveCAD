@@ -114,6 +114,8 @@ pub enum KernelCommand {
     },
     /// Leaves everything behind, for a project with nothing in it.
     NewProject,
+    /// Leaves everything behind for a new project in which these edits were made already.
+    StartWith(Vec<KernelCommand>),
     /// Leaves everything behind for what is in a file, if that can be read.
     OpenProject {
         path: PathBuf,
@@ -226,6 +228,7 @@ impl KernelCommand {
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body } => Some(*body),
             Self::NewProject
+            | Self::StartWith(_)
             | Self::OpenProject { .. }
             | Self::SaveProject { .. }
             | Self::Spare(_)
@@ -298,6 +301,7 @@ impl KernelCommand {
             Self::BooleanOp { .. } => "BooleanOp",
             Self::DeleteBody { .. } => "DeleteBody",
             Self::NewProject => "NewProject",
+            Self::StartWith(_) => "StartWith",
             Self::OpenProject { .. } => "OpenProject",
             Self::SaveProject { .. } => "SaveProject",
             Self::Spare(command) => match command {
