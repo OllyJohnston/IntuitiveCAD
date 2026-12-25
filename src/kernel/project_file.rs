@@ -12,7 +12,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever files from before could no longer be read as they are.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
 const NEWER: &str = "It was made with a newer version of IntuitiveCAD.";
 const UNWRITABLE: &str = "Something in the project cannot be put in a file.";
@@ -172,6 +172,7 @@ mod tests {
     use crate::units::LengthUnit;
     use crate::viewport::axes::Axis;
     use crate::viewport::changes::{End, Size};
+    use crate::viewport::finish::{Coat, Material};
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
     use crate::viewport::wedge::Slope;
@@ -184,8 +185,23 @@ mod tests {
         keep_proportions: true,
     };
 
-    /// One of every kind, with numbers that are easily bent a little on the way.
+    /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let materials = [Material::Plain].into_iter().chain(Material::WOODS);
+        let coats = materials.map(|material| KernelCommand::SetMaterial {
+            body: BODY,
+            coat: Coat {
+                material,
+                along: Axis::Y,
+                called: Axis::Z,
+            },
+        });
+        first_edits().into_iter().chain(coats).collect()
+    }
+
+    /// One of every kind that there was in the first version, with numbers that are easily bent a
+    /// little on the way.
+    fn first_edits() -> Vec<KernelCommand> {
         let body = BODY;
         let color = Vec3::new(0.38, 0.1, 1.0 / 3.0);
         let odd = DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7);
@@ -270,13 +286,14 @@ mod tests {
         ]
     }
 
-    /// All of those, of which one is switched off and the last two are undone.
     fn history() -> Timeline {
+        history_of(every_edit())
+    }
+
+    /// All of those, of which one is switched off and the last two are undone.
+    fn history_of(edits: Vec<KernelCommand>) -> Timeline {
         let mut history = Timeline::default();
-        let steps: Vec<_> = every_edit()
-            .into_iter()
-            .map(|edit| history.add(edit))
-            .collect();
+        let steps: Vec<_> = edits.into_iter().map(|edit| history.add(edit)).collect();
         history.switch(steps[4], false);
         history.undo();
         history.redo();
@@ -308,7 +325,7 @@ mod tests {
         assert_eq!(files_in(&folder), 1, "nothing is left beside it");
         // Everything done since the start can still be undone, and redone.
         for turn in [Timeline::redo, Timeline::undo] {
-            for _ in 0..30 {
+            for _ in 0..40 {
                 turn(&mut read);
                 turn(&mut history);
                 assert_eq!(read.past(), history.past());
@@ -338,15 +355,21 @@ mod tests {
         assert!(!text.contains("original"), "nothing says where it was");
     }
 
-    /// A file from the first version, which must be readable for good. Do not write it anew to make
+    /// Files from each version, which must be readable for good. Do not write them anew to make
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
-    fn a_file_from_the_first_version_can_still_be_read() {
-        let (_folder, path) = folder();
-        fs::write(&path, include_bytes!("testdata/version_1.icad")).expect("written");
-        let (sheet, read) = read(&path).expect("read");
-        assert_eq!(sheet, SHEET);
-        assert_eq!(read.past(), history().past());
+    fn a_file_from_any_version_can_still_be_read() {
+        let versions: [(&[u8], _); 2] = [
+            (include_bytes!("testdata/version_1.icad"), first_edits()),
+            (include_bytes!("testdata/version_2.icad"), every_edit()),
+        ];
+        for (file, edits) in versions {
+            let (_folder, path) = folder();
+            fs::write(&path, file).expect("written");
+            let (sheet, read) = read(&path).expect("read");
+            assert_eq!(sheet, SHEET);
+            assert_eq!(read.past(), history_of(edits).past());
+        }
     }
 
     #[test]
@@ -423,7 +446,7 @@ mod tests {
         ] {
             assert_eq!(damaged.as_deref(), Some(UNREADABLE));
         }
-        let newer = changed(r#""version":1"#, r#""extra":[],"version":2"#);
+        let newer = changed(r#""version":2"#, r#""extra":[],"version":3"#);
         assert_eq!(newer.as_deref(), Some(NEWER));
     }
 }

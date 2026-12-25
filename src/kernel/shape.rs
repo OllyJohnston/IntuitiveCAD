@@ -1,6 +1,6 @@
 //! One exact solid, and the operations that make a new one out of it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::slice;
 
 use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind};
@@ -10,6 +10,7 @@ use super::distance::smallest_gap;
 use super::protocol::{Boolean, Fit};
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size, rise};
+use crate::viewport::finish::{Coat, Finish};
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::stretch::Stretch;
@@ -32,6 +33,8 @@ pub struct Shape {
     pub names: Names,
     /// Which way its own sides look, seen from the origin.
     pub frame: Frame,
+    /// What each face is made of, by its number. Those that are missing are plain.
+    pub finishes: BTreeMap<u32, Finish>,
 }
 
 impl Shape {
@@ -67,29 +70,96 @@ impl Shape {
         let mut solid = solid.color(to_paint(color));
         paint_faces(&mut solid, to_paint(color));
         Self {
-            names: Names::default().carried_to(&solid),
+            names: Names::default().carried_to(&solid, &Origins::of(&solid)),
             frame: Frame::default(),
+            finishes: BTreeMap::new(),
             solid,
         }
     }
 
     /// The same body after a change to it.
     fn becomes(&self, solid: Solid) -> Self {
+        self.becomes_with(&[], solid)
+    }
+
+    /// The same body with parts of others in it, which keep what they are made of.
+    fn becomes_with(&self, others: &[&Self], solid: Solid) -> Self {
+        let origins = Origins::of(&solid);
+        let names = self.names.carried_to(&solid, &origins);
+        let made_of = |id: &u64| {
+            let mut parts = [self].into_iter().chain(others.iter().copied());
+            parts.find_map(|part| {
+                let number = part.names.faces.get(id)?;
+                Some(part.finishes.get(number).copied())
+            })
+        };
+        let finishes = names.faces.iter().filter_map(|(id, &number)| {
+            // A new face shows what is inside the body.
+            let finish = origins.before(id).iter().find_map(made_of);
+            Some((number, finish.unwrap_or_else(|| self.finish())?))
+        });
         Self {
-            names: self.names.carried_to(&solid),
+            finishes: finishes.collect(),
+            names,
             frame: self.frame,
             solid,
         }
     }
 
+    /// What the body is made of, or the oldest part of it if that is not all the same.
+    fn finish(&self) -> Option<Finish> {
+        let oldest = self.names.faces.values().min()?;
+        self.finishes.get(oldest).copied()
+    }
+
+    /// Whether the body could be one piece of one material, whatever it was joined up from.
+    pub fn is_of_a_piece(&self) -> bool {
+        let first = self.finish();
+        self.names
+            .faces
+            .values()
+            .all(|face| match (self.finishes.get(face), first) {
+                (Some(finish), Some(first)) => finish.runs_on_into(&first),
+                (finish, first) => finish.is_none() && first.is_none(),
+            })
+    }
+
+    /// The same body made of one thing all over.
+    fn made_of(mut self, finish: Option<Finish>) -> Outcome<Self> {
+        let was_of_a_piece = self.is_of_a_piece();
+        let faces = self.names.faces.values();
+        let finishes = faces.filter_map(|&face| Some((face, finish?)));
+        self.finishes = finishes.collect();
+        // There is nothing between its parts to see any more.
+        if was_of_a_piece {
+            Ok(self)
+        } else {
+            self.seamless()
+        }
+    }
+
+    /// Makes a body that just fits inside a box of its own look different.
+    pub fn coated(&self, own: &OwnBox, coat: Coat) -> Outcome<Self> {
+        let same = self.placed(self.solid.shallow(), |finish| finish);
+        same.made_of(Finish::new(coat, own))
+    }
+
     /// The same body somewhere else, for which the library uses the very same faces and edges.
-    fn placed(&self, solid: Solid) -> Self {
+    fn placed(&self, solid: Solid, goes: impl Fn(Finish) -> Finish) -> Self {
         // It still has the history of the change before, which must not be gone through again.
         Self {
             names: self.names.clone(),
             frame: self.frame,
+            finishes: self.finishes_after(goes),
             solid,
         }
+    }
+
+    pub(super) fn finishes_after(&self, goes: impl Fn(Finish) -> Finish) -> BTreeMap<u32, Finish> {
+        let finishes = self.finishes.iter();
+        finishes
+            .map(|(face, finish)| (*face, goes(*finish)))
+            .collect()
     }
 
     /// Whether everything beside these flat faces runs the way that they look.
@@ -159,7 +229,7 @@ impl Shape {
     pub fn reseated(&self, from: &OwnBox, to: &OwnBox) -> Outcome<Self> {
         let Some(reseat) = Reseat::new(from, to) else {
             // Square ends that stay square.
-            return Ok(self.placed(self.solid.shallow()));
+            return Ok(self.placed(self.solid.shallow(), |finish| finish));
         };
         let is_long_enough = |along| Timber::new(to, along).shortest() >= *LENGTHS.start();
         if !to.mitres.is_none_or(|mitres| is_long_enough(mitres.along)) {
@@ -233,6 +303,7 @@ impl Shape {
             solid,
             names,
             frame: self.frame,
+            finishes: self.finishes_after(|finish| finish.scaled(about, factor)),
         })
     }
 
@@ -252,15 +323,17 @@ impl Shape {
         }
         let solid = self.solid.shallow();
         let solid = solid.rotate(pivot, axis.direction(), degrees.to_radians());
+        let turn = rotation.matrix();
         Ok(Self {
-            frame: self.frame.tipped(rotation.matrix()),
-            ..self.placed(solid)
+            frame: self.frame.tipped(turn),
+            ..self.placed(solid, |finish| finish.turned(turn, pivot))
         })
     }
 
     pub fn moved_by(&self, by: DVec3) -> Outcome<Self> {
         check_point(by)?;
-        Ok(self.placed(self.solid.shallow().translate(by)))
+        let solid = self.solid.shallow().translate(by);
+        Ok(self.placed(solid, |finish| finish.moved(by)))
     }
 
     /// Another body like this one, so far away from it. The two have no face or edge in common, for
@@ -271,6 +344,7 @@ impl Shape {
         Ok(Self {
             names: self.names.handed_over(&self.solid, &solid),
             frame: self.frame,
+            finishes: self.finishes_after(|finish| finish.moved(by)),
             solid: solid.translate(by),
         })
     }
@@ -291,8 +365,8 @@ impl Shape {
     /// Works all the tools in at once, so that it does not matter in what order they are.
     pub fn combine(&self, tools: &[&Self], operation: Boolean) -> Outcome<Self> {
         let body = cadrum::Boolean::from(&self.solid);
-        let tools = tools.iter().map(|tool| &tool.solid);
-        let combined = tools.fold(body, |body, tool| match operation {
+        let solids = tools.iter().map(|tool| &tool.solid);
+        let combined = solids.fold(body, |body, tool| match operation {
             Boolean::Union => body + tool,
             Boolean::Subtract => body - tool,
             Boolean::Intersect => body * tool,
@@ -301,7 +375,19 @@ impl Shape {
             Error::NotOne(2..) if operation == Boolean::Union => NOT_TOUCHING.into(),
             error => explain(error),
         });
-        self.becomes(combined?).seamless()
+        // Only what is added brings along what it is made of.
+        let added = if operation == Boolean::Union {
+            tools
+        } else {
+            &[]
+        };
+        let combined = self.becomes_with(added, combined?);
+        if !combined.is_of_a_piece() {
+            // Parts that look different would take on the looks of whatever they carry on into.
+            return Ok(combined);
+        }
+        let finish = combined.finish();
+        combined.made_of(finish)?.seamless()
     }
 
     /// Whether joining these would make one body, and what is between them if not.
@@ -355,20 +441,18 @@ impl Names {
     }
 
     /// The names for what a solid has become, while the solid named so far still exists.
-    fn carried_to(&self, solid: &Solid) -> Self {
-        let mut origins: HashMap<_, Vec<_>> = HashMap::new();
-        for [new, old] in solid.iter_history() {
-            origins.entry(new).or_default().push(old);
-        }
+    fn carried_to(&self, solid: &Solid, origins: &Origins) -> Self {
         let mut names = Self {
             next: self.next,
             ..Self::default()
         };
         let mut taken = HashSet::new();
         for id in solid.iter_face().map(Face::id) {
-            let origins = origins.get(&id).map_or(slice::from_ref(&id), Vec::as_slice);
             // Of several faces merged, the oldest gives the number.
-            let kept = origins.iter().filter_map(|origin| self.faces.get(origin));
+            let kept = origins
+                .before(&id)
+                .iter()
+                .filter_map(|origin| self.faces.get(origin));
             // Of a face cut in two, one half keeps it.
             let name = kept.min().copied().filter(|&name| taken.insert(name));
             let name = name.unwrap_or_else(|| names.new_name());
@@ -386,6 +470,26 @@ impl Names {
         let name = self.next;
         self.next += 1;
         name
+    }
+}
+
+/// The faces that each face of a solid came from in the last change to it.
+struct Origins(HashMap<u64, Vec<u64>>);
+
+impl Origins {
+    fn of(solid: &Solid) -> Self {
+        let mut origins: HashMap<_, Vec<_>> = HashMap::new();
+        for [new, old] in solid.iter_history() {
+            origins.entry(new).or_default().push(old);
+        }
+        Self(origins)
+    }
+
+    /// Those that one came from, which is itself if nothing happened to it.
+    fn before<'a>(&'a self, face: &'a u64) -> &'a [u64] {
+        self.0
+            .get(face)
+            .map_or(slice::from_ref(face), Vec::as_slice)
     }
 }
 

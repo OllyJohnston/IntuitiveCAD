@@ -78,6 +78,7 @@ impl Shape {
             solid,
             names,
             frame: self.frame,
+            finishes: self.finishes_after(|finish| finish),
         }
     }
 }

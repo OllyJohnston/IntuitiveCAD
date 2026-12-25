@@ -300,6 +300,13 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let angle = degrees(slope.degrees);
             [format!("Resize {name}"), format!("Angle {angle}°")]
         }
+        KernelCommand::SetMaterial { coat, .. } => {
+            let material = coat.material.name().to_lowercase();
+            let grain = format!("Grain along {}", coat.called.name());
+            let has_grain = coat.material.has_grain();
+            let grain = if has_grain { grain } else { nothing() };
+            [format!("Make {name} {material}"), grain]
+        }
         KernelCommand::DuplicateBody { .. } => [
             format!("Duplicate {}", listed(&row.others)),
             format!("makes {name}"),
@@ -367,6 +374,7 @@ mod tests {
     use super::*;
     use crate::ui::test_support::Screen;
     use crate::viewport::changes::{End, Size};
+    use crate::viewport::finish::{Coat, Material};
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
     use crate::viewport::wedge::Slope;
@@ -400,6 +408,24 @@ mod tests {
             let command = KernelCommand::RotateBody { body, rotation };
             let row = row(0, command, RowState::InEffect);
             assert_eq!(describe(&row, UNIT), ["Rotate box 1", expected]);
+        }
+    }
+
+    #[test]
+    fn a_material_says_which_way_the_grain_goes_if_it_has_any() {
+        for (material, expected) in [
+            (Material::Oak, ["Make box 1 oak", "Grain along Z"]),
+            (Material::Plain, ["Make box 1 plain", ""]),
+        ] {
+            let coat = Coat {
+                material,
+                along: Axis::X,
+                called: Axis::Z,
+            };
+            let body = BodyId(6);
+            let command = KernelCommand::SetMaterial { body, coat };
+            let row = row(0, command, RowState::InEffect);
+            assert_eq!(describe(&row, UNIT), expected);
         }
     }
 

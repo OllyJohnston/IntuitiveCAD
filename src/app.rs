@@ -40,11 +40,13 @@ use crate::ui::drag_label::DragLabel;
 use crate::ui::floor_tags::Space;
 use crate::ui::join_marks::JoinMarks;
 use crate::ui::marker::Marker;
+use crate::ui::material_panel::{self, MaterialPanel, Subject};
 use crate::ui::met;
 use crate::ui::move_strip::{Entry, Place, Turning};
 use crate::ui::painter::EguiPainter;
 use crate::ui::point_dots;
 use crate::ui::size_labels::SizeLabels;
+use crate::ui::swatches::Swatches;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
@@ -56,6 +58,7 @@ use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::camera::Camera;
 use crate::viewport::changes::Change;
+use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
 use crate::viewport::guides::{Guides, visible_plane, visible_squares};
@@ -326,6 +329,8 @@ struct Session {
     /// What the kernel last said of the history.
     past: Past,
     menu: BodyMenu,
+    materials: MaterialPanel,
+    swatches: Swatches,
     /// Whether to start typing a new size as soon as the strip is there.
     enter_sizes: bool,
     marker: Marker,
@@ -380,11 +385,14 @@ impl Session {
             window.theme(),
             Some(gpu.max_texture_dimension() as usize),
         );
+        let mut scene = SceneRenderer::new(&gpu.device, surface.scene_format());
+        let mut painter = EguiPainter::new(&gpu.device, surface.overlay_format());
+        let swatches = Swatches::new(&gpu, &mut scene, &mut painter, surface.overlay_format());
         let workspace = Workspace::default();
         let [min, max] = workspace.sheet(WorkPlane::XY);
         let mut session = Self {
             targets: RenderTargets::new(&gpu.device, size, surface.scene_format()),
-            scene: SceneRenderer::new(&gpu.device, surface.scene_format()),
+            scene,
             kernel,
             waker,
             project: Project::default(),
@@ -405,6 +413,8 @@ impl Session {
             merger: Merger::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
+            materials: MaterialPanel::default(),
+            swatches,
             enter_sizes: false,
             marker: Marker::default(),
             focus: None,
@@ -413,7 +423,7 @@ impl Session {
             pointer_locked: false,
             was_typing: false,
             press_closed_list: false,
-            painter: EguiPainter::new(&gpu.device, surface.overlay_format()),
+            painter,
             panel: WorkspacePanel::new(show_stats),
             stats: FrameStats::new(STATS_WINDOW_FRAMES),
             awaiting_first_frame: Some(started),
@@ -536,6 +546,7 @@ impl Session {
         self.mitring = None;
         self.merger = Merger::default();
         self.menu.close(self.egui.egui_ctx());
+        MaterialPanel::close(self.egui.egui_ctx());
         self.enter_sizes = false;
         self.focus = None;
     }
@@ -1022,6 +1033,9 @@ impl Session {
         let mut is_mitre_done = false;
         let (mut wish, mut reply) = (None, None);
         let mut clears_recent = false;
+        let mut on_materials = material_panel::Shown::default();
+        let material_subject = MaterialPanel::is_open(&ctx).then(|| self.material_subject());
+        let material_subject = material_subject.flatten();
         let notice = self.project.notice();
         let recent = self.recent.others(self.project.path());
         let is_carrying = self.navigator.is_carrying();
@@ -1207,6 +1221,12 @@ impl Session {
             };
             if let Some(target) = target {
                 chosen = chosen.or(self.menu.show(ctx, target, unit));
+            }
+            match &material_subject {
+                Some(subject) => {
+                    on_materials = self.materials.show(ctx, subject, &self.swatches);
+                }
+                None => MaterialPanel::close(ctx),
             }
             delete = ui::is_pressed(ctx, egui::Key::Delete);
             // Whatever is being dragged has to come to rest first.
@@ -1481,6 +1501,7 @@ impl Session {
             self.keep_mitre();
             self.window.request_redraw();
         }
+        self.see_to_materials(on_materials);
         if let Some(choice) = chosen {
             self.choose(choice);
         }
@@ -1539,6 +1560,13 @@ impl Session {
             self.tools.locked_plane,
             &with_preview(self.bodies.contacts(), self.preview.as_ref()),
         );
+        // The colour of what is selected would hide what it is made of. Its edges still stand out.
+        let is_tinted = !MaterialPanel::is_open(&ctx);
+        let selected = if is_tinted {
+            self.selected_parts()
+        } else {
+            Vec::new()
+        };
         let cursor = cursor.filter(|&cursor| ui::is_over_viewport(&ctx, cursor));
         self.light_edges(&mut guides, cursor, listed, size.as_dvec2());
         self.scene.draw(
@@ -1548,7 +1576,7 @@ impl Session {
             &scene_view,
             &Scene {
                 bodies: self.bodies.uploads(),
-                selected: &self.selected_parts(),
+                selected: &selected,
                 preview: self.preview.as_ref().map(|preview| &preview.upload),
                 guides: &guides,
             },
@@ -1624,10 +1652,12 @@ impl Session {
             Timber::end_of(mesh, &sizes.own, face).is_some()
         });
         let corner = corner.or_else(|| self.corner_at(click.cursor, on.body));
+        let material = self.material_subject().and_then(|subject| subject.material);
         let spot = Spot {
             face,
             is_end,
             corner,
+            material: material.map_or("Mixed", Material::name),
         };
         self.menu.open(ctx, at, spot);
     }
@@ -1680,6 +1710,15 @@ impl Session {
                 }
             }
             (Choice::ClearSelection, _) => self.selection.clear(),
+            (Choice::Material, only) => {
+                // It is about all of a body, even if just one face of that was selected.
+                if let Some(body) = only {
+                    self.selection.select_body(body);
+                }
+                let ctx = self.egui.egui_ctx();
+                let space = self.space_of_selected(ctx.pixels_per_point());
+                self.materials.open(ctx, self.menu.place(), space);
+            }
             // The rest is for one body alone.
             (_, None) => {}
             (Choice::SelectWhole, Some(body)) => self.selection.select_body(body),
@@ -1703,6 +1742,81 @@ impl Session {
             (Choice::Delete, Some(body)) => self.delete(body),
         }
         self.window.request_redraw();
+    }
+
+    /// The bodies selected, each with its index.
+    fn selected_bodies(&self) -> Vec<(BodyId, usize)> {
+        let bodies = self.selection.all().iter().map(|selected| selected.body);
+        let bodies = bodies.filter_map(|body| Some((body, self.bodies.index_of(body)?)));
+        bodies.collect()
+    }
+
+    /// The space on the screen that the bodies selected take up, in points, unless some of it is
+    /// behind the camera.
+    fn space_of_selected(&self, scale: f32) -> Option<egui::Rect> {
+        let camera = self.navigator.camera();
+        let viewport = self.viewport();
+        let mut space = egui::Rect::NOTHING;
+        for (_, index) in self.selected_bodies() {
+            for vertex in &self.bodies.as_made(index).vertices {
+                let at = camera
+                    .pixel_of(vertex.position.as_dvec3(), viewport)?
+                    .as_vec2()
+                    / scale;
+                space.extend_with(egui::pos2(at.x, at.y));
+            }
+        }
+        space.is_positive().then_some(space)
+    }
+
+    /// What there is to say of what the bodies selected are made of, if there are any.
+    fn material_subject(&self) -> Option<Subject> {
+        let selected = self.selected_bodies();
+        let mut materials = selected.iter().map(|&(_, index)| {
+            let own = sizes_of(&self.bodies, index).own;
+            Some(Coat::on(self.bodies.as_made(index), &own)?.material)
+        });
+        let first = materials.next()?;
+        let name = match selected.as_slice() {
+            [(body, _)] => self.past.names.get(body).cloned(),
+            several => Some(format!("{} objects", several.len())),
+        };
+        Some(Subject {
+            name: name.unwrap_or_else(|| "this object".into()),
+            material: first.filter(|_| materials.all(|material| material == first)),
+        })
+    }
+
+    /// Shows the bodies selected as whatever is pointed at on the panel, and makes them of what was
+    /// chosen there.
+    fn see_to_materials(&mut self, shown: material_panel::Shown) {
+        let coats = |choice: material_panel::Choice| -> Vec<(BodyId, Coat)> {
+            let selected = self.selected_bodies().into_iter();
+            let coats = selected.filter_map(|(body, index)| {
+                let own = sizes_of(&self.bodies, index).own;
+                let mesh = self.bodies.as_made(index);
+                let coat = match choice {
+                    material_panel::Choice::Material(to) => Coat::over(mesh, &own, to),
+                    material_panel::Choice::TurnGrain => Coat::turned(mesh, &own),
+                };
+                Some((body, coat?))
+            });
+            coats.collect()
+        };
+        let chosen = shown.chosen.map(&coats).unwrap_or_default();
+        let tried = shown.pointed_at.filter(|_| shown.chosen.is_none());
+        let tried = tried.map(|to| coats(material_panel::Choice::Material(to)));
+        let mut changed = self.mover.try_on(tried.unwrap_or_default());
+        for (body, coat) in chosen {
+            self.kernel.send(self.mover.coat(body, coat));
+            changed.push(body);
+        }
+        if !changed.is_empty() {
+            self.window.request_redraw();
+        }
+        for body in changed {
+            show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
+        }
     }
 
     fn start_mitre(&mut self, body: BodyId, face: u32) {
@@ -1745,6 +1859,7 @@ impl Session {
         }
         // The keys work while it is open, and it would go on to be about the copy.
         self.menu.close(self.egui.egui_ctx());
+        MaterialPanel::close(self.egui.egui_ctx());
     }
 
     fn delete(&mut self, body: BodyId) {

@@ -12,6 +12,7 @@ mod icons;
 pub mod join_marks;
 mod length_box;
 pub mod marker;
+pub mod material_panel;
 pub mod merge_strip;
 pub mod met;
 pub mod mitre_marks;
@@ -27,6 +28,7 @@ pub mod size_handles;
 pub mod size_labels;
 pub mod stats_readout;
 mod strip;
+pub mod swatches;
 #[cfg(test)]
 mod test_support;
 mod tool_button;

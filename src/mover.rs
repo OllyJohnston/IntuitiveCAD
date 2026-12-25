@@ -10,6 +10,7 @@ use crate::snap::Snap;
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::changes::{Change, Size, slope};
+use crate::viewport::finish::Coat;
 use crate::viewport::frame::OwnBox;
 use crate::viewport::landmarks::{Kind, Landmark};
 use crate::viewport::picking::{MIN_SLOPE, Ray, plane_under};
@@ -348,7 +349,7 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
     }
     let is_within = match change {
         // What they come to is put right as they are asked for.
-        Change::Move(_) | Change::Rotate(_) | Change::Mitre(_) => true,
+        Change::Move(_) | Change::Rotate(_) | Change::Mitre(_) | Change::Coat(_) => true,
         Change::Resize { size, length, .. } => {
             let side = sizes.sides.iter().find(|side| side.size == size);
             if length >= least && side.is_some_and(|side| length < side.least) {
@@ -373,6 +374,8 @@ pub struct Mover {
     asked: Vec<(BodyId, Change)>,
     /// A change that is shown, but only asked for once it is to be kept.
     tried: Option<(BodyId, Change)>,
+    /// What bodies are only shown to be made of, for as long as that is pointed at.
+    tried_on: Vec<(BodyId, Coat)>,
     /// The body that the last change was not possible for, and why, in words for the user.
     failure: Option<(BodyId, String)>,
 }
@@ -447,6 +450,25 @@ impl Mover {
         Some(self.expect(body, change))
     }
 
+    /// Shows bodies made of something else without asking for it, in place of any that were before.
+    /// Returns those that then look different.
+    pub fn try_on(&mut self, coats: Vec<(BodyId, Coat)>) -> Vec<BodyId> {
+        if self.tried_on == coats {
+            return Vec::new();
+        }
+        let before = mem::replace(&mut self.tried_on, coats);
+        let bodies = before.iter().chain(&self.tried_on);
+        let mut bodies: Vec<_> = bodies.map(|(body, _)| *body).collect();
+        bodies.sort_unstable();
+        bodies.dedup();
+        bodies
+    }
+
+    /// Works out what to ask of the kernel to make a body of something else.
+    pub fn coat(&mut self, body: BodyId, coat: Coat) -> KernelCommand {
+        self.expect(body, Change::Coat(coat))
+    }
+
     /// Puts back what was being carried.
     pub fn cancel(&mut self) {
         self.carried = None;
@@ -509,9 +531,12 @@ impl Mover {
     pub fn pending(&self, body: BodyId) -> Vec<Change> {
         let asked = self.asked.iter().copied();
         let carried = self.carried.and_then(|it| Some((it.body, it.change?)));
+        let coats = self.tried_on.iter();
+        let coats = coats.map(|(body, coat)| (*body, Change::Coat(*coat)));
         let own = asked
             .chain(carried)
             .chain(self.tried)
+            .chain(coats)
             .filter(|(changed, _)| *changed == body);
         own.map(|(_, change)| change).collect()
     }
@@ -563,6 +588,7 @@ impl Mover {
         self.asked.retain(|(changed, _)| *changed != body);
         self.carried.take_if(|carried| carried.body == body);
         self.tried.take_if(|(tried, _)| *tried == body);
+        self.tried_on.retain(|(tried, _)| *tried != body);
     }
 
     /// Crosses off the first change to a body, and reports whether there was one.
@@ -581,6 +607,7 @@ mod tests {
     use crate::snap::Step;
     use crate::viewport::camera::Camera;
     use crate::viewport::changes::End;
+    use crate::viewport::finish::Material;
     use crate::viewport::floor_contact::FloorContact;
     use crate::viewport::mesh::Mesh;
     use crate::viewport::test_scene;
@@ -608,6 +635,34 @@ mod tests {
     fn towards(camera: &Camera, point: DVec3) -> Ray {
         let pixel = camera.pixel_of(point, VIEWPORT).expect("in front");
         camera.ray(pixel, VIEWPORT)
+    }
+
+    #[test]
+    fn a_material_shows_while_it_is_tried_on_and_stays_only_if_it_is_asked_for() {
+        let oak = Coat::lengthways(Material::Oak, &block(DVec3::ZERO).own);
+        let mut mover = Mover::default();
+        assert_eq!(mover.try_on(vec![(BODY, oak), (OTHER, oak)]), [BODY, OTHER]);
+        assert_eq!(mover.pending(OTHER), [Change::Coat(oak)]);
+        // The same again is nothing new, for it is asked on every frame.
+        assert_eq!(mover.try_on(vec![(BODY, oak), (OTHER, oak)]), []);
+        // Neither the end of a mitre nor saving has anything to do with it.
+        mover.try_out(None);
+        assert!(mover.keep_tried().is_none());
+        assert_eq!(mover.pending(BODY), [Change::Coat(oak)]);
+        assert_eq!(mover.try_on(vec![]), [BODY, OTHER]);
+        assert_eq!(mover.pending(BODY), []);
+
+        mover.try_on(vec![(BODY, oak)]);
+        let asked = mover.coat(BODY, oak);
+        assert_eq!(
+            asked,
+            KernelCommand::SetMaterial {
+                body: BODY,
+                coat: oak
+            }
+        );
+        mover.try_on(vec![]);
+        assert_eq!(mover.pending(BODY), [Change::Coat(oak)], "until it is done");
     }
 
     /// Takes hold of a body at `from`, and carries it until the point held is under `to`.

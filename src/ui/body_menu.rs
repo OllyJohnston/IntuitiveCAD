@@ -31,6 +31,8 @@ pub enum Choice {
     Mitre(u32),
     /// Make another one like it.
     Duplicate,
+    /// Choose what it is made of.
+    Material,
     Delete,
     /// Make one body of all those selected.
     Merge,
@@ -60,6 +62,8 @@ pub struct Spot {
     /// Whether that is an end that can be mitred.
     pub is_end: bool,
     pub corner: Option<Landmark>,
+    /// What all that is selected is made of, in a word.
+    pub material: &'static str,
 }
 
 impl BodyMenu {
@@ -78,6 +82,11 @@ impl BodyMenu {
         if Popup::is_id_open(ctx, Self::id()) {
             Popup::close_id(ctx, Self::id());
         }
+    }
+
+    /// Where it was last opened.
+    pub fn place(&self) -> Pos2 {
+        self.at
     }
 
     /// Draws the menu if it is open, and returns what was chosen from it.
@@ -102,6 +111,7 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
         face,
         is_end,
         corner,
+        material,
     } = on;
     pad_rows(ui);
     // Rather a wider menu than a row on two lines.
@@ -140,6 +150,7 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
                 _ => String::new(),
             };
             row(merge, &format!("Merge {count} objects"), &reason);
+            row(Some(Choice::Material), "Material", material);
             row(Some(Choice::ClearSelection), "Clear selection", "Esc");
             return chosen;
         }
@@ -150,6 +161,7 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
     if let Some(face) = face.filter(|_| is_end) {
         row(Some(Choice::Mitre(face)), "Mitre end", "");
     }
+    row(Some(Choice::Material), "Material", material);
     row(Some(Choice::Duplicate), "Duplicate", "Ctrl+D");
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
@@ -170,6 +182,7 @@ mod tests {
         face: Some(3),
         is_end: false,
         corner: None,
+        material: "Oak",
     };
 
     struct Rig {
@@ -211,11 +224,13 @@ mod tests {
             ("Move", Choice::Move),
             ("Rotate", Choice::Rotate),
             ("Change size", Choice::ChangeSize),
+            ("Material", Choice::Material),
             ("Duplicate", Choice::Duplicate),
             ("Delete object", Choice::Delete),
         ] {
             let mut rig = Rig::opened_at(AT);
             assert!(Popup::is_any_open(&rig.screen.ctx));
+            assert!(rig.screen.shows("Oak"), "that is what it is made of");
             rig.with(|screen, ui| screen.click(words, 0, ui));
             assert_eq!(rig.chosen, [choice]);
             assert!(!rig.screen.shows("Move"), "it stays open");
@@ -254,10 +269,11 @@ mod tests {
     }
 
     #[test]
-    fn several_bodies_can_only_be_merged_or_let_go_of() {
+    fn several_bodies_can_only_be_merged_made_of_something_or_let_go_of() {
         const TOUCHING: Verdict = Verdict::Fits(Fit::Touching);
         for (words, choice) in [
             ("Merge 3 objects", Choice::Merge),
+            ("Material", Choice::Material),
             ("Clear selection", Choice::ClearSelection),
         ] {
             let mut rig = Rig::opened_at(AT);

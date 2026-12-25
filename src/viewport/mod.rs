@@ -7,6 +7,7 @@ pub mod changes;
 pub mod corners;
 pub mod cuts;
 pub mod faces;
+pub mod finish;
 pub mod floor_contact;
 pub mod focus;
 pub mod frame;

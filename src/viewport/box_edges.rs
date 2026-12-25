@@ -34,6 +34,27 @@ impl Edge {
         }
     }
 
+    /// The one edge that this and another make, if they carry straight on between the same faces.
+    fn joined_to(&self, other: &Self) -> Option<Self> {
+        let is_same = |a: DVec3, b: DVec3| a.abs_diff_eq(b, PARALLEL_TOLERANCE);
+        let [a, b] = other.faces;
+        let has_same_faces = [[a, b], [b, a]].iter().any(|other| {
+            let mut faces = self.faces.iter().zip(other);
+            faces.all(|(face, other)| is_same(*face, *other))
+        });
+        if !has_same_faces || !self.is_along(other.direction()) {
+            return None;
+        }
+        let ways = [[1, 0], [0, 1], [0, 0], [1, 1]];
+        let [end, start] = ways
+            .into_iter()
+            .find(|&[own, others]| is_same(self.ends[own], other.ends[others]))?;
+        Some(Self {
+            ends: [self.ends[1 - end], other.ends[1 - start]],
+            ..*self
+        })
+    }
+
     /// Whether the edge runs along a line in the given direction, either way.
     pub fn is_along(&self, direction: DVec3) -> bool {
         self.direction().cross(direction).length() < PARALLEL_TOLERANCE
@@ -44,6 +65,26 @@ impl Edge {
         Axis::ALL
             .into_iter()
             .find(|axis| self.is_along(axis.direction()))
+    }
+}
+
+/// Makes one edge of any that carry straight on into each other.
+pub fn join_up(edges: &mut Vec<Edge>) {
+    let mut at = 0;
+    while let Some(edge) = edges.get(at) {
+        let rest = edges.iter().enumerate().skip(at + 1);
+        let next = rest.map(|(index, other)| (index, edge.joined_to(other)));
+        match next
+            .into_iter()
+            .find_map(|(index, edge)| Some((index, edge?)))
+        {
+            // The longer one may go on into one that this did not.
+            Some((index, joined)) => {
+                edges[at] = joined;
+                edges.remove(index);
+            }
+            None => at += 1,
+        }
     }
 }
 

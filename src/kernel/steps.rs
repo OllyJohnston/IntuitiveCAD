@@ -99,6 +99,11 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
                 None => Err(NOT_A_WEDGE.into()),
             }
         }
+        KernelCommand::SetMaterial { body, coat } => {
+            let body = there(body)?;
+            let own = OwnBox::of(&body.mesh, &body.contact);
+            body.shape.coated(&own, *coat)
+        }
         KernelCommand::DuplicateBody { of, by, .. } => shape(of)?.duplicate(*by),
         KernelCommand::MoveBody { body, by } => shape(body)?.moved_by(*by),
         KernelCommand::SnapToFloor { body } => {
@@ -173,6 +178,7 @@ mod tests {
     use crate::viewport::box_edges::Edge;
     use crate::viewport::changes::{Change, End, Size};
     use crate::viewport::cuts::Cut;
+    use crate::viewport::finish::{Coat, Finish, Material};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::joins;
     use crate::viewport::sizes::{Listed, Sizes};
@@ -344,6 +350,41 @@ mod tests {
         examples
     }
 
+    fn coat(body: BodyId, material: Material, along: Axis) -> KernelCommand {
+        let called = along;
+        let coat = Coat {
+            material,
+            along,
+            called,
+        };
+        KernelCommand::SetMaterial { body, coat }
+    }
+
+    /// The same two boards, each made of something else before they are joined.
+    fn patchwork(min: DVec3, materials: [Material; 2]) -> Vec<KernelCommand> {
+        let [plate, upright, merge] = bracket(min).try_into().expect("three steps");
+        let [one, other] = materials;
+        let coats = [coat(BODY, one, Axis::X), coat(TOOL, other, Axis::Z)];
+        [plate, upright]
+            .into_iter()
+            .chain(coats)
+            .chain([merge])
+            .collect()
+    }
+
+    /// Checks that every face shows the same part of the tree.
+    fn assert_same_grain(one: &Mesh, other: &Mesh, what: &str) {
+        let faces = |mesh: &Mesh| mesh.finishes.keys().copied().collect::<Vec<_>>();
+        assert_eq!(faces(one), faces(other), "{what}");
+        for (one, other) in one.finishes.values().zip(other.finishes.values()) {
+            assert_eq!(one.material, other.material, "{what}");
+            for point in [DVec3::ZERO, DVec3::new(90.0, -40.0, 25.0)] {
+                let [one, other] = [one, other].map(|finish| finish.in_tree(point));
+                assert!(one.abs_diff_eq(other, 1e-6), "{what}: {one} {other}");
+            }
+        }
+    }
+
     fn ends(body: &Body) -> Vec<DVec3> {
         body.mesh.edges.iter().flat_map(|edge| edge.ends).collect()
     }
@@ -437,6 +478,7 @@ mod tests {
         examples.push(bracket(DVec3::ZERO));
         examples.push(bracket(DVec3::new(900.0, -700.0, 0.0)));
         examples.push(bracket(DVec3::new(30.0, 10.0, 12.0)));
+        examples.push(patchwork(DVec3::ZERO, [Material::Oak, Material::Pine]));
         let long_board = DVec3::new(600.0, 40.0, 20.0);
         examples.push(vec![cuboid(BODY, DVec3::new(-310.0, 7.3, 0.0), long_board)]);
         for example in examples {
@@ -489,6 +531,7 @@ mod tests {
                         );
                     }
                 }
+                assert_same_grain(&mesh, &exact.mesh, &what);
                 assert_stands_alike(&contact, &exact.contact, &what);
                 assert!(!contact.corners.is_empty(), "{what}");
                 if !matches!(contact.standing, Standing::Below(_)) {
@@ -817,7 +860,15 @@ mod tests {
     }
 
     fn assert_shown_as_made(example: &[KernelCommand], turns: &[Change]) {
-        let body = made_of(example, turns);
+        let mut body = made_of(example, turns);
+        if body.mesh.finishes.is_empty() {
+            let own = OwnBox::of(&body.mesh, &body.contact);
+            let oak = Change::Coat(Coat::lengthways(Material::Oak, &own));
+            let (shown, _) = oak.apply(&body.mesh, &body.contact).expect("still there");
+            body = after(&body, &[oak]);
+            assert_same_grain(&shown, &body.mesh, "made of oak");
+            assert!(!shown.finishes.is_empty());
+        }
         for change in changes_to(&body) {
             let what = format!("{change:?} after {turns:?} of {:?}", example.last());
             let exact = after(&body, &[change]);
@@ -831,6 +882,7 @@ mod tests {
                 let [shown, exact] = [&own, &exact_own].map(|own| own.corner([End::ALL[end]; 3]));
                 assert!(shown.abs_diff_eq(exact, 1e-6), "{what}: {shown} {exact}");
             }
+            assert_same_grain(&mesh, &exact.mesh, &what);
             assert_stands_alike(&contact, &exact.contact, &what);
             assert!(!contact.corners.is_empty(), "{what}");
             let position = position_of(&mesh, &contact);
@@ -1031,8 +1083,148 @@ mod tests {
         assert_eq!(refused(timber, wide), TOO_SHORT);
     }
 
+    /// What each face is made of, in order, and which way the grain goes.
+    fn grains(body: &Body) -> Vec<Option<(Material, Axis)>> {
+        let faces = body.shape.names.faces.values();
+        let mut faces: Vec<_> = faces.copied().collect();
+        faces.sort_unstable();
+        let frame = body.mesh.frame;
+        let grain = |finish: &Finish| (finish.material, finish.along(frame));
+        let finishes = &body.mesh.finishes;
+        faces
+            .iter()
+            .map(|face| finishes.get(face).map(grain))
+            .collect()
+    }
+
+    #[test]
+    fn parts_of_different_woods_keep_them_once_joined() {
+        use Material::{Oak, Plain, Walnut};
+        let plain = made(&bracket(DVec3::ZERO));
+        for (materials, expected) in [
+            (
+                [Oak, Walnut],
+                [Some((Oak, Axis::X)), Some((Walnut, Axis::Z))],
+            ),
+            // The same wood, but with the grain another way.
+            ([Oak, Oak], [Some((Oak, Axis::X)), Some((Oak, Axis::Z))]),
+            ([Oak, Plain], [Some((Oak, Axis::X)), None]),
+            ([Plain, Walnut], [None, Some((Walnut, Axis::Z))]),
+        ] {
+            let body = made(&patchwork(DVec3::ZERO, materials));
+            let grains = grains(&body);
+            for expected in expected {
+                let count = grains.iter().filter(|grain| **grain == expected).count();
+                assert!(count >= 4, "{materials:?}: {expected:?} in {grains:?}");
+            }
+            assert!(grains.iter().all(|grain| expected.contains(grain)));
+            // The seams between them are no edges of the body, and cut none in two.
+            let lengths = |body: &Body| {
+                let edges = body.mesh.edges.iter().map(Edge::length);
+                let mut lengths: Vec<_> = edges.map(|length| length.round() as i32).collect();
+                lengths.sort_unstable();
+                lengths
+            };
+            assert_eq!(lengths(&body), lengths(&plain), "{materials:?}");
+            assert_eq!(body.mesh.hollows.len(), plain.mesh.hollows.len());
+
+            // Once it is all of one thing, nothing is left of the seams.
+            let pine = coat(BODY, Material::Pine, Axis::Y);
+            let same = carried_out(&[pine], Bodies::from([(BODY, body)]));
+            let faces = |body: &Body| body.shape.names.faces.len();
+            assert_eq!(faces(&same), faces(&plain), "{materials:?}");
+            let expected = Some((Material::Pine, Axis::Y));
+            assert!(self::grains(&same).iter().all(|grain| *grain == expected));
+        }
+    }
+
+    #[test]
+    fn boards_of_one_wood_become_one_piece_of_it() {
+        let size = DVec3::new(80.0, 20.0, 10.0);
+        let example = [
+            cuboid(BODY, DVec3::ZERO, size),
+            cuboid(TOOL, DVec3::Y * size.y, size),
+            coat(BODY, Material::Beech, Axis::X),
+            coat(TOOL, Material::Beech, Axis::X),
+            KernelCommand::BooleanOp {
+                body: BODY,
+                tools: vec![TOOL],
+                operation: Boolean::Union,
+            },
+        ];
+        let board = made(&example);
+        assert_eq!(grains(&board), [Some((Material::Beech, Axis::X)); 6]);
+        let finishes: Vec<_> = board.mesh.finishes.values().collect();
+        assert!(finishes.iter().all(|finish| *finish == finishes[0]));
+        // Like any other timber, it can have its ends mitred.
+        let near = (Axis::Y, End::Min);
+        let mitred = after(&board, &[mitre(End::Max, near, 30.0)]);
+        assert_eq!(grains(&mitred).len(), 6);
+        assert!(grains(&mitred).iter().all(Option::is_some));
+    }
+
+    #[test]
+    fn a_cut_shows_what_is_inside_the_body() {
+        let hole = KernelCommand::CreateCylinder {
+            body: TOOL,
+            base: DVec3::new(10.0, 10.0, -5.0),
+            height: DVec3::Z * 40.0,
+            radius: 4.0,
+            color: Vec3::ONE,
+        };
+        let cut = KernelCommand::BooleanOp {
+            body: BODY,
+            tools: vec![TOOL],
+            operation: Boolean::Subtract,
+        };
+        let block = cuboid(BODY, DVec3::ZERO, DVec3::splat(20.0));
+        for material in [Material::Oak, Material::Plain] {
+            let [own, other] = [
+                coat(BODY, material, Axis::Y),
+                coat(TOOL, Material::Pine, Axis::Z),
+            ];
+            let body = made(&[block.clone(), hole.clone(), own, other, cut.clone()]);
+            let expected = material.has_grain().then_some((material, Axis::Y));
+            assert_eq!(grains(&body), [expected; 7], "{material:?}");
+        }
+    }
+
+    #[test]
+    fn a_copy_is_made_of_the_same_and_can_be_joined_to_what_it_is_of() {
+        let by = DVec3::X * 80.0;
+        let size = DVec3::new(80.0, 20.0, 10.0);
+        let example = [
+            cuboid(TOOL, DVec3::ZERO, size),
+            coat(TOOL, Material::Oak, Axis::X),
+            KernelCommand::DuplicateBody {
+                body: BODY,
+                of: TOOL,
+                by,
+            },
+        ];
+        let copy = made(&example);
+        let shown = made(&[
+            cuboid(BODY, DVec3::ZERO, size),
+            coat(BODY, Material::Oak, Axis::X),
+            KernelCommand::MoveBody { body: BODY, by },
+        ]);
+        assert_same_grain(&copy.mesh, &shown.mesh, "a copy");
+        let merge = KernelCommand::BooleanOp {
+            body: BODY,
+            tools: vec![TOOL],
+            operation: Boolean::Union,
+        };
+        let [block, oak, duplicate] = example;
+        let joined = made(&[block, oak, duplicate, merge]);
+        assert_eq!(grains(&joined), [Some((Material::Oak, Axis::X)); 6]);
+    }
+
     #[test]
     fn what_is_shown_at_once_is_what_the_kernel_then_makes() {
+        assert_shown_as_made(
+            &patchwork(DVec3::ZERO, [Material::Oak, Material::Pine]),
+            &[],
+        );
         for example in examples() {
             assert_shown_as_made(&example, &[]);
         }

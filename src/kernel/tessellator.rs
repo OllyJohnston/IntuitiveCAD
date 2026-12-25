@@ -31,6 +31,7 @@ pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
     add_edges(&mut mesh, shape);
     mesh.rounds = shape.solid.iter_face().filter_map(round_of).collect();
     mesh.middle = Some(shape.solid.center());
+    mesh.finishes.clone_from(&shape.finishes);
     mesh.sort_triangles();
     Ok(mesh)
 }
@@ -103,6 +104,11 @@ fn add_edges(mesh: &mut Mesh, shape: &Shape) {
             &mut mesh.hollows
         };
         kind.push(box_edges::Edge { ends, faces });
+    }
+    if !shape.is_of_a_piece() {
+        // The parts still have a seam between them, which cuts edges in two that are really one.
+        box_edges::join_up(&mut mesh.edges);
+        box_edges::join_up(&mut mesh.hollows);
     }
 }
 

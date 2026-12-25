@@ -5,6 +5,7 @@ use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
 use super::axes::Axis;
+use super::finish::Coat;
 use super::floor_contact::FloorContact;
 use super::frame::OwnBox;
 use super::mesh::Mesh;
@@ -91,6 +92,8 @@ pub enum Change {
     Mitre(Mitre),
     /// Gives the slope of a wedge a new angle.
     Slope(Slope),
+    /// Makes a body look like something else, and leaves its shape alone.
+    Coat(Coat),
 }
 
 impl Change {
@@ -99,7 +102,7 @@ impl Change {
     pub fn own_box(self, own: OwnBox, position: DVec3) -> OwnBox {
         let OwnBox { frame, reach, .. } = own;
         match self {
-            Self::Rotate(_) => own,
+            Self::Rotate(_) | Self::Coat(_) => own,
             Self::Mitre(mitre) => own.mitred(mitre).unwrap_or(own),
             Self::Slope(slope) => slope.as_resize(&own).own_box(own, position),
             Self::Move(by) => OwnBox {
@@ -145,6 +148,7 @@ impl Change {
         let mut changed = match self {
             Self::Rotate(rotation) => return rotation.apply(mesh, contact),
             Self::Slope(_) => return None,
+            Self::Coat(coat) => return Some((mesh.coated(coat, &own), contact.clone())),
             Self::Move(by) => mesh.moved(by),
             Self::Scale(_) => mesh.reshaped(goes_to),
             Self::Resize { .. } => mesh.with_points(goes_to),
@@ -155,6 +159,21 @@ impl Change {
         };
         for round in &mut changed.rounds {
             round.radius = self.radius(round, &own);
+        }
+        match self {
+            Self::Scale(factor) => {
+                changed.carry_finishes(|finish| finish.scaled(position, factor));
+            }
+            Self::Resize {
+                size: size @ Size::Diameter(axis),
+                length,
+                ..
+            } => {
+                let grown = (length - size.within(&own)) / 2.0;
+                let up = rise(own.frame.direction(axis), grown);
+                changed.carry_finishes(|finish| finish.moved(up));
+            }
+            _ => {}
         }
         if let Self::Resize { size, length, .. } = self
             && let Size::Stretched(axis, end) = size
@@ -194,7 +213,7 @@ impl Change {
         match self {
             Self::Move(by) => point + by,
             // Where a turn takes a point depends on more than these.
-            Self::Rotate(_) | Self::Mitre(_) => point,
+            Self::Rotate(_) | Self::Mitre(_) | Self::Coat(_) => point,
             Self::Slope(slope) => slope.as_resize(own).goes_to(point, own, position),
             Self::Scale(factor) => position + (point - position) * factor,
             Self::Resize { size, length, .. } => {
@@ -237,7 +256,8 @@ impl Change {
             | Self::Resize { .. }
             | Self::Rotate(_)
             | Self::Mitre(_)
-            | Self::Slope(_) => round.radius,
+            | Self::Slope(_)
+            | Self::Coat(_) => round.radius,
         }
     }
 }

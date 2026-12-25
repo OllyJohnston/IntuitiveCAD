@@ -1,5 +1,6 @@
 //! Triangle meshes in the layout the GPU consumes.
 
+use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
 use bytemuck::{Pod, Zeroable};
@@ -7,6 +8,7 @@ use glam::{DMat3, DVec3, Vec3};
 
 use super::box_edges::Edge;
 use super::changes::rounding;
+use super::finish::{Coat, Finish};
 use super::frame::{Frame, OwnBox};
 use super::picking::{Part, Ray};
 use super::round::Round;
@@ -87,6 +89,8 @@ pub struct Mesh {
     pub frame: Frame,
     /// The box around the exact points as seen in that frame, for a body from the kernel.
     pub own_reach: Option<[DVec3; 2]>,
+    /// What each face is made of, by its number. Those that are missing are plain.
+    pub finishes: BTreeMap<u32, Finish>,
     /// The point it would balance on, for a body from the kernel.
     pub middle: Option<DVec3>,
     /// Every sharp edge, curved ones included, as a list of lines.
@@ -150,6 +154,7 @@ impl Mesh {
         let mut moved = self.with_points(|point| point + by);
         moved.tree.shift(by);
         moved.frame = moved.frame.moved(by);
+        moved.carry_finishes(|finish| finish.moved(by));
         moved
     }
 
@@ -167,7 +172,26 @@ impl Mesh {
         let mut turned = self.with_points(|point| pivot + turn * (point - pivot));
         turned.turn_sides(|normal| turn * normal);
         turned.frame = turned.frame.turned(turn, pivot);
+        turned.carry_finishes(|finish| finish.turned(turn, pivot));
         turned
+    }
+
+    /// Puts what the faces are made of somewhere else, as their body goes there.
+    pub fn carry_finishes(&mut self, goes: impl Fn(Finish) -> Finish) {
+        for finish in self.finishes.values_mut() {
+            *finish = goes(*finish);
+        }
+    }
+
+    /// The same body, which just fits inside a box of its own, looking different.
+    pub fn coated(&self, coat: Coat, own: &OwnBox) -> Self {
+        let finish = Finish::new(coat, own);
+        let faces = self.vertices.iter().map(|vertex| vertex.face);
+        let finishes = faces.filter_map(|face| Some((face, finish?)));
+        Self {
+            finishes: finishes.collect(),
+            ..self.clone()
+        }
     }
 
     /// Makes every side look the way that this says of the way it looked.
@@ -192,6 +216,7 @@ impl Mesh {
         let lift = DVec3::Z * lift;
         settled.reach = Some(bounds.map(|corner| corner + lift));
         settled.frame = settled.frame.moved(lift);
+        settled.carry_finishes(|finish| finish.moved(lift));
         settled
     }
 

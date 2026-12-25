@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{Change, Size};
+use crate::viewport::finish::Coat;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::rotation::Rotation;
@@ -75,6 +76,11 @@ pub enum KernelCommand {
     SlopeBody {
         body: BodyId,
         slope: Slope,
+    },
+    /// Makes a body look like something else.
+    SetMaterial {
+        body: BodyId,
+        coat: Coat,
     },
     /// Makes a new body like another one, which stays as it is.
     DuplicateBody {
@@ -179,6 +185,7 @@ impl Change {
             Self::Rotate(rotation) => KernelCommand::RotateBody { body, rotation },
             Self::Mitre(mitre) => KernelCommand::MitreEnd { body, mitre },
             Self::Slope(slope) => KernelCommand::SlopeBody { body, slope },
+            Self::Coat(coat) => KernelCommand::SetMaterial { body, coat },
         }
     }
 }
@@ -211,6 +218,7 @@ impl KernelCommand {
             | Self::RotateBody { body, .. }
             | Self::MitreEnd { body, .. }
             | Self::SlopeBody { body, .. }
+            | Self::SetMaterial { body, .. }
             | Self::DuplicateBody { body, .. }
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
@@ -282,6 +290,7 @@ impl KernelCommand {
             Self::RotateBody { .. } => "RotateBody",
             Self::MitreEnd { .. } => "MitreEnd",
             Self::SlopeBody { .. } => "SlopeBody",
+            Self::SetMaterial { .. } => "SetMaterial",
             Self::DuplicateBody { .. } => "DuplicateBody",
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",

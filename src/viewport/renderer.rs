@@ -1,7 +1,7 @@
 //! Draws shaded solids into a multisampled target and resolves them to the window.
 
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec2, Mat4, Vec2};
+use glam::{DVec2, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
 use super::camera::Camera;
@@ -32,9 +32,38 @@ const BODY_TINT: f32 = 0.45;
 /// How solid a body looks before it is put in place.
 const PREVIEW_OPACITY: f32 = 0.45;
 
+/// What a corner of a triangle is made of, beside the [`Vertex`] itself.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+struct Grain {
+    in_tree: Vec3,
+    wood: u32,
+}
+
+impl Grain {
+    const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
+        wgpu::vertex_attr_array![6 => Float32x3, 7 => Uint32];
+
+    const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
+        array_stride: size_of::<Self>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &Self::ATTRIBUTES,
+    };
+
+    fn of(mesh: &Mesh, vertex: &Vertex) -> Self {
+        let finish = mesh.finishes.get(&vertex.face);
+        finish.map_or_else(Self::default, |finish| Self {
+            in_tree: finish.in_tree(vertex.position.as_dvec3()).as_vec3(),
+            wood: finish.material.number(),
+        })
+    }
+}
+
 /// A mesh resident in GPU memory.
 pub struct GpuMesh {
     vertices: wgpu::Buffer,
+    /// One for each vertex.
+    grains: wgpu::Buffer,
     indices: wgpu::Buffer,
     index_count: u32,
     outline: wgpu::Buffer,
@@ -50,7 +79,14 @@ impl GpuMesh {
                 usage,
             })
         };
+        let vertices = mesh.vertices.iter();
+        let grains: Vec<_> = vertices.map(|vertex| Grain::of(mesh, vertex)).collect();
         Self {
+            grains: buffer(
+                "mesh grains",
+                bytemuck::cast_slice(&grains),
+                wgpu::BufferUsages::VERTEX,
+            ),
             vertices: buffer(
                 "mesh vertices",
                 bytemuck::cast_slice(&mesh.vertices),
@@ -76,6 +112,7 @@ impl GpuMesh {
     /// Draws the triangles, given the place of the body's look among all the others.
     fn draw_faces(&self, pass: &mut wgpu::RenderPass<'_>, look: u32) {
         pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.set_vertex_buffer(2, self.grains.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
         pass.draw_indexed(0..self.index_count, 0, look..look + 1);
     }
@@ -99,6 +136,23 @@ impl View {
             projection: camera.view_projection(viewport),
             pixel: (2.0 / viewport).as_vec2(),
             outline_lift: (guides::lift(camera) * OUTLINE_LIFT) as f32,
+            padding: 0.0,
+        }
+    }
+
+    /// One straight down on something thin around the origin, which is this many millimetres across.
+    pub fn from_above(across: f64) -> Self {
+        let scale = (2.0 / across) as f32;
+        let thinness = 0.1;
+        Self {
+            projection: Mat4::from_cols(
+                Vec4::X * scale,
+                Vec4::Y * scale,
+                Vec4::Z * thinness,
+                Vec4::new(0.0, 0.0, 0.5, 1.0),
+            ),
+            pixel: Vec2::ZERO,
+            outline_lift: 0.0,
             padding: 0.0,
         }
     }
@@ -209,7 +263,11 @@ impl SceneRenderer {
             layout: &layout,
             color_format,
             shader: &shader,
-            buffers: &[Some(Vertex::LAYOUT), Some(Look::LAYOUT)],
+            buffers: &[
+                Some(Vertex::LAYOUT),
+                Some(Look::LAYOUT),
+                Some(Grain::LAYOUT),
+            ],
             primitive: wgpu::PrimitiveState {
                 cull_mode: Some(wgpu::Face::Back),
                 ..Default::default()
@@ -477,6 +535,10 @@ mod tests {
 
     use glam::{DVec3, Vec3};
 
+    use super::super::axes::Axis;
+    use super::super::finish::{Coat, Material};
+    use super::super::floor_contact::FloorContact;
+    use super::super::frame::OwnBox;
     use super::super::targets::TargetSize;
     use super::test_support::{Image, render_scene};
     use super::*;
@@ -733,6 +795,77 @@ mod tests {
         let strength = |image: &Image| image.contrast(image.at(front));
         assert!(strength(&preview) > 40);
         assert!(strength(&preview) < strength(&solid) - 20);
+    }
+
+    /// A board with its grain along X, as seen straight from above.
+    fn board_from_above(material: Material, distance: f64) -> Image {
+        let size = Vec3::new(1000.0, 1000.0, 20.0);
+        let mut mesh = Mesh::default();
+        mesh.push_box(-size / 2.0, size / 2.0, Vec3::splat(0.4));
+        let contact = FloorContact::of(&mesh).expect("not empty");
+        let own = OwnBox::of(&mesh, &contact);
+        let mesh = mesh.coated(Coat::new(material, Axis::X, &own), &own);
+        let eye = DVec3::new(0.0, -distance * 0.001, distance);
+        let camera = Camera::looking_at(DVec3::ZERO, eye);
+        render_scene(&camera, VIEWPORT, &[mesh], &[], None, &Guides::default())
+    }
+
+    /// How different pixels beside each other are on the whole, going across and going down.
+    fn roughness(image: &Image) -> [f64; 2] {
+        [[1, 0], [0, 1]].map(|[x, y]| {
+            let pixels = (200..300).flat_map(|at| (110..210).map(move |down| (at, down)));
+            let steps = pixels.map(|(at, down)| {
+                let [here, next] = [image.rgb(at, down), image.rgb(at + x, down + y)];
+                f64::from((here[0] - next[0]).abs())
+            });
+            steps.sum::<f64>() / 10_000.0
+        })
+    }
+
+    #[test]
+    fn grain_runs_along_a_board_and_is_not_drawn_too_fine_to_see() {
+        for wood in Material::WOODS {
+            let [along, across] = roughness(&board_from_above(wood, 100.0));
+            assert!(
+                across > 3.0 * along && across > 0.8,
+                "{wood:?} {along} {across}"
+            );
+            let far = roughness(&board_from_above(wood, 3000.0));
+            assert!(far.iter().all(|rough| *rough < 1.5), "{wood:?} {far:?}");
+        }
+        let plain = roughness(&board_from_above(Material::Plain, 100.0));
+        assert_eq!(plain, [0.0; 2]);
+    }
+
+    #[test]
+    fn woods_look_like_themselves_and_turn_orange_like_anything_else() {
+        let average = |wood| {
+            let image = board_from_above(wood, 400.0);
+            let pixels = (180..330).flat_map(|x| (90..230).map(move |y| (x, y)));
+            let sum = pixels.fold([0; 3], |sum, (x, y)| {
+                let pixel = image.rgb(x, y);
+                [0, 1, 2].map(|part| sum[part] + pixel[part])
+            });
+            sum.map(|part| part / (150 * 140))
+        };
+        let [pine, oak, beech, walnut] = Material::WOODS.map(average);
+        for [r, g, b] in [pine, oak, beech, walnut] {
+            assert!(r > g + 8 && g > b + 5, "{r} {g} {b} is no brown");
+        }
+        assert!(
+            pine[0] > oak[0] + 25 && beech[0] > oak[0] + 25,
+            "{pine:?} {beech:?}"
+        );
+        assert!(oak[0] > walnut[0] + 40, "{oak:?} {walnut:?}");
+        let camera = front_right(70.0);
+        let own = OwnBox::of(&block(), &FloorContact::of(&block()).expect("not empty"));
+        let oak = block().coated(Coat::new(Material::Oak, Axis::X, &own), &own);
+        let whole = [(0, Part::Whole)];
+        let guides = Guides::default();
+        let bodies = slice::from_ref(&oak);
+        let image = render_scene(&camera, VIEWPORT, bodies, &whole, None, &guides);
+        let front = image.at(pixel_at(&camera, [10.0, 0.0, 10.0]));
+        assert!(is_orange(front), "{front:?}");
     }
 
     #[test]

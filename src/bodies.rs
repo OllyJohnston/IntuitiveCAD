@@ -72,6 +72,11 @@ impl<G> Bodies<G> {
         self.settled[index].as_ref().map(|settled| &settled.mesh)
     }
 
+    /// A body as the kernel last said it was.
+    pub fn as_made(&self, index: usize) -> &Mesh {
+        self.settled(index).unwrap_or(&self.meshes[index])
+    }
+
     pub fn id(&self, index: usize) -> Option<BodyId> {
         self.ids.get(index).copied()
     }

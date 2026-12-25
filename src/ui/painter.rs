@@ -14,6 +14,12 @@ impl EguiPainter {
         }
     }
 
+    /// Takes in a picture for panels to show.
+    pub fn register(&mut self, device: &wgpu::Device, view: &wgpu::TextureView) -> egui::TextureId {
+        let filter = wgpu::FilterMode::Linear;
+        self.renderer.register_native_texture(device, view, filter)
+    }
+
     pub fn paint(
         &mut self,
         gpu: &Gpu,
