@@ -8,15 +8,17 @@ use egui::{
 use super::swatches::Swatches;
 use crate::viewport::finish::Material;
 
-const PICTURE: f32 = 58.0;
-const GAP: f32 = 12.0;
+const PICTURE: f32 = 48.0;
+const GAP: f32 = 10.0;
+/// How many pictures go side by side.
+const COLUMNS: usize = 6;
 /// Between the panel and what it is about.
 const DISTANCE: f32 = 24.0;
 /// Below each picture, for its name.
 const NAME_HEIGHT: f32 = 20.0;
 const PADDING: f32 = 8.0;
 const NAME_SIZE: f32 = 12.0;
-const WIDTH: f32 = 4.0 * PICTURE + 3.0 * GAP;
+const WIDTH: f32 = width_of(COLUMNS);
 
 /// With its padding and frame.
 const FULL_WIDTH: f32 = WIDTH + 2.0 * PADDING + 16.0;
@@ -28,6 +30,10 @@ const EDGE: Color32 = Color32::from_rgb(70, 74, 86);
 const POINTED_AT: Color32 = Color32::from_rgb(200, 204, 214);
 /// The same as what is selected in the view.
 const CHOSEN: Color32 = Color32::from_rgb(255, 170, 70);
+
+const fn width_of(pictures: usize) -> f32 {
+    pictures as f32 * (PICTURE + GAP) - GAP
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Choice {
@@ -123,21 +129,29 @@ fn rows(ui: &mut Ui, subject: &Subject, swatches: &Swatches) -> Shown {
             shown.chosen = Some(Choice::Material(material));
         }
     };
-    let heading = |ui: &mut Ui, words: &str| {
-        ui.label(RichText::new(words).size(NAME_SIZE).color(FAINT));
+    let mut group = |ui: &mut Ui, heading: &str, materials: &[Material]| {
+        ui.vertical(|ui| {
+            ui.set_width(width_of(materials.len()));
+            let heading = RichText::new(heading).size(NAME_SIZE).color(FAINT);
+            ui.add(egui::Label::new(heading).extend());
+            ui.horizontal(|ui| {
+                for &material in materials {
+                    offer(ui, material);
+                }
+            });
+        });
     };
-    heading(ui, "Woods");
-    ui.horizontal(|ui| {
-        for wood in Material::WOODS {
-            offer(ui, wood);
-        }
-    });
-    heading(ui, "No material");
     let turn = ui.horizontal(|ui| {
-        offer(ui, Material::Plain);
-        let turn = Button::new("Turn the grain").min_size(Vec2::new(140.0, 28.0));
+        group(ui, "Woods", &Material::WOODS);
+        let beside = Vec2::new(width_of(COLUMNS - Material::WOODS.len()), 28.0);
+        let turn = Button::new("Turn the grain").min_size(beside);
         ui.add_enabled(subject.material.is_some_and(Material::has_grain), turn)
     });
+    ui.horizontal(|ui| {
+        group(ui, "Metals", &Material::METALS);
+        group(ui, "No material", &[Material::Plain]);
+    });
+    group(ui, "Plastics", &Material::PLASTICS);
     let why_not = if subject.material.is_none() {
         "Its parts are made of different things."
     } else {
@@ -173,7 +187,13 @@ fn swatch(ui: &mut Ui, material: Material, is_chosen: bool, swatches: &Swatches)
     painter.rect_stroke(picture, 0.0, edge, StrokeKind::Outside);
     let below = pos2(picture.center().x, picture.bottom() + 5.0);
     let font = FontId::proportional(NAME_SIZE);
-    painter.text(below, Align2::CENTER_TOP, material.name(), font, PLAIN);
+    painter.text(
+        below,
+        Align2::CENTER_TOP,
+        material.short_name(),
+        font,
+        PLAIN,
+    );
     response
 }
 
@@ -233,8 +253,8 @@ mod tests {
     fn pointing_at_a_picture_tries_it_and_clicking_chooses_it() {
         let mut rig = Rig::opened_at(AT, Some(Material::Plain));
         assert!(rig.screen.shows("Material for box 1"));
-        for material in [Material::Oak, Material::Walnut, Material::Plain] {
-            let at = rig.picture(material.name());
+        for material in Material::all() {
+            let at = rig.picture(material.short_name());
             rig.with(|screen, ui| screen.hover(at, ui));
             assert_eq!(rig.last.pointed_at, Some(material));
             assert_eq!(rig.chosen, [], "nothing is chosen yet");
@@ -246,6 +266,7 @@ mod tests {
         assert_eq!(rig.chosen, [Choice::Material(Material::Pine)]);
         // It stays, for the grain to be turned.
         assert!(rig.screen.shows("Woods"));
+        assert_eq!(Material::RedPlastic.short_name(), "Red");
     }
 
     #[test]
@@ -282,6 +303,8 @@ mod tests {
         for (material, can_turn) in [
             (Some(Material::Beech), true),
             (Some(Material::Plain), false),
+            (Some(Material::Steel), false),
+            (Some(Material::RedPlastic), false),
             (None, false),
         ] {
             let mut rig = Rig::opened_at(AT, material);
@@ -307,7 +330,9 @@ mod tests {
             rig.settle();
             let panel = rig.screen.area(MaterialPanel::id());
             assert_eq!(!panel.intersects(object), is_clear, "{object}: {panel}");
-            assert_eq!(panel.left() == at.x, !is_clear, "{object}: {panel}");
+            // Otherwise it starts where the pointer is, to whichever side of that has room.
+            let is_at_pointer = [panel.left(), panel.right()].contains(&at.x);
+            assert_eq!(is_at_pointer, !is_clear, "{object}: {panel}");
         }
     }
 
@@ -318,9 +343,20 @@ mod tests {
             rig.subject.name = "a very long name for something so small as this".into();
             rig.settle();
             let window = Rect::from_min_size(Pos2::ZERO, rig.screen.size);
-            for name in ["Woods", "Walnut", "Plain", "Turn the grain"] {
-                let space = rig.screen.space_of(name, 0);
-                assert!(window.contains_rect(space), "{name} at {at}: {space}");
+            let names = Material::all().map(Material::short_name);
+            let others = [
+                "Woods",
+                "Metals",
+                "No material",
+                "Plastics",
+                "Turn the grain",
+            ];
+            let spaces = names.chain(others).map(|name| rig.screen.space_of(name, 0));
+            let spaces: Vec<_> = spaces.collect();
+            for (index, space) in spaces.iter().enumerate() {
+                assert!(window.contains_rect(*space), "{index} at {at}: {space}");
+                let is_clear = |other: &Rect| !other.intersects(*space);
+                assert!(spaces[index + 1..].iter().all(is_clear), "{index}: {space}");
             }
         }
     }

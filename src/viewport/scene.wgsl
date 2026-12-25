@@ -1,5 +1,11 @@
 struct Scene {
     view_projection: mat4x4<f32>,
+    pixel: vec2<f32>,
+    lift: f32,
+    padding: f32,
+    /// Where it is all seen from, times the last part, which is nothing for somewhere endlessly far
+    /// away.
+    viewpoint: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> scene: Scene;
@@ -13,10 +19,13 @@ struct VertexInput {
     /// everything, and how solid the body looks.
     @location(4) lit_face: u32,
     @location(5) tint_and_opacity: vec2<f32>,
-    /// Where in the tree this comes from, in millimetres, with X along the grain.
-    @location(6) in_tree: vec3<f32>,
-    /// Which wood it is, counting from one, or nothing for a plain colour.
-    @location(7) wood: u32,
+    /// Where in the material this is, in millimetres, with X along the grain or the way it is
+    /// brushed.
+    @location(6) at: vec3<f32>,
+    /// Its place in `Material::all`, which is nothing for a plain colour.
+    @location(7) material: u32,
+    /// Which way that X goes.
+    @location(8) along: vec3<f32>,
 }
 
 struct VertexOutput {
@@ -24,8 +33,11 @@ struct VertexOutput {
     @location(0) normal: vec3<f32>,
     @location(1) color: vec3<f32>,
     @location(2) tint_and_opacity: vec2<f32>,
-    @location(3) in_tree: vec3<f32>,
-    @location(4) @interpolate(flat) wood: u32,
+    @location(3) at: vec3<f32>,
+    @location(4) @interpolate(flat) material: u32,
+    @location(5) @interpolate(flat) along: vec3<f32>,
+    /// Not of unit length.
+    @location(6) to_viewer: vec3<f32>,
 }
 
 /// What is selected turns this colour, as `guides.rs` has it too.
@@ -39,8 +51,10 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.color = in.color;
     let tint = select(in.tint_and_opacity.x, 1.0, in.face == in.lit_face);
     out.tint_and_opacity = vec2<f32>(tint, in.tint_and_opacity.y);
-    out.in_tree = in.in_tree;
-    out.wood = in.wood;
+    out.at = in.at;
+    out.material = in.material;
+    out.along = in.along;
+    out.to_viewer = scene.viewpoint.xyz - scene.viewpoint.w * in.position;
     return out;
 }
 
@@ -148,26 +162,119 @@ fn wood_color(wood: Wood, at: vec3<f32>, pixel: vec3<f32>, end: f32) -> vec3<f32
     return pow(color * (1.0 - 0.65 * wood.pores * pore_shown), vec3<f32>(2.2));
 }
 
+/// What each sends back of every colour of light, in the order of `Material::METALS`, which come after the woods.
+const METALS = array<vec3<f32>, 4>(
+    vec3<f32>(0.29, 0.33, 0.39),
+    vec3<f32>(0.74, 0.76, 0.79),
+    vec3<f32>(0.80, 0.56, 0.20),
+    vec3<f32>(0.78, 0.36, 0.20),
+);
+
+/// In the order of `Material::PLASTICS`, which come after the metals.
+const PLASTICS = array<vec3<f32>, 6>(
+    vec3<f32>(0.72, 0.72, 0.70),
+    vec3<f32>(0.022, 0.023, 0.025),
+    vec3<f32>(0.52, 0.022, 0.020),
+    vec3<f32>(0.022, 0.110, 0.47),
+    vec3<f32>(0.78, 0.47, 0.018),
+    vec3<f32>(0.020, 0.27, 0.070),
+);
+const FIRST_METAL: u32 = 5u;
+const FIRST_PLASTIC: u32 = 9u;
+
+/// How bright the room is that shines back from things, looking that way. It has a pale ceiling and
+/// a dim floor, with walls in soft bands, for even a flat face to show how it is turned.
+fn room(way: vec3<f32>) -> f32 {
+    let height = smoothstep(-0.8, 0.9, way.z);
+    let bands = sin(6.5 * way.x + 3.0 * way.z) * sin(5.5 * way.y - 3.0 * way.z + 0.7);
+    return 0.42 + 0.38 * height + 0.42 * bands;
+}
+
+/// How much of a wide lamp is to be seen that way. There is one above each corner of the room, and
+/// the floor shines a little of them back.
+fn lamps(way: vec3<f32>) -> f32 {
+    let level = max(dot(way.xy, way.xy), 0.001);
+    let towards_corner = smoothstep(0.55, 1.0, 2.0 * abs(way.x * way.y) / level);
+    let height = smoothstep(0.15, 0.5, abs(way.z)) * (1.0 - smoothstep(0.6, 0.95, abs(way.z)));
+    return towards_corner * height * select(0.45, 1.0, way.z > 0.0);
+}
+
+/// The colour of brushed metal, however the light falls. `at` has its X the way that it is brushed.
+fn metal_color(
+    metal: vec3<f32>,
+    at: vec3<f32>,
+    across: f32,
+    normal: vec3<f32>,
+    along: vec3<f32>,
+    to_viewer: vec3<f32>,
+) -> vec3<f32> {
+    let sideways = cross(normal, along);
+    let side = sideways / max(length(sideways), 0.001);
+    // Much finer and straighter than the streaks in wood, which it would look like otherwise.
+    let straight = at * vec3<f32>(0.25, 1.0, 1.0);
+    let scratches = 0.06 * streaks(straight, 0.4, across)
+        + 0.22 * streaks(straight, 1.2, across)
+        + 0.35 * streaks(straight, 3.5, across)
+        + 0.5 * streaks(straight, 8.0, across)
+        + 0.5 * streaks(straight, 20.0, across);
+    // Every scratch is a little hollow that shines to both sides, so what is seen in the metal is
+    // smeared out that way, and each one catches the light at another moment.
+    var shine = 0.0;
+    for (var step = -2; step <= 2; step++) {
+        let tilt = 0.09 * f32(step) + 0.25 * scratches;
+        let way = reflect(-to_viewer, normalize(normal + side * tilt));
+        shine += room(way) + 0.5 * lamps(way);
+    }
+    // Metal shows light and dark much more strongly than anything else does.
+    let contrast = pow(max(shine / 5.0, 0.0), 1.6);
+    return metal * (0.16 + 1.05 * contrast) * (1.0 + 0.9 * scratches);
+}
+
+/// How much smooth plastic shines on top of its own colour.
+fn gloss(normal: vec3<f32>, to_viewer: vec3<f32>) -> f32 {
+    let seen_flat = 1.0 - saturate(dot(normal, to_viewer));
+    let share = 0.04 + 0.5 * pow(seen_flat, 5.0);
+    let way = reflect(-to_viewer, normal);
+    return share * (0.5 * room(way) + 2.2 * lamps(way));
+}
+
 const LIGHT_DIRECTION: vec3<f32> = vec3<f32>(0.45, -0.60, 0.66);
 const AMBIENT: f32 = 0.25;
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Half-Lambert keeps faces turned away from the light readable.
-    let facing = dot(normalize(in.normal), normalize(LIGHT_DIRECTION)) * 0.5 + 0.5;
-    let light = AMBIENT + (1.0 - AMBIENT) * facing * facing;
+    let normal = normalize(in.normal);
+    let facing = dot(normal, normalize(LIGHT_DIRECTION)) * 0.5 + 0.5;
+    var light = AMBIENT + (1.0 - AMBIENT) * facing * facing;
     // This has to be asked for every pixel, even those that make no use of it.
-    let steps = array<vec3<f32>, 2>(dpdx(in.in_tree), dpdy(in.in_tree));
+    let steps = array<vec3<f32>, 2>(dpdx(in.at), dpdy(in.at));
     let pixel = max(abs(steps[0]), abs(steps[1]));
     let facing_out = cross(steps[0], steps[1]);
-    let end = abs(facing_out.x) / max(length(facing_out), 1e-12);
+    let to_viewer = normalize(in.to_viewer);
     var color = in.color;
+    var shine = 0.0;
     var tint = in.tint_and_opacity.x;
-    if in.wood > 0u {
-        color = wood_color(WOODS[in.wood - 1u], in.in_tree, pixel, end * end);
-        // More would hide the wood, and its edges are lit up as well.
-        tint *= tint * tint * 0.45;
+    if in.material >= FIRST_PLASTIC {
+        color = PLASTICS[in.material - FIRST_PLASTIC];
+        shine = gloss(normal, to_viewer);
+    } else if in.material >= FIRST_METAL {
+        let metal = METALS[in.material - FIRST_METAL];
+        let across = max(pixel.y, pixel.z);
+        color = metal_color(metal, in.at, across, normal, in.along, to_viewer);
+        // What shines back matters more than what falls on it.
+        light = mix(light, 1.0, 0.55);
+    } else if in.material > 0u {
+        let end = abs(facing_out.x) / max(length(facing_out), 1e-12);
+        color = wood_color(WOODS[in.material - 1u], in.at, pixel, end * end);
     }
-    let tinted = mix(color, ACCENT, tint);
-    return vec4<f32>(tinted * light, in.tint_and_opacity.y);
+    if in.material > 0u {
+        // More would hide what it is made of, and its edges are lit up as well.
+        tint *= tint * tint * 0.6;
+    }
+    // Something black would turn brown as a whole. A single face has to stand out all the same.
+    let brightest = max(color.r, max(color.g, color.b));
+    let accent = ACCENT * select(saturate(4.0 * brightest), 1.0, in.tint_and_opacity.x > 0.9);
+    let tinted = mix(color, accent, tint);
+    return vec4<f32>(tinted * light + shine, in.tint_and_opacity.y);
 }

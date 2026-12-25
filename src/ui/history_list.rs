@@ -416,6 +416,8 @@ mod tests {
     fn a_material_says_which_way_the_grain_goes_if_it_has_any() {
         for (material, expected) in [
             (Material::Oak, ["Make box 1 oak", "Grain along Z"]),
+            (Material::Steel, ["Make box 1 steel", ""]),
+            (Material::WhitePlastic, ["Make box 1 white plastic", ""]),
             (Material::Plain, ["Make box 1 plain", ""]),
         ] {
             let coat = Coat {

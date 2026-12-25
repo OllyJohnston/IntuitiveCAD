@@ -1,9 +1,12 @@
 //! Draws shaded solids into a multisampled target and resolves them to the window.
 
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
-use glam::{DVec2, Mat4, Vec2, Vec3, Vec4};
+use glam::{DVec2, DVec3, Mat4, Vec2, Vec3, Vec4};
 use wgpu::util::DeviceExt;
 
+use super::axes::Axis;
 use super::camera::Camera;
 use super::guide_renderer::GuideRenderer;
 use super::guides::{self, Guides};
@@ -36,13 +39,16 @@ const PREVIEW_OPACITY: f32 = 0.45;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct Grain {
-    in_tree: Vec3,
-    wood: u32,
+    /// Where in the material it is, with X along the grain of that or the way it is brushed.
+    at: Vec3,
+    material: u32,
+    /// Which way that X goes.
+    along: Vec3,
 }
 
 impl Grain {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![6 => Float32x3, 7 => Uint32];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+        wgpu::vertex_attr_array![6 => Float32x3, 7 => Uint32, 8 => Float32x3];
 
     const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Self>() as wgpu::BufferAddress,
@@ -50,12 +56,28 @@ impl Grain {
         attributes: &Self::ATTRIBUTES,
     };
 
-    fn of(mesh: &Mesh, vertex: &Vertex) -> Self {
-        let finish = mesh.finishes.get(&vertex.face);
-        finish.map_or_else(Self::default, |finish| Self {
-            in_tree: finish.in_tree(vertex.position.as_dvec3()).as_vec3(),
-            wood: finish.material.number(),
-        })
+    /// One for each vertex of a mesh.
+    fn all_of(mesh: &Mesh) -> Vec<Self> {
+        let mut normals: HashMap<u32, Vec<DVec3>> = HashMap::new();
+        let made_of_something = |vertex: &&Vertex| mesh.finishes.contains_key(&vertex.face);
+        for vertex in mesh.vertices.iter().filter(made_of_something) {
+            let normals = normals.entry(vertex.face).or_default();
+            normals.push(vertex.normal.as_dvec3());
+        }
+        let on_face = |(face, normals): (u32, Vec<DVec3>)| {
+            let finish = mesh.finishes[&face];
+            (face, (finish.on_face(&normals), finish.material.number()))
+        };
+        let faces: HashMap<_, _> = normals.into_iter().map(on_face).collect();
+        let of = |vertex: &Vertex| {
+            let face = faces.get(&vertex.face);
+            face.map_or_else(Self::default, |&(frame, material)| Self {
+                at: frame.to_own(vertex.position.as_dvec3()).as_vec3(),
+                material,
+                along: frame.direction(Axis::X).as_vec3(),
+            })
+        };
+        mesh.vertices.iter().map(of).collect()
     }
 }
 
@@ -79,8 +101,7 @@ impl GpuMesh {
                 usage,
             })
         };
-        let vertices = mesh.vertices.iter();
-        let grains: Vec<_> = vertices.map(|vertex| Grain::of(mesh, vertex)).collect();
+        let grains = Grain::all_of(mesh);
         Self {
             grains: buffer(
                 "mesh grains",
@@ -128,6 +149,9 @@ pub struct View {
     outline_lift: f32,
     /// The GPU wants whole rows of four.
     padding: f32,
+    /// Where it is all seen from, times the last part, which is nothing for somewhere endlessly far
+    /// away.
+    viewpoint: Vec4,
 }
 
 impl View {
@@ -137,10 +161,14 @@ impl View {
             pixel: (2.0 / viewport).as_vec2(),
             outline_lift: (guides::lift(camera) * OUTLINE_LIFT) as f32,
             padding: 0.0,
+            viewpoint: (-camera.sight_to(DVec3::ZERO))
+                .extend(camera.perspectivity())
+                .as_vec4(),
         }
     }
 
     /// One straight down on something thin around the origin, which is this many millimetres across.
+    /// The light plays over it as it does over something near by.
     pub fn from_above(across: f64) -> Self {
         let scale = (2.0 / across) as f32;
         let thinness = 0.1;
@@ -154,6 +182,7 @@ impl View {
             pixel: Vec2::ZERO,
             outline_lift: 0.0,
             padding: 0.0,
+            viewpoint: Vec3::new(-0.45, -0.45, 1.0).extend(1.0 / across as f32),
         }
     }
 }
@@ -532,10 +561,9 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use std::slice;
+    use std::time::Duration;
 
-    use glam::{DVec3, Vec3};
-
-    use super::super::axes::Axis;
+    use super::super::camera::StandardView;
     use super::super::finish::{Coat, Material};
     use super::super::floor_contact::FloorContact;
     use super::super::frame::OwnBox;
@@ -544,6 +572,7 @@ mod tests {
     use super::*;
     use crate::gpu::Gpu;
     use crate::gpu::test_support::{read_pixels, resolve_texture};
+    use crate::shape_maker::PLAIN_COLOR;
     use crate::ui::painter::EguiPainter;
 
     const SIZE: u32 = 64;
@@ -586,6 +615,7 @@ mod tests {
             pixel: Vec2::splat(2.0 / SIZE as f32),
             outline_lift: 0.0,
             padding: 0.0,
+            viewpoint: Vec4::Z,
         };
         renderer.set_view(&gpu.queue, flat);
         renderer.draw(
@@ -799,15 +829,18 @@ mod tests {
 
     /// A board with its grain along X, as seen straight from above.
     fn board_from_above(material: Material, distance: f64) -> Image {
+        let eye = DVec3::new(0.0, -distance * 0.001, distance);
+        board_from(material, &Camera::looking_at(DVec3::ZERO, eye))
+    }
+
+    fn board_from(material: Material, camera: &Camera) -> Image {
         let size = Vec3::new(1000.0, 1000.0, 20.0);
         let mut mesh = Mesh::default();
         mesh.push_box(-size / 2.0, size / 2.0, Vec3::splat(0.4));
         let contact = FloorContact::of(&mesh).expect("not empty");
         let own = OwnBox::of(&mesh, &contact);
         let mesh = mesh.coated(Coat::new(material, Axis::X, &own), &own);
-        let eye = DVec3::new(0.0, -distance * 0.001, distance);
-        let camera = Camera::looking_at(DVec3::ZERO, eye);
-        render_scene(&camera, VIEWPORT, &[mesh], &[], None, &Guides::default())
+        render_scene(camera, VIEWPORT, &[mesh], &[], None, &Guides::default())
     }
 
     /// How different pixels beside each other are on the whole, going across and going down.
@@ -892,11 +925,181 @@ mod tests {
         assert!(oak[0] > walnut[0] + 40, "{oak:?} {walnut:?}");
     }
 
+    /// The middle of a picture, without the streaks in it.
+    fn middle_of(image: &Image) -> [i32; 3] {
+        let pixels = (180..220).flat_map(|x| (130..170).map(move |y| (x, y)));
+        let sum = pixels.fold([0; 3], |sum, (x, y)| {
+            let pixel = image.rgb(x, y);
+            [0, 1, 2].map(|part| sum[part] + pixel[part])
+        });
+        sum.map(|part| part / 1600)
+    }
+
+    /// What the middle of a board looks like from all around it.
+    fn board_from_around(material: Material) -> [[i32; 3]; 8] {
+        [0, 1, 2, 3, 4, 5, 6, 7].map(|step| {
+            let way = DVec2::from_angle(f64::from(step) * std::f64::consts::TAU / 8.0);
+            let eye = way.extend(0.8).normalize() * 100.0;
+            middle_of(&board_from(material, &Camera::looking_at(DVec3::ZERO, eye)))
+        })
+    }
+
     #[test]
-    fn wood_can_still_be_told_apart_once_it_is_selected() {
+    fn metal_and_plastic_shine_as_the_view_turns_and_nothing_else_does() {
+        let change = |around: [[i32; 3]; 8]| {
+            let green = around.map(|[_, green, _]| green);
+            green.iter().max().unwrap_or(&0) - green.iter().min().unwrap_or(&0)
+        };
+        for material in Material::all() {
+            let change = change(board_from_around(material));
+            let expected = if Material::METALS.contains(&material) {
+                30..=140
+            } else if Material::PLASTICS.contains(&material) {
+                4..=90
+            } else if material.has_grain() {
+                // Only from the grain being seen at a slant.
+                0..=20
+            } else {
+                0..=0
+            };
+            assert!(expected.contains(&change), "{material:?} {change}");
+        }
+    }
+
+    #[test]
+    fn everything_looks_the_same_in_a_flat_view_as_from_straight_above() {
+        let mut flat = Camera::looking_at(DVec3::ZERO, DVec3::new(0.0, -0.1, 100.0));
+        flat.show(StandardView::Top);
+        flat.advance(Duration::from_secs(2));
+        assert_eq!(flat.perspectivity(), 0.0);
+        for material in Material::all() {
+            let flat = middle_of(&board_from(material, &flat));
+            let above = middle_of(&board_from_above(material, 100.0));
+            let is_near = |(one, other): (i32, i32)| (one - other).abs() < 16;
+            assert!(
+                flat.into_iter().zip(above).all(is_near),
+                "{material:?} {flat:?} {above:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metals_and_plastics_look_like_themselves_from_all_around() {
+        let average = |material| {
+            let around = board_from_around(material);
+            assert!(
+                around.iter().flatten().all(|part| *part < 252),
+                "{material:?} is glaring: {around:?}"
+            );
+            [0, 1, 2].map(|part| around.iter().map(|pixel| pixel[part]).sum::<i32>() / 8)
+        };
+        let [steel, aluminium, brass, copper] = Material::METALS.map(average);
+        for [r, g, b] in [steel, aluminium] {
+            assert!((r - g).abs() < 10 && (b - g).abs() < 14, "{r} {g} {b}");
+        }
+        assert!(aluminium[1] > steel[1] + 20, "{steel:?} {aluminium:?}");
+        let [r, g, b] = brass;
+        assert!(r > g + 8 && g > b + 40, "{brass:?}");
+        let [r, g, b] = copper;
+        assert!(r > g + 35 && g > b + 8, "{copper:?}");
+
+        let [white, black, red, blue, yellow, green] = Material::PLASTICS.map(average);
+        assert!(white.iter().all(|part| *part > 170), "{white:?}");
+        assert!(
+            black.iter().all(|part| (30..85).contains(part)),
+            "{black:?}"
+        );
+        assert!(red[0] > red[1] + 80 && red[0] > red[2] + 80, "{red:?}");
+        assert!(blue[2] > blue[0] + 60 && blue[2] > blue[1] + 30, "{blue:?}");
+        assert!(yellow[1] > yellow[2] + 80, "{yellow:?}");
+        assert!(
+            green[1] > green[0] + 40 && green[1] > green[2] + 30,
+            "{green:?}"
+        );
+    }
+
+    #[test]
+    fn metal_is_brushed_and_plastic_is_smooth() {
+        for metal in Material::METALS {
+            let [along, across] = roughness(&board_from_above(metal, 60.0));
+            assert!(
+                across > 3.0 * along && across > 0.6,
+                "{metal:?} {along} {across}"
+            );
+            // The lines are so fine that they are gone long before the grain of wood is, which it
+            // would be taken for otherwise.
+            let [_, further] = roughness(&board_from_above(metal, 400.0));
+            assert!(further < 1.0, "{metal:?} {further}");
+            let far = roughness(&board_from_above(metal, 3000.0));
+            assert!(far.iter().all(|rough| *rough < 1.5), "{metal:?} {far:?}");
+        }
+        for plastic in Material::PLASTICS {
+            let rough = roughness(&board_from_above(plastic, 60.0));
+            assert!(rough.iter().all(|rough| *rough < 0.4), "{plastic:?}");
+        }
+    }
+
+    /// A block of some material that a view of a whole sheet is as far away from as usual.
+    fn block_on_a_sheet(material: Material, selected: &[(usize, Part)]) -> [[i32; 3]; 3] {
+        let mut block = Mesh::default();
+        block.push_box(Vec3::ZERO, Vec3::splat(80.0), PLAIN_COLOR);
+        let own = OwnBox::of(&block, &FloorContact::of(&block).expect("not empty"));
+        let block = block.coated(Coat::new(material, Axis::X, &own), &own);
+        let camera = Camera::framing(DVec3::new(-85.0, -85.0, 0.0), DVec3::new(165.0, 165.0, 0.0));
+        let guides = Guides::default();
+        let image = render_scene(&camera, VIEWPORT, &[block], selected, None, &guides);
+        [[40.0, 0.0, 40.0], [80.0, 40.0, 40.0], [40.0, 40.0, 80.0]].map(|face| {
+            let [x, y] = pixel_at(&camera, face).as_ivec2().to_array();
+            let around = (-6..6).flat_map(|down| (-6..6).map(move |at| (x + at, y + down)));
+            let sum = around.fold([0; 3], |sum, (x, y)| {
+                let pixel = image.rgb(x, y);
+                [0, 1, 2].map(|part| sum[part] + pixel[part])
+            });
+            sum.map(|part| part / 144)
+        })
+    }
+
+    fn difference(one: [i32; 3], other: [i32; 3]) -> i32 {
+        let parts = [0, 1, 2].map(|part| (one[part] - other[part]).abs());
+        parts.into_iter().max().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_selected_face_stands_out_on_every_material() {
+        for material in Material::all() {
+            let before = block_on_a_sheet(material, &[]);
+            let after = block_on_a_sheet(material, &[(0, Part::Face(3))]);
+            let change = [0, 1, 2].map(|face| difference(before[face], after[face]));
+            assert!(change[0] > 18, "{material:?} {change:?}");
+            assert_eq!(change[1..], [0, 0], "{material:?}");
+        }
+    }
+
+    #[test]
+    fn no_material_could_be_taken_for_another_from_as_far_as_usual() {
+        let all: Vec<_> = Material::all()
+            .map(|material| (material, block_on_a_sheet(material, &[])))
+            .collect();
+        for (index, (one, faces)) in all.iter().enumerate() {
+            for (other, others) in &all[index + 1..] {
+                let apart = (0..3).map(|face| difference(faces[face], others[face]));
+                let apart = apart.max().unwrap_or(0);
+                // Woods are told apart by their grain as well.
+                let enough = if one.has_grain() && other.has_grain() {
+                    10
+                } else {
+                    30
+                };
+                assert!(apart > enough, "{one:?} {other:?} {apart}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_body_is_made_of_can_still_be_told_once_it_is_selected() {
         let camera = front_right(70.0);
         let own = OwnBox::of(&block(), &FloorContact::of(&block()).expect("not empty"));
-        let front = |material, chosen: &[(usize, Part)]| {
+        let front = |material: Material, chosen: &[(usize, Part)]| {
             let body = block().coated(Coat::new(material, Axis::X, &own), &own);
             let guides = Guides::default();
             let image = render_scene(&camera, VIEWPORT, &[body], chosen, None, &guides);
@@ -910,14 +1113,14 @@ mod tests {
             sum.map(|part| part / 900)
         };
         let whole = [(0, Part::Whole)];
-        for wood in Material::WOODS {
-            let [before, after] = [front(wood, &[]), front(wood, &whole)];
+        for material in Material::all().filter(|material| *material != Material::Plain) {
+            let [before, after] = [front(material, &[]), front(material, &whole)];
             let change = [0, 1, 2].map(|part| (after[part] - before[part]).abs());
             assert!(
-                change.iter().max() < Some(&35),
-                "{wood:?} {before:?} {after:?}"
+                change.iter().max() < Some(&45),
+                "{material:?} {before:?} {after:?}"
             );
-            assert!(after[0] > before[0], "{wood:?} {before:?} {after:?}");
+            assert_ne!(after, before, "{material:?}");
         }
         assert!(is_orange(front(Material::Plain, &whole)));
     }

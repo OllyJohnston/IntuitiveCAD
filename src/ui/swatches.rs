@@ -35,8 +35,7 @@ impl Swatches {
         let size = TargetSize::new(PIXELS, PIXELS, PIXELS).expect("not empty");
         let targets = RenderTargets::new(&gpu.device, size, format.add_srgb_suffix());
         scene.set_view(&gpu.queue, View::from_above(ACROSS));
-        let all = [Material::Plain].into_iter().chain(Material::WOODS);
-        let pictures = all.map(|material| {
+        let pictures = Material::all().map(|material| {
             let picture = picture(gpu, scene, &targets, format, material);
             let view = picture.create_view(&Default::default());
             (material, painter.register(&gpu.device, &view))
@@ -114,9 +113,8 @@ mod tests {
         let size = TargetSize::new(PIXELS, PIXELS, PIXELS).expect("not empty");
         let targets = RenderTargets::new(&gpu.device, size, lit);
         scene.set_view(&gpu.queue, View::from_above(ACROSS));
-        let all = [Material::Plain].into_iter().chain(Material::WOODS);
         let mut seen = Vec::new();
-        for material in all {
+        for material in Material::all() {
             let picture = picture(gpu, &mut scene, &targets, format, material);
             let pixels = read_pixels(gpu, &picture, size);
             let last = PIXELS as usize - 1;
@@ -125,7 +123,8 @@ mod tests {
                 assert!(a.max(b).max(c) > 40, "{material:?} at {x} {y}");
             }
             let shades: std::collections::HashSet<_> = pixels.iter().collect();
-            assert_eq!(shades.len() > 20, material.has_grain(), "{material:?}");
+            let is_even = shades.len() < 6;
+            assert_eq!(is_even, material == Material::Plain, "{material:?}");
             assert!(!seen.contains(&pixels), "{material:?}");
             seen.push(pixels);
         }

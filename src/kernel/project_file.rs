@@ -12,7 +12,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever files from before could no longer be read as they are.
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
 const NEWER: &str = "It was made with a newer version of IntuitiveCAD.";
 const UNWRITABLE: &str = "Something in the project cannot be put in a file.";
@@ -187,15 +187,26 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
-        let materials = [Material::Plain].into_iter().chain(Material::WOODS);
-        let coats = materials.map(|material| KernelCommand::SetMaterial {
-            body: BODY,
-            coat: Coat {
-                material,
-                along: Axis::Y,
-                called: Axis::Z,
-            },
-        });
+        edits_with(Material::all())
+    }
+
+    /// Those of the second version, which had no materials but woods.
+    fn second_edits() -> Vec<KernelCommand> {
+        use Material::{Beech, Oak, Pine, Plain, Walnut};
+        edits_with([Plain, Pine, Oak, Beech, Walnut])
+    }
+
+    fn edits_with(materials: impl IntoIterator<Item = Material>) -> Vec<KernelCommand> {
+        let coats = materials
+            .into_iter()
+            .map(|material| KernelCommand::SetMaterial {
+                body: BODY,
+                coat: Coat {
+                    material,
+                    along: Axis::Y,
+                    called: Axis::Z,
+                },
+            });
         first_edits().into_iter().chain(coats).collect()
     }
 
@@ -359,9 +370,10 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 2] = [
+        let versions: [(&[u8], _); 3] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
-            (include_bytes!("testdata/version_2.icad"), every_edit()),
+            (include_bytes!("testdata/version_2.icad"), second_edits()),
+            (include_bytes!("testdata/version_3.icad"), every_edit()),
         ];
         for (file, edits) in versions {
             let (_folder, path) = folder();
@@ -446,7 +458,7 @@ mod tests {
         ] {
             assert_eq!(damaged.as_deref(), Some(UNREADABLE));
         }
-        let newer = changed(r#""version":2"#, r#""extra":[],"version":3"#);
+        let newer = changed(r#""version":3"#, r#""extra":[],"version":4"#);
         assert_eq!(newer.as_deref(), Some(NEWER));
     }
 }

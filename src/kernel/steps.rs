@@ -380,7 +380,7 @@ mod tests {
         for (one, other) in one.finishes.values().zip(other.finishes.values()) {
             assert_eq!(one.material, other.material, "{what}");
             for point in [DVec3::ZERO, DVec3::new(90.0, -40.0, 25.0)] {
-                let [one, other] = [one, other].map(|finish| finish.in_tree(point));
+                let [one, other] = [one, other].map(|finish| finish.on_face(&[]).to_own(point));
                 assert!(one.abs_diff_eq(other, 1e-6), "{what}: {one} {other}");
             }
         }
@@ -1136,6 +1136,19 @@ mod tests {
             assert_eq!(faces(&same), faces(&plain), "{materials:?}");
             let expected = Some((Material::Pine, Axis::Y));
             assert!(self::grains(&same).iter().all(|grain| *grain == expected));
+        }
+    }
+
+    #[test]
+    fn parts_of_one_metal_or_plastic_become_one_piece_whichever_way_they_lie() {
+        let faces = |body: &Body| body.shape.names.faces.len();
+        let plain = made(&bracket(DVec3::ZERO));
+        for material in Material::METALS.into_iter().chain(Material::PLASTICS) {
+            let body = made(&patchwork(DVec3::ZERO, [material; 2]));
+            assert_eq!(faces(&body), faces(&plain), "{material:?}");
+            let grains = grains(&body);
+            let expected = Some((material, Axis::X));
+            assert!(grains.iter().all(|grain| *grain == expected), "{grains:?}");
         }
     }
 
