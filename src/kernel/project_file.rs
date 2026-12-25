@@ -119,10 +119,25 @@ pub fn read(path: &Path) -> Outcome<(Workspace, Timeline)> {
     Ok((sheet, history))
 }
 
+/// Whether there is no such file, although the drive that it would be on is there.
+pub fn is_gone(path: &Path) -> bool {
+    let is_missing = fs::metadata(path).is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    is_missing && is_drive_there(path)
+}
+
+fn is_drive_there(path: &Path) -> bool {
+    path.ancestors().last().is_some_and(Path::exists)
+}
+
 pub fn read_copy(path: &Path) -> Outcome<Copied> {
     let file = fs::read(path).map_err(|error| {
         log::warn!(error:%; "Project file could not be opened");
-        trouble(&error, "The file is no longer there.")
+        let gone = if is_drive_there(path) {
+            "The file is no longer there."
+        } else {
+            "The drive that it is on is not connected."
+        };
+        trouble(&error, gone)
     })?;
     parse(&file)
 }

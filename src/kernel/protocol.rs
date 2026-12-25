@@ -184,11 +184,12 @@ impl Change {
 }
 
 impl KernelCommand {
-    pub fn saves_a_file(&self) -> bool {
+    /// Whether it is about a file, which has to be right even once the app is closed.
+    pub fn outlives_the_app(&self) -> bool {
         matches!(
             self,
             Self::SaveProject { .. }
-                | Self::Spare(SpareCommand::Keep { .. })
+                | Self::Spare(SpareCommand::Keep { .. } | SpareCommand::Reject)
                 | Self::ExportStep { .. }
                 | Self::ExportStl { .. }
         )
@@ -370,6 +371,10 @@ pub enum KernelResult {
         /// The first number that no body in its history has.
         next: BodyId,
     },
+    /// There is no such file any more to open a project from.
+    ProjectGone {
+        path: PathBuf,
+    },
     ProjectSaved {
         path: PathBuf,
         /// As it is in the file.
@@ -417,6 +422,7 @@ impl KernelResult {
             // Nothing about them has changed.
             Self::FitChecked { .. }
             | Self::ExportComplete { .. }
+            | Self::ProjectGone { .. }
             | Self::ProjectSaved { .. }
             | Self::Spare(_) => Vec::new(),
             Self::ProjectOpened { bodies, .. } => {

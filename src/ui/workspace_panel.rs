@@ -557,7 +557,7 @@ mod tests {
             rig.screen.settle(&mut |ctx| {
                 rig.panel.show(ctx, &mut rig.workspace, &rig.bodies);
                 let (mut tools, past) = (toolbar::Tools::default(), Past::default());
-                toolbar::show(ctx, &mut tools, &past, WorkPlane::XY, unit);
+                toolbar::show(ctx, &mut tools, &past, &[], WorkPlane::XY, unit);
                 compass::show(ctx, status, &mut rig.workspace.grid);
             });
             let ids = [

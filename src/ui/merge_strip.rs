@@ -132,7 +132,7 @@ mod tests {
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
                 let (mut tools, past) = (Tools::default(), Past::default());
-                let bar = toolbar::show(ctx, &mut tools, &past, WorkPlane::XY, self.unit).rect;
+                let bar = toolbar::show(ctx, &mut tools, &past, &[], WorkPlane::XY, self.unit).rect;
                 let (strip, merge) = show(ctx, bar, 2, &self.verdict, &self.joins, self.unit);
                 self.merges += usize::from(merge);
                 self.places = [bar, strip];

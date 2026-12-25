@@ -14,6 +14,7 @@ mod mitring;
 mod mover;
 mod pivot;
 mod project;
+mod recent;
 mod redraw;
 #[cfg(test)]
 mod sample_scene;
@@ -35,6 +36,7 @@ use winit::event_loop::EventLoop;
 use crate::app::{App, AppEvent};
 use crate::gpu::InitError;
 use crate::kernel::worker::Kernel;
+use crate::recent::Recent;
 
 const DEFAULT_LOG_FILTER: &str = "warn,IntuitiveCAD=info";
 
@@ -58,19 +60,22 @@ fn run(started: Instant, show_stats: bool) -> Result<(), InitError> {
     let event_loop = EventLoop::with_user_event().build()?;
     let waker = event_loop.create_proxy();
     let app_waker = waker.clone();
-    let kernel = Kernel::start(spares_folder(), move || {
+    let folder = own_folder();
+    let own = |name| folder.as_ref().map(|folder| folder.join(name));
+    let kernel = Kernel::start(own("Recovery"), move || {
         // This only fails once the app has closed, when there is nothing left to show.
         let _ = waker.send_event(AppEvent::KernelReady);
     })?;
-    let mut app = App::new(started, show_stats, kernel, app_waker);
+    let recent = Recent::new(own("Recent.json"), env::home_dir());
+    let mut app = App::new(started, show_stats, kernel, recent, app_waker);
     event_loop.run_app(&mut app)?;
     app.into_failure().map_or(Ok(()), Err)
 }
 
-/// Where to put spare copies of projects: with whatever else Windows keeps for this user alone.
-fn spares_folder() -> Option<PathBuf> {
+/// Where to put what the app keeps for itself: with whatever else Windows has for this user alone.
+fn own_folder() -> Option<PathBuf> {
     let own = env::var_os("LOCALAPPDATA").filter(|folder| !folder.is_empty())?;
-    Some(PathBuf::from(own).join("IntuitiveCAD").join("Recovery"))
+    Some(PathBuf::from(own).join("IntuitiveCAD"))
 }
 
 /// A windowed program has no console, so a fatal error needs its own dialog.

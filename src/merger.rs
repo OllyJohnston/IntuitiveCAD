@@ -77,6 +77,7 @@ impl Merger {
             | KernelResult::FitChecked { .. }
             | KernelResult::ExportComplete { .. }
             | KernelResult::ProjectOpened { .. }
+            | KernelResult::ProjectGone { .. }
             | KernelResult::ProjectSaved { .. }
             | KernelResult::Spare(_) => {}
         }

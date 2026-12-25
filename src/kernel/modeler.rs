@@ -101,6 +101,9 @@ impl Modeler {
             KernelCommand::NewProject => {
                 Ok(self.replace(None, true, Workspace::default(), Timeline::default()))
             }
+            KernelCommand::OpenProject { path } if project_file::is_gone(&path) => {
+                Ok(KernelResult::ProjectGone { path })
+            }
             KernelCommand::OpenProject { path } => {
                 let (sheet, timeline) = project_file::read(&path)?;
                 Ok(self.replace(Some(path), true, sheet, timeline))
@@ -1284,6 +1287,31 @@ mod tests {
             updated(second.execute(block())).0 == BLOCK,
             "numbers are free again"
         );
+    }
+
+    #[test]
+    fn a_file_that_is_gone_is_told_apart_from_a_drive_that_is_not_connected() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let mut modeler = Modeler::default();
+        let mut open = |path: PathBuf| modeler.execute(KernelCommand::OpenProject { path });
+        for path in [
+            folder.path().join("Bench.icad"),
+            folder.path().join("nowhere").join("Bench.icad"),
+        ] {
+            let result = open(path.clone());
+            assert!(matches!(result, KernelResult::ProjectGone { path: own } if own == path));
+        }
+        let mut letters = ('A'..='Z').map(|letter| PathBuf::from(format!("{letter}:/")));
+        let unused = letters
+            .find(|drive| !drive.exists())
+            .expect("a free letter");
+        let result = open(unused.join("Bench.icad"));
+        assert!(matches!(
+            result,
+            KernelResult::KernelError { message, .. } if message.contains("not connected")
+        ));
+        // Something there that is no file is another matter too.
+        assert_refused(open(folder.path().to_owned()));
     }
 
     #[test]

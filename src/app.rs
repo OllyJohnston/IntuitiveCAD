@@ -27,6 +27,7 @@ use crate::mitring::Mitring;
 use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover};
 use crate::pivot::Pivot;
 use crate::project::{Errand, Now, Project, Reply, Wish};
+use crate::recent::Recent;
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
@@ -112,6 +113,7 @@ pub struct App {
     show_stats: bool,
     /// Handed over to the session once there is one.
     kernel: Option<Kernel>,
+    recent: Recent,
     waker: EventLoopProxy<AppEvent>,
     session: Option<Session>,
     failure: Option<InitError>,
@@ -122,12 +124,14 @@ impl App {
         started: Instant,
         show_stats: bool,
         kernel: Kernel,
+        recent: Recent,
         waker: EventLoopProxy<AppEvent>,
     ) -> Self {
         Self {
             started,
             show_stats,
             kernel: Some(kernel),
+            recent,
             waker,
             session: None,
             failure: None,
@@ -165,7 +169,15 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         };
         let waker = self.waker.clone();
-        match Session::start(event_loop, self.started, self.show_stats, kernel, waker) {
+        let recent = mem::take(&mut self.recent);
+        match Session::start(
+            event_loop,
+            self.started,
+            self.show_stats,
+            kernel,
+            recent,
+            waker,
+        ) {
             Ok(session) => {
                 session.window.request_redraw();
                 self.session = Some(session);
@@ -213,6 +225,10 @@ impl ApplicationHandler<AppEvent> for App {
             return;
         };
         session.handle_input(&event);
+        if event == WindowEvent::Focused(true) {
+            // Another window may have opened or saved something meanwhile.
+            session.recent.refresh();
+        }
         match event {
             WindowEvent::CloseRequested => session.close(),
             WindowEvent::Resized(_) => session.window.request_redraw(),
@@ -286,6 +302,7 @@ struct Session {
     kernel: Kernel,
     waker: EventLoopProxy<AppEvent>,
     project: Project,
+    recent: Recent,
     /// What the window is called.
     title: String,
     /// Something for the whole project that waits until nothing is being typed or dragged.
@@ -338,6 +355,7 @@ impl Session {
         started: Instant,
         show_stats: bool,
         kernel: Kernel,
+        recent: Recent,
         waker: EventLoopProxy<AppEvent>,
     ) -> Result<Self, InitError> {
         let window = Arc::new(
@@ -370,6 +388,7 @@ impl Session {
             kernel,
             waker,
             project: Project::default(),
+            recent,
             title: String::new(),
             wish: None,
             is_over: false,
@@ -424,6 +443,16 @@ impl Session {
                 KernelResult::ProjectOpened { sheet, next, .. } => Some((*sheet, *next)),
                 _ => None,
             };
+            match &result {
+                KernelResult::ProjectSaved { path, .. }
+                | KernelResult::ProjectOpened {
+                    path: Some(path),
+                    is_saved: true,
+                    ..
+                } => self.recent.add(path),
+                KernelResult::ProjectGone { path } => self.recent.forget(path),
+                _ => {}
+            }
             if let Some((sheet, next)) = opened {
                 self.start_over(sheet, next);
             }
@@ -992,7 +1021,9 @@ impl Session {
         let mut chosen = None;
         let mut is_mitre_done = false;
         let (mut wish, mut reply) = (None, None);
+        let mut clears_recent = false;
         let notice = self.project.notice();
+        let recent = self.recent.others(self.project.path());
         let is_carrying = self.navigator.is_carrying();
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
@@ -1033,9 +1064,10 @@ impl Session {
             self.panel
                 .show(ctx, &mut self.workspace, self.bodies.contacts());
             let unit = self.workspace.unit;
-            let bar = toolbar::show(ctx, &mut self.tools, &self.past, followed, unit);
+            let bar = toolbar::show(ctx, &mut self.tools, &self.past, &recent, followed, unit);
             asked = bar.asked;
             wish = bar.wish;
+            clears_recent = bar.clears_recent;
             let bar = bar.rect;
             let is_measuring = self.panel.show_stats;
             let stats = is_measuring.then(|| stats_readout::show(ctx, summary));
@@ -1454,6 +1486,9 @@ impl Session {
         }
         if let Some(reply) = reply {
             self.reply(reply);
+        }
+        if clears_recent {
+            self.recent.clear();
         }
         if let Some(wish) = wish.or(self.wish.take()) {
             self.grant(wish);

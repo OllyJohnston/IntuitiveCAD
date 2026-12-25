@@ -19,6 +19,7 @@ mod mitre_strip;
 pub mod move_arrows;
 pub mod move_strip;
 pub mod notices;
+mod open_list;
 pub mod painter;
 pub mod point_dots;
 pub mod shape_strip;
@@ -185,7 +186,14 @@ mod tests {
 
     fn show_tools(ctx: &egui::Context, tools: &mut Tools) {
         let past = Past::default();
-        toolbar::show(ctx, tools, &past, WorkPlane::XY, LengthUnit::Millimetre);
+        toolbar::show(
+            ctx,
+            tools,
+            &past,
+            &[],
+            WorkPlane::XY,
+            LengthUnit::Millimetre,
+        );
     }
 
     /// On the toolbar's button for staying above the floor.
@@ -309,7 +317,7 @@ mod tests {
             workspace.unit = unit;
             workspace.grid = Grid::Preset(2);
             screen.settle(&mut |ctx| {
-                toolbar::show(ctx, &mut tools, &Past::default(), WorkPlane::XY, unit);
+                toolbar::show(ctx, &mut tools, &Past::default(), &[], WorkPlane::XY, unit);
                 let sheet = Sheet {
                     workspace,
                     plane: WorkPlane::XY,

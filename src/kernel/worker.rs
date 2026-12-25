@@ -129,10 +129,13 @@ fn still_wanted(mut commands: Vec<KernelCommand>) -> Vec<KernelCommand> {
     let discard = commands.pop_if(|last| *last == KernelCommand::Spare(SpareCommand::Discard));
     if discard.is_some() {
         // It would only be deleted again.
-        commands.retain(|command| !matches!(command, KernelCommand::Spare(_)));
+        let is_a_copy = |command: &KernelCommand| {
+            matches!(command, KernelCommand::Spare(SpareCommand::Keep { .. }))
+        };
+        commands.retain(|command| !is_a_copy(command));
     }
-    let last_file = commands.iter().rposition(KernelCommand::saves_a_file);
-    commands.truncate(last_file.map_or(0, |index| index + 1));
+    let last = commands.iter().rposition(KernelCommand::outlives_the_app);
+    commands.truncate(last.map_or(0, |index| index + 1));
     commands.extend(discard);
     commands
 }
@@ -315,6 +318,7 @@ mod tests {
             })
         };
         let discard = || KernelCommand::Spare(SpareCommand::Discard);
+        let reject = || KernelCommand::Spare(SpareCommand::Reject);
         let save = || KernelCommand::SaveProject {
             path: "part.icad".into(),
             sheet: Workspace::default(),
@@ -323,6 +327,11 @@ mod tests {
         for (commands, expected) in [
             // The app is closing because of something that went wrong.
             (vec![edit(), edit(), keep()], vec!["CreateBox", "KeepSpare"]),
+            // The user has said that one from before is to go.
+            (
+                vec![edit(), reject(), discard()],
+                vec!["RejectSpare", "DiscardSpare"],
+            ),
             // It would only be deleted again.
             (
                 vec![edit(), edit(), keep(), discard()],
