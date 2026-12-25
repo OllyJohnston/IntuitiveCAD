@@ -108,19 +108,25 @@ impl Kernel {
 /// Carries out a command, and reports a crash like any other failure.
 fn carry_out(execute: &mut impl FnMut(KernelCommand) -> Answer, command: KernelCommand) -> Answer {
     let (name, body) = (command.name(), command.body());
+    let is_trial = matches!(command, KernelCommand::Try(_));
     let started = Instant::now();
     // A command replaces a body only once all has gone well, so one that crashes leaves nothing
     // half done.
     let result = catch_unwind(AssertUnwindSafe(|| execute(command)));
     let took = started.elapsed();
     log::debug!(command = name, took:?; "Kernel command finished");
-    result.unwrap_or_else(|_| Answer {
-        result: KernelResult::KernelError {
-            body,
-            command: name,
-            message: "The shape could not be worked out.".into(),
-        },
-        past: None,
+    result.unwrap_or_else(|_| {
+        let message = "The shape could not be worked out.".into();
+        let result = if is_trial {
+            KernelResult::Tried(Err(message))
+        } else {
+            KernelResult::KernelError {
+                body,
+                command: name,
+                message,
+            }
+        };
+        Answer { result, past: None }
     })
 }
 

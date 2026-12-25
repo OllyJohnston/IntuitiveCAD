@@ -6,6 +6,7 @@ use std::slice;
 use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind};
 use glam::{DVec3, Vec3};
 
+use super::blending::Blended;
 use super::distance::smallest_gap;
 use super::protocol::{Boolean, Fit};
 use crate::viewport::axes::Axis;
@@ -35,6 +36,8 @@ pub struct Shape {
     pub frame: Frame,
     /// What each face is made of, by its number. Those that are missing are plain.
     pub finishes: BTreeMap<u32, Finish>,
+    /// What it was before any of its edges were rounded or bevelled, if some are.
+    pub blended: Option<Blended>,
 }
 
 impl Shape {
@@ -73,12 +76,13 @@ impl Shape {
             names: Names::default().carried_to(&solid, &Origins::of(&solid)),
             frame: Frame::default(),
             finishes: BTreeMap::new(),
+            blended: None,
             solid,
         }
     }
 
     /// The same body after a change to it.
-    fn becomes(&self, solid: Solid) -> Self {
+    pub(super) fn becomes(&self, solid: Solid) -> Self {
         self.becomes_with(&[], solid)
     }
 
@@ -102,6 +106,7 @@ impl Shape {
             finishes: finishes.collect(),
             names,
             frame: self.frame,
+            blended: None,
             solid,
         }
     }
@@ -140,8 +145,14 @@ impl Shape {
 
     /// Makes a body that just fits inside a box of its own look different.
     pub fn coated(&self, own: &OwnBox, coat: Coat) -> Outcome<Self> {
-        let same = self.placed(self.solid.shallow(), |finish| finish);
-        same.made_of(Finish::new(coat, own))
+        self.on_sharp(|sharp| sharp.same().made_of(Finish::new(coat, own)))
+    }
+
+    pub(super) fn same(&self) -> Self {
+        Self {
+            blended: self.blended.clone(),
+            ..self.placed(self.solid.shallow(), |finish| finish)
+        }
     }
 
     /// The same body somewhere else, for which the library uses the very same faces and edges.
@@ -151,6 +162,7 @@ impl Shape {
             names: self.names.clone(),
             frame: self.frame,
             finishes: self.finishes_after(goes),
+            blended: None,
             solid,
         }
     }
@@ -215,27 +227,27 @@ impl Shape {
     /// Gives a body that just fits inside a box of its own one new size.
     pub fn resize(&self, own: &OwnBox, size: Size, length: f64) -> Outcome<Self> {
         check_length(length)?;
-        match size {
+        self.on_sharp(|sharp| match size {
             Size::Along(axis, end) if own.mitres.is_some() => {
-                self.reseated(own, &own.with_length(axis, end, length))
+                sharp.reseated(own, &own.with_length(axis, end, length))
             }
-            Size::Along(axis, end) => self.with_side_moved(own, axis, end, length),
-            Size::Stretched(axis, end) => self.remade(&Stretch::new(own, axis, end, length)),
-            Size::Diameter(axis) => self.with_diameter(own, axis, length),
-        }
+            Size::Along(axis, end) => sharp.with_side_moved(own, axis, end, length),
+            Size::Stretched(axis, end) => sharp.remade(&Stretch::new(own, axis, end, length)),
+            Size::Diameter(axis) => sharp.with_diameter(own, axis, length),
+        })
     }
 
     /// Moves the corners of a timber from where they are in one box to where they are in another.
     pub fn reseated(&self, from: &OwnBox, to: &OwnBox) -> Outcome<Self> {
         let Some(reseat) = Reseat::new(from, to) else {
             // Square ends that stay square.
-            return Ok(self.placed(self.solid.shallow(), |finish| finish));
+            return Ok(self.same());
         };
         let is_long_enough = |along| Timber::new(to, along).shortest() >= *LENGTHS.start();
         if !to.mitres.is_none_or(|mitres| is_long_enough(mitres.along)) {
             return Err(TOO_SHORT.into());
         }
-        self.remade(&reseat)
+        self.on_sharp(|sharp| sharp.remade(&reseat))
     }
 
     fn with_side_moved(&self, own: &OwnBox, axis: Axis, end: End, length: f64) -> Outcome<Self> {
@@ -294,12 +306,13 @@ impl Shape {
         let faces = faces.map(|(new, old)| (new.id(), self.names.faces[&old.id()]));
         let edges = solid.iter_edge().zip(self.solid.iter_edge());
         let edges = edges.map(|(new, old)| (new.id(), self.names.edges[&old.id()]));
-        let names = Names {
-            next: self.names.next,
-            faces: faces.collect(),
-            edges: edges.collect(),
+        let names = self.names.on(faces.collect(), edges.collect());
+        let sharp = |blended: &Blended| {
+            let sharp = blended.sharp.scaled(bounds, about, factor)?;
+            Outcome::Ok(blended.on(sharp, factor))
         };
         Ok(Self {
+            blended: self.blended.as_ref().map(sharp).transpose()?,
             solid,
             names,
             frame: self.frame,
@@ -308,32 +321,40 @@ impl Shape {
     }
 
     /// Turns a body about a line through `pivot`, which is as seen from its middle.
-    pub fn rotated(
-        &self,
-        rotation @ Rotation {
-            axis,
-            degrees,
-            pivot,
-        }: Rotation,
-    ) -> Outcome<Self> {
+    pub fn rotated(&self, rotation @ Rotation { degrees, pivot, .. }: Rotation) -> Outcome<Self> {
         let pivot = self.solid.center() + pivot.unwrap_or(DVec3::ZERO);
         check_point(pivot)?;
         if !degrees.is_finite() {
             return Err(format!("{degrees}° is not an angle to turn by."));
         }
+        Ok(self.turned(rotation, pivot))
+    }
+
+    fn turned(&self, rotation: Rotation, pivot: DVec3) -> Self {
+        let Rotation { axis, degrees, .. } = rotation;
         let solid = self.solid.shallow();
         let solid = solid.rotate(pivot, axis.direction(), degrees.to_radians());
         let turn = rotation.matrix();
-        Ok(Self {
+        let sharp = |blended: &Blended| blended.on(blended.sharp.turned(rotation, pivot), 1.0);
+        Self {
             frame: self.frame.tipped(turn),
+            blended: self.blended.as_ref().map(sharp),
             ..self.placed(solid, |finish| finish.turned(turn, pivot))
-        })
+        }
     }
 
     pub fn moved_by(&self, by: DVec3) -> Outcome<Self> {
         check_point(by)?;
+        Ok(self.shifted(by))
+    }
+
+    fn shifted(&self, by: DVec3) -> Self {
         let solid = self.solid.shallow().translate(by);
-        Ok(self.placed(solid, |finish| finish.moved(by)))
+        let sharp = |blended: &Blended| blended.on(blended.sharp.shifted(by), 1.0);
+        Self {
+            blended: self.blended.as_ref().map(sharp),
+            ..self.placed(solid, |finish| finish.moved(by))
+        }
     }
 
     /// Another body like this one, so far away from it. The two have no face or edge in common, for
@@ -341,25 +362,17 @@ impl Shape {
     pub fn duplicate(&self, by: DVec3) -> Outcome<Self> {
         check_point(by)?;
         let solid = self.solid.clone();
+        let sharp = |blended: &Blended| {
+            let sharp = blended.sharp.duplicate(by)?;
+            Outcome::Ok(blended.on(sharp, 1.0))
+        };
         Ok(Self {
+            blended: self.blended.as_ref().map(sharp).transpose()?,
             names: self.names.handed_over(&self.solid, &solid),
             frame: self.frame,
             finishes: self.finishes_after(|finish| finish.moved(by)),
             solid: solid.translate(by),
         })
-    }
-
-    pub fn fillet(&self, edges: &[u32], radius: f64) -> Outcome<Self> {
-        check_length(radius)?;
-        if edges.is_empty() {
-            return Err("No edges were chosen.".into());
-        }
-        let edges = edges
-            .iter()
-            .map(|&edge| self.edge(edge))
-            .collect::<Outcome<Vec<_>>>()?;
-        let rounded = self.solid.fillet_edges(radius, edges).map_err(explain)?;
-        Ok(self.becomes(rounded))
     }
 
     /// Works all the tools in at once, so that it does not matter in what order they are.
@@ -405,7 +418,7 @@ impl Shape {
         })
     }
 
-    fn edge(&self, number: u32) -> Outcome<&Edge> {
+    pub(super) fn edge(&self, number: u32) -> Outcome<&Edge> {
         self.solid
             .iter_edge()
             .find(|edge| self.names.edges.get(&edge.id()) == Some(&number))
@@ -419,7 +432,10 @@ impl Shape {
 /// asking for a face that has gone fails instead of finding a different one.
 #[derive(Clone, Default)]
 pub struct Names {
-    pub next: u32,
+    /// Faces and edges are counted apart, as a change that leaves the faces alone can still make all
+    /// of the edges anew.
+    next_face: u32,
+    next_edge: u32,
     pub faces: HashMap<u64, u32>,
     pub edges: HashMap<u64, u32>,
 }
@@ -429,24 +445,25 @@ impl Names {
     fn handed_over(&self, from: &Solid, to: &Solid) -> Self {
         let faces = from.iter_face().zip(to.iter_face());
         let edges = from.iter_edge().zip(to.iter_edge());
+        let faces = faces.map(|(from, to)| (to.id(), self.faces[&from.id()]));
+        let edges = edges.map(|(from, to)| (to.id(), self.edges[&from.id()]));
+        self.on(faces.collect(), edges.collect())
+    }
+
+    /// The same names for other faces and edges, by the identities of those.
+    pub fn on(&self, faces: HashMap<u64, u32>, edges: HashMap<u64, u32>) -> Self {
         Self {
-            next: self.next,
-            faces: faces
-                .map(|(from, to)| (to.id(), self.faces[&from.id()]))
-                .collect(),
-            edges: edges
-                .map(|(from, to)| (to.id(), self.edges[&from.id()]))
-                .collect(),
+            faces,
+            edges,
+            ..*self
         }
     }
 
     /// The names for what a solid has become, while the solid named so far still exists.
     fn carried_to(&self, solid: &Solid, origins: &Origins) -> Self {
-        let mut names = Self {
-            next: self.next,
-            ..Self::default()
-        };
+        let mut names = self.on(HashMap::new(), HashMap::new());
         let mut taken = HashSet::new();
+        let mut new = Vec::new();
         for id in solid.iter_face().map(Face::id) {
             // Of several faces merged, the oldest gives the number.
             let kept = origins
@@ -455,21 +472,62 @@ impl Names {
                 .filter_map(|origin| self.faces.get(origin));
             // Of a face cut in two, one half keeps it.
             let name = kept.min().copied().filter(|&name| taken.insert(name));
-            let name = name.unwrap_or_else(|| names.new_name());
-            names.faces.insert(id, name);
+            match name {
+                Some(name) => {
+                    names.faces.insert(id, name);
+                }
+                None => new.push(id),
+            }
         }
+        names.name_faces(solid, new);
         for id in solid.iter_edge().map(Edge::id) {
             let kept = self.edges.get(&id).copied();
-            let name = kept.unwrap_or_else(|| names.new_name());
+            let name = kept.unwrap_or_else(|| {
+                names.next_edge += 1;
+                names.next_edge - 1
+            });
             names.edges.insert(id, name);
         }
         names
     }
 
-    fn new_name(&mut self) -> u32 {
-        let name = self.next;
-        self.next += 1;
-        name
+    /// Gives new faces their numbers in the order of those that they are beside, so that the same
+    /// change to a body of another size gives the same ones.
+    fn name_faces(&mut self, solid: &Solid, mut new: Vec<u64>) {
+        let mut around: HashMap<_, Vec<_>> = HashMap::new();
+        if !self.faces.is_empty() {
+            for face in solid.iter_face() {
+                for edge in face.iter_edge() {
+                    around.entry(edge.id()).or_default().push(face.id());
+                }
+            }
+        }
+        let mut beside: HashMap<_, Vec<_>> = HashMap::new();
+        for faces in around.values() {
+            for face in faces {
+                beside.entry(*face).or_default().extend(faces);
+            }
+        }
+        while !new.is_empty() {
+            let named = |face: &u64| {
+                let beside = beside.get(face).into_iter().flatten();
+                let mut named: Vec<_> = beside.filter_map(|id| self.faces.get(id)).collect();
+                named.sort_unstable();
+                named.dedup();
+                named.into_iter().copied().collect::<Vec<_>>()
+            };
+            let mut next: Vec<_> = new.iter().map(|&face| (named(&face), face)).collect();
+            if next.iter().any(|(beside, _)| !beside.is_empty()) {
+                next.retain(|(beside, _)| !beside.is_empty());
+            }
+            // Of those beside the same ones, the first stays the first.
+            next.sort_by(|(a, _), (b, _)| a.cmp(b));
+            for (_, face) in next {
+                self.faces.insert(face, self.next_face);
+                self.next_face += 1;
+            }
+            new.retain(|face| !self.faces.contains_key(face));
+        }
     }
 }
 
@@ -543,7 +601,6 @@ pub fn explain(error: Error) -> String {
     match error {
         Error::NotOne(0) => "Nothing would be left of the body.",
         Error::NotOne(_) => "The result would be separate pieces, not one body.",
-        Error::Fillet(_) => "The radius is too large for these edges.",
         Error::Offset(_) => "The body cannot be changed that far without folding into itself.",
         Error::Extrude(_) | Error::Edge(_) => "The outline is not a closed flat shape.",
         Error::Io(error) => return format!("The file could not be written: {error}."),
@@ -858,7 +915,8 @@ mod tests {
         let stretched = resized(&body, Size::Stretched(Axis::Z, End::Max), 45.0).expect("flat");
         let to = |point: DVec3| point * DVec3::new(1.0, 1.0, 1.5);
         assert_volume(&stretched, body.solid.volume() * 1.5);
-        assert_eq!(stretched.names.next, body.names.next);
+        assert_eq!(stretched.names.next_face, body.names.next_face);
+        assert_eq!(stretched.names.next_edge, body.names.next_edge);
         let paint =
             |shape: &Shape, id: u64| shape.solid.colormap().get(&id).map(|c| [c.r, c.g, c.b]);
         assert_eq!(
@@ -948,7 +1006,8 @@ mod tests {
             let found = ends(same);
             assert!(found[0].abs_diff_eq(from, EXACT) && found[1].abs_diff_eq(end, EXACT));
         }
-        assert_eq!(scaled.names.next, joined.names.next);
+        assert_eq!(scaled.names.next_face, joined.names.next_face);
+        assert_eq!(scaled.names.next_edge, joined.names.next_edge);
     }
 
     #[test]
@@ -1143,12 +1202,7 @@ mod tests {
         for (number, towards) in [(top, DVec3::Z), (right, DVec3::X), (left, -DVec3::X)] {
             assert_eq!(rounded.face_towards(towards), number);
         }
-        let before: HashSet<_> = cube
-            .names
-            .faces
-            .values()
-            .chain(cube.names.edges.values())
-            .collect();
+        let before: HashSet<_> = cube.names.faces.values().collect();
         let round = rounded
             .names
             .faces

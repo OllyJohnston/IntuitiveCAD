@@ -18,9 +18,12 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::bodies::Bodies;
 use crate::copying;
+use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
-use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past, SpareCommand};
+use crate::kernel::protocol::{
+    Answer, BodyId, KernelCommand, KernelResult, Past, SpareCommand, Tried,
+};
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
 use crate::mitring::Mitring;
@@ -32,11 +35,13 @@ use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::selection::{Edit, Selected, Selection};
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::snap::Snap;
+use crate::trials::{Trial, Trials};
 use crate::ui;
 use crate::ui::angle_marks::{corners_shown, light_corner};
 use crate::ui::body_menu::{BodyMenu, Choice, Spot, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::drag_label::DragLabel;
+use crate::ui::edge_strip::Blends;
 use crate::ui::floor_tags::Space;
 use crate::ui::join_marks::JoinMarks;
 use crate::ui::marker::Marker;
@@ -50,12 +55,13 @@ use crate::ui::swatches::Swatches;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    edge_numbers, floor_tags, history_list, merge_strip, mitre_marks, move_arrows, move_strip,
-    notices, shape_strip, size_handles, stats_readout, toolbar,
+    edge_marks, edge_numbers, floor_tags, history_list, merge_strip, mitre_marks, move_arrows,
+    move_strip, notices, shape_strip, size_handles, stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
+use crate::viewport::blends::{self, Blend, Border, EdgeRef};
 use crate::viewport::camera::Camera;
 use crate::viewport::changes::Change;
 use crate::viewport::finish::{Coat, Material};
@@ -90,6 +96,8 @@ const STATS_LOG_INTERVAL: Duration = Duration::from_secs(1);
 const HIDDEN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How near an edge, in points, the pointer must be to be on it.
 const EDGE_REACH: f64 = 6.0;
+/// The same for an edge to round or bevel, which there is nothing else to be mistaken for.
+const BLEND_REACH: f64 = 10.0;
 /// How close to a corner, in points, counts as being on it.
 const CORNER_REACH: f64 = 9.0;
 /// How near a corner, or the like, brings a pivot being dragged onto it.
@@ -284,13 +292,15 @@ enum Held {
     Pivot,
     /// The edge between the end being mitred and a side, near a point on it.
     EndEdge(Facing, DVec3),
+    /// The dot to round or bevel edges by.
+    BlendDot,
 }
 
 impl Held {
     fn grip(self) -> Option<Grip> {
         match self {
             Self::Body(grip, _) => Some(grip),
-            Self::Pivot | Self::EndEdge(..) => None,
+            Self::Pivot | Self::EndEdge(..) | Self::BlendDot => None,
         }
     }
 }
@@ -325,6 +335,9 @@ struct Session {
     pivot: Pivot,
     /// The end of a body being mitred.
     mitring: Option<Mitring>,
+    /// The edges of a body being rounded or bevelled.
+    edging: Option<Edging>,
+    trials: Trials,
     merger: Merger,
     /// What the kernel last said of the history.
     past: Past,
@@ -410,6 +423,8 @@ impl Session {
             goals: Vec::new(),
             pivot: Pivot::default(),
             mitring: None,
+            edging: None,
+            trials: Trials::default(),
             merger: Merger::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
@@ -449,6 +464,13 @@ impl Session {
             if let Some(past) = past {
                 self.past = past;
             }
+            let result = match result {
+                KernelResult::Tried(made) => {
+                    self.show_tried(made);
+                    continue;
+                }
+                result => result,
+            };
             let opened = match &result {
                 KernelResult::ProjectOpened { sheet, next, .. } => Some((*sheet, *next)),
                 _ => None,
@@ -485,10 +507,23 @@ impl Session {
             self.merger.hear(&result);
             let bodies = result.bodies();
             let is_rebuilt = matches!(result, KernelResult::Rebuilt { .. });
+            let refused = match &result {
+                KernelResult::KernelError { body, .. } => *body,
+                _ => None,
+            };
             let device = &self.gpu.device;
             self.bodies
                 .apply(result, |mesh| GpuMesh::upload(device, mesh));
+            if let Some(body) = refused {
+                // It may be shown as it was tried.
+                self.trials.forget();
+                restore(&mut self.bodies, &self.mover, device, body);
+            }
             for body in bodies {
+                self.trials.forget();
+                if is_rebuilt && self.edging.take_if(|it| it.body == body).is_some() {
+                    self.selection.end_edit();
+                }
                 if is_rebuilt && self.mitring.is_some_and(|mitring| mitring.body == body) {
                     // The end may not even be there any more.
                     self.selection.end_edit();
@@ -544,6 +579,8 @@ impl Session {
         self.goals.clear();
         self.pivot = Pivot::default();
         self.mitring = None;
+        self.edging = None;
+        self.trials = Trials::default();
         self.merger = Merger::default();
         self.menu.close(self.egui.egui_ctx());
         MaterialPanel::close(self.egui.egui_ctx());
@@ -568,7 +605,7 @@ impl Session {
             return;
         }
         self.wish = None;
-        self.keep_mitre();
+        self.keep_edit();
         egui::Popup::close_all(self.egui.egui_ctx());
         let now = now(&self.past, self.workspace, &self.kernel);
         if let Some(errand) = self.project.wish(wish, now) {
@@ -699,6 +736,11 @@ impl Session {
                 }
                 (Held::Body(..), None) => {}
                 (Held::Pivot, _) => self.pivot.grab(),
+                (Held::BlendDot, _) => {
+                    if let Some((edging, borders)) = edging_on(&mut self.edging, &self.bodies) {
+                        edging.grab(borders, ray);
+                    }
+                }
                 (Held::EndEdge(side, near), sizes) => {
                     if let Some((mitring, sizes)) = self.mitring.as_mut().zip(sizes) {
                         mitring.grab(side, &sizes.own, near, ray);
@@ -813,6 +855,11 @@ impl Session {
                 let square = end_handle_under(&squares, cursor, scale)?;
                 Some(Held::EndEdge(square.side, square.place))
             }
+            Edit::Blend => {
+                let dot = dot_of(self.edging.as_ref()?, &self.bodies)?;
+                let at = camera.pixel_of(dot, viewport)?;
+                handles::is_on_dot(at, cursor, scale).then_some(Held::BlendDot)
+            }
         }
     }
 
@@ -881,6 +928,95 @@ impl Session {
         );
     }
 
+    /// Rounds or bevels edges as far as to where the pointer is.
+    fn drag_blend(&mut self) {
+        let camera = self.navigator.camera();
+        let ray = camera.ray(self.navigator.cursor(), self.viewport());
+        let (snap, unit) = (self.snap(), self.workspace.unit);
+        if let Some((edging, borders)) = edging_on(&mut self.edging, &self.bodies) {
+            edging.drag(borders, ray, snap, unit);
+        }
+    }
+
+    /// Puts the edges back once they are not being rounded or bevelled any more.
+    fn follow_edging(&mut self) {
+        let edited = self.edited().filter(|edited| edited.edit == Edit::Blend);
+        let body = edited.map(|edited| edited.body);
+        let dropped = self.edging.take_if(|edging| Some(edging.body) != body);
+        if let Some(edging) = dropped {
+            restore(&mut self.bodies, &self.mover, &self.gpu.device, edging.body);
+        }
+    }
+
+    /// Has the kernel work out what is to be shown now, if only that can.
+    fn follow_trials(&mut self) {
+        let wanted = self.wanted_trial();
+        if wanted.is_none() && self.trials.is_refused() {
+            // The reason went with what was given up.
+            self.mover.forget_failure();
+            self.window.request_redraw();
+        }
+        if let Some(command) = self.trials.follow(wanted) {
+            self.kernel.send(command);
+        }
+    }
+
+    fn wanted_trial(&self) -> Option<Trial> {
+        if let Some(edging) = &self.edging {
+            let index = self.bodies.index_of(edging.body)?;
+            let blending = edging.blending(&self.bodies.as_made(index).borders)?;
+            return Some(Trial::Blend(edging.body, blending));
+        }
+        let (body, change) = self.mover.unsettled()?;
+        let mesh = self.bodies.as_made(self.bodies.index_of(body)?);
+        let takes_kernel = mesh.sharp.is_some() && change.is_uneven();
+        takes_kernel.then_some(Trial::Change(body, change))
+    }
+
+    /// Shows what the kernel has worked out that an edit would come to, or says why it is not possible.
+    fn show_tried(&mut self, made: Result<Box<Tried>, String>) {
+        let Some(trial) = self.trials.hear(made.is_ok()) else {
+            return;
+        };
+        let body = trial.body();
+        match made {
+            Ok(tried) => {
+                self.mover.forget_failure();
+                let device = &self.gpu.device;
+                let upload = |mesh: &Mesh| GpuMesh::upload(device, mesh);
+                self.bodies
+                    .show_tried(body, trial.changes(), *tried, upload);
+            }
+            Err(reason) => self.mover.refuse(body, &reason),
+        }
+    }
+
+    /// Keeps the edges as they are being rounded or bevelled, if that is possible, and is done with
+    /// them.
+    fn keep_blend(&mut self) {
+        self.follow_edging();
+        let trial = self.wanted_trial();
+        let Some(edging) = self.edging.take() else {
+            return;
+        };
+        self.selection.end_edit();
+        let Some(trial) = trial else {
+            restore(&mut self.bodies, &self.mover, &self.gpu.device, edging.body);
+            return;
+        };
+        self.mover.expect_other(edging.body);
+        if self.trials.is_shown(&trial) {
+            self.bodies.accept(edging.body);
+        }
+        self.kernel.send(trial.command());
+    }
+
+    /// Keeps whatever is being tried out on a body, and is done with it.
+    fn keep_edit(&mut self) {
+        self.keep_mitre();
+        self.keep_blend();
+    }
+
     /// Keeps the mitre that is shown, if there is one that is possible, and is done with it.
     fn keep_mitre(&mut self) {
         self.follow_mitre();
@@ -896,6 +1032,9 @@ impl Session {
     fn carry(&mut self) {
         if self.mitring.is_some_and(|mitring| mitring.is_held()) {
             self.drag_mitre();
+        }
+        if self.edging.as_ref().is_some_and(Edging::is_held) {
+            self.drag_blend();
         }
         if self.pivot.is_held() {
             self.drag_pivot();
@@ -950,9 +1089,16 @@ impl Session {
             mitring.let_go(put_back);
             self.follow_mitre();
         }
+        if let Some(edging) = &mut self.edging {
+            edging.let_go(put_back);
+        }
         let Some(&Carried { body, .. }) = self.mover.carried() else {
             return;
         };
+        if !put_back && let Some(change) = self.trials.fallback(body) {
+            // The pointer went on to where there was no room any more.
+            self.mover.settle_for(change);
+        }
         if put_back {
             self.mover.cancel();
         } else if let Some(command) = self.mover.release() {
@@ -1007,6 +1153,7 @@ impl Session {
             self.carry();
         }
         self.follow_mitre();
+        self.follow_edging();
         let ctx = self.egui.egui_ctx().clone();
         self.update_focus(&ctx, size.as_dvec2());
 
@@ -1030,7 +1177,7 @@ impl Session {
         let mut asked = Vec::new();
         let mut listed = None;
         let mut chosen = None;
-        let mut is_mitre_done = false;
+        let mut is_edit_done = false;
         let (mut wish, mut reply) = (None, None);
         let mut clears_recent = false;
         let mut on_materials = material_panel::Shown::default();
@@ -1069,6 +1216,12 @@ impl Session {
                 mitring.let_go(true);
                 let device = &self.gpu.device;
                 show_mitre(&mut self.bodies, &mut self.mover, device, Some(mitring));
+            }
+            let held = self.edging.as_mut().filter(|edging| edging.is_held());
+            if let Some(edging) = held.filter(|_| is_carrying)
+                && ui::take_escape(ctx)
+            {
+                edging.let_go(true);
             }
             let escape_is_free = !self.was_typing && !egui::Popup::is_any_open(ctx);
             if escape_is_free && self.tools.shape.is_some() && ui::take_escape(ctx) {
@@ -1114,6 +1267,9 @@ impl Session {
                 self.mitring = None;
                 let device = &self.gpu.device;
                 show_mitre(&mut self.bodies, &mut self.mover, device, None);
+                if let Some(edging) = self.edging.take() {
+                    restore(&mut self.bodies, &self.mover, device, edging.body);
+                }
             }
             let edited = Edited::find(&self.selection, &self.tools, &self.bodies);
             if let Some(Edited { body, index, edit }) = edited {
@@ -1137,8 +1293,21 @@ impl Session {
                     },
                     turning: turning_of(&self.pivot, middle, carried),
                     cut: self.mitring.map_or(0.0, |mitring| mitring.mitre().degrees),
+                    blends: self.edging.as_ref().map(|edging| {
+                        let borders = &self.bodies.as_made(index).borders;
+                        Blends {
+                            blend: edging.blend(),
+                            size: edging.size(),
+                            count: edging.edges(borders).len(),
+                            most: edging.most(borders),
+                        }
+                    }),
                 };
                 let objection = self.mitring.and_then(|it| it.objection(&sizes.own));
+                let objection = objection.or_else(|| {
+                    let borders = &self.bodies.as_made(index).borders;
+                    self.edging.as_ref()?.objection(borders, unit)
+                });
                 let failure = objection.as_deref().or(self.mover.failure(body));
                 let enter = &mut self.enter_sizes;
                 let (space, entry) = move_strip::show(ctx, bar, edit, place, unit, failure, enter);
@@ -1172,7 +1341,22 @@ impl Session {
                         }
                         // One that is not possible stays, with the reason, to be put right.
                         let objection = self.mitring.and_then(|it| it.objection(&sizes.own));
-                        is_mitre_done = entered.is_done && objection.is_none();
+                        is_edit_done = entered.is_done && objection.is_none();
+                        None
+                    }
+                    Some(Entry::Blend(entered)) => {
+                        if let Some((edging, borders)) = edging_on(&mut self.edging, &self.bodies) {
+                            if let Some(blend) = entered.blend {
+                                edging.set_blend(borders, blend);
+                            }
+                            if let Some(size) = entered.size {
+                                edging.set_size(size);
+                            }
+                            // One that is not possible stays, with the reason, to be put right.
+                            let is_possible = edging.blending(borders).is_some()
+                                && self.mover.failure(body).is_none();
+                            is_edit_done = entered.is_done && is_possible;
+                        }
                         None
                     }
                     None => None,
@@ -1309,9 +1493,21 @@ impl Session {
             let focus = self.focus.and_then(|body| self.bodies.index_of(body));
             // They would be in the way of the rings, and turning changes none of them.
             let is_turning = edited.is_some_and(|edited| edited.edit == Edit::Rotate);
-            let sized = focus.filter(|_| self.tools.show_sizes && !is_turning);
+            // Those along an edge would cover that and what is becoming of it.
+            let is_blending = edited.is_some_and(|edited| edited.edit == Edit::Blend);
+            let is_about_edge = is_blending || self.menu.edge(ctx).is_some();
+            let shows_sizes = self.tools.show_sizes && !is_turning && !is_about_edge;
+            let sized = focus.filter(|_| shows_sizes);
             let seen = Seen { camera, viewport };
-            let carried = self.mover.carried().filter(|_| is_carrying);
+            let carried = self.mover.carried().filter(|_| is_carrying).copied();
+            // The pointer may have gone on to where there is no room any more.
+            let carried = carried.map(|mut carried| {
+                if let Some(change) = self.trials.fallback(carried.body) {
+                    carried.change = change;
+                }
+                carried
+            });
+            let carried = carried.as_ref();
             let pulls = edited.map_or_else(Vec::new, |Edited { index, edit, .. }| {
                 let sizes = sizes_of(&self.bodies, index);
                 pulls_shown(seen, &sizes, edit, carried, ctx)
@@ -1324,6 +1520,10 @@ impl Session {
             space
                 .taken
                 .extend(mitre_marks::spaces(&squares, ctx.pixels_per_point()));
+            let edging = self.edging.as_ref();
+            let dot = edging.and_then(|edging| dot_of(edging, &self.bodies));
+            let dot_at = dot.and_then(|dot| seen.place(dot, ctx.pixels_per_point()));
+            space.taken.extend(dot_at.map(edge_marks::space));
             let label = edited.zip(carried).and_then(|(edited, carried)| {
                 // Without the sizes there are no angles to keep clear of.
                 let corners = sized.filter(|body| *body == edited.index).map(|body| {
@@ -1346,6 +1546,11 @@ impl Session {
             let label = label.or(held.and_then(|mitring| {
                 let held = squares.iter().find(|square| square.side == mitring.lit())?;
                 Some(mitre_marks::label(ctx, held, mitring.mitre().degrees, room))
+            }));
+            let blended = self.edging.as_ref();
+            let blended = blended.filter(|edging| is_carrying && edging.is_held());
+            let label = label.or(blended.zip(dot_at).map(|(edging, at)| {
+                edge_marks::label(ctx, at, (edging.blend(), edging.size()), unit, room)
             }));
             space.taken.extend(label.as_ref().map(|label| label.space));
             let mut marks = {
@@ -1420,6 +1625,11 @@ impl Session {
                         _ => None,
                     };
                     mitre_marks::show(ctx, &squares, mitring.lit(), hovered);
+                } else if edit == Edit::Blend {
+                    if let Some(dot) = dot {
+                        let is_lit = blended.is_some() || matches!(hovered, Some(Held::BlendDot));
+                        edge_marks::show(ctx, seen, dot, is_lit);
+                    }
                 } else {
                     let shown = Handles {
                         edit,
@@ -1439,7 +1649,8 @@ impl Session {
                         point_dots::show_lit(ctx, seen, anchor.at(position));
                     }
                 }
-                if carried.is_some() || is_dragging_pivot || held.is_some() {
+                let is_dragging_dot = blended.is_some();
+                if carried.is_some() || is_dragging_pivot || held.is_some() || is_dragging_dot {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if hovered.is_some() || is_on_sliding {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -1497,8 +1708,8 @@ impl Session {
         if let Some(body) = deleted {
             self.delete(body);
         }
-        if is_mitre_done && !self.navigator.is_gripping() {
-            self.keep_mitre();
+        if is_edit_done && !self.navigator.is_gripping() {
+            self.keep_edit();
             self.window.request_redraw();
         }
         self.see_to_materials(on_materials);
@@ -1514,6 +1725,7 @@ impl Session {
         if let Some(wish) = wish.or(self.wish.take()) {
             self.grant(wish);
         }
+        self.follow_trials();
         self.update_title();
         // Judged on the plane in use now, as choosing another must not move the view.
         self.navigator.follow_workspace(
@@ -1562,7 +1774,9 @@ impl Session {
         );
         // The colour of what is selected would hide what it is made of. Its edges still stand out.
         let is_tinted = !MaterialPanel::is_open(&ctx);
-        let selected = if is_tinted {
+        let selected = if let Some(edging) = &self.edging {
+            self.new_faces(edging.body).into_iter().collect()
+        } else if is_tinted {
             self.selected_parts()
         } else {
             Vec::new()
@@ -1602,6 +1816,22 @@ impl Session {
     /// Puts the shape being added in place, or selects whatever is there.
     fn click(&mut self, click: Click, sheet: Sheet, viewport: DVec2) {
         let camera = self.navigator.camera();
+        if self.edging.is_some() && self.tools.shape.is_none() {
+            // A near miss must not cost all the edges chosen so far.
+            let edge = self.edge_under(click.cursor);
+            if let Some(((edging, borders), (_, edge))) =
+                edging_on(&mut self.edging, &self.bodies).zip(edge)
+            {
+                edging.toggle(borders, edge);
+                // The size is what comes next.
+                self.enter_sizes = true;
+                if edging.edges(borders).is_empty() {
+                    let body = edging.body;
+                    restore(&mut self.bodies, &self.mover, &self.gpu.device, body);
+                }
+            }
+            return;
+        }
         let Some(kind) = self.tools.shape else {
             self.selection
                 .click(click, self.selectable_at(click.cursor));
@@ -1637,6 +1867,8 @@ impl Session {
         let is_selected =
             |selected: &Selected| selected.part == Part::Whole && selected.body == on.body;
         if !selected.iter().any(is_selected) {
+            // Going on to another object is no reason to lose what was done to this one.
+            self.keep_blend();
             self.selection.select(on);
         }
         let [x, y] = click.cursor.as_vec2().to_array();
@@ -1652,11 +1884,20 @@ impl Session {
             Timber::end_of(mesh, &sizes.own, face).is_some()
         });
         let corner = corner.or_else(|| self.corner_at(click.cursor, on.body));
+        // Around a corner there is no telling which of its edges is meant.
+        let edge = self.edge_under(click.cursor).filter(|_| corner.is_none());
+        let edge = edge.filter(|(index, _)| self.bodies.id(*index) == Some(on.body));
+        let has_edges = self.bodies.index_of(on.body).is_some_and(|index| {
+            let borders = &self.bodies.as_made(index).borders;
+            blends::flat_edges(borders).next().is_some()
+        });
         let material = self.material_subject().and_then(|subject| subject.material);
         let spot = Spot {
             face,
             is_end,
             corner,
+            edge: edge.map(|(_, edge)| edge),
+            has_edges,
             material: material.map_or("Mixed", Material::name),
         };
         self.menu.open(ctx, at, spot);
@@ -1699,9 +1940,17 @@ impl Session {
 
     fn choose(&mut self, choice: Choice) {
         let only = self.selection.get().map(|selected| selected.body);
+        // Keeping what is shown may give the edge another number, but not another name.
+        let edge = match choice {
+            Choice::BlendEdge(_, Some(edge)) => only.and_then(|body| {
+                let index = self.bodies.index_of(body)?;
+                blends::ref_to(&self.bodies.as_made(index).borders, edge)
+            }),
+            _ => None,
+        };
         // Going on to something else with the same body is no reason to lose it.
         if choice != Choice::Delete {
-            self.keep_mitre();
+            self.keep_edit();
         }
         match (choice, only) {
             (Choice::Merge, _) => {
@@ -1738,6 +1987,9 @@ impl Session {
             (Choice::Rotate, Some(body)) => self.start_rotate(body, None),
             (Choice::RotateAbout(corner), Some(body)) => self.start_rotate(body, Some(corner)),
             (Choice::Mitre(face), Some(body)) => self.start_mitre(body, face),
+            (Choice::BlendEdge(blend, _), Some(body)) => {
+                self.start_blend(body, blend, edge);
+            }
             (Choice::Duplicate, Some(body)) => self.duplicate(body),
             (Choice::Delete, Some(body)) => self.delete(body),
         }
@@ -1835,6 +2087,24 @@ impl Session {
         }
     }
 
+    /// Starts rounding or bevelling an edge of a body, or those that are clicked next.
+    fn start_blend(&mut self, body: BodyId, blend: Blend, edge: Option<EdgeRef>) {
+        let Some(index) = self.bodies.index_of(body) else {
+            return;
+        };
+        let [min, max] = sizes_of(&self.bodies, index).own.reach;
+        let across = (max - min).min_element();
+        let borders = &self.bodies.as_made(index).borders;
+        self.edging = Edging::start(body, borders, edge, blend, across);
+        if self.edging.is_some() {
+            // It would show the body as it was before, only made of something else.
+            MaterialPanel::close(self.egui.egui_ctx());
+            self.selection.start_edit(body, Edit::Blend);
+            self.tools.select = true;
+            self.enter_sizes = edge.is_some();
+        }
+    }
+
     fn snap_to_floor(&mut self, body: BodyId) {
         let Some(index) = self.bodies.index_of(body) else {
             return;
@@ -1880,6 +2150,63 @@ impl Session {
         Some(Selected { body, part })
     }
 
+    /// The edge near the pointer that can be rounded or bevelled, and the index of its body. While
+    /// that is being done, it can only be another one of the same body, as that was before.
+    fn edge_under(&self, cursor: DVec2) -> Option<(usize, u32)> {
+        let camera = self.navigator.camera();
+        let aim = Aim {
+            reach: BLEND_REACH * self.window.scale_factor(),
+            ..self.aim(cursor, self.viewport())
+        };
+        let meshes = self.bodies.meshes();
+        let (index, edge) = match &self.edging {
+            None => edge_near(camera, aim, meshes)?,
+            Some(edging) => {
+                let index = self.bodies.index_of(edging.body)?;
+                let made = slice::from_ref(self.bodies.as_made(index));
+                let (_, edge) = edge_near(camera, aim, made)?;
+                let ray = camera.ray(cursor, self.viewport());
+                let body = made[0].nearest_to(ray);
+                let is_other = |(other, _): &(usize, &Mesh)| *other != index;
+                let mut others = meshes.iter().enumerate().filter(is_other);
+                let is_hidden = others.any(|(_, other)| {
+                    let distance = other.nearest_to(ray);
+                    distance.is_some_and(|other| body.is_none_or(|body| other < body))
+                });
+                (!is_hidden).then_some((index, edge))?
+            }
+        };
+        blends::ref_to(&self.bodies.as_made(index).borders, edge)?;
+        Some((index, edge))
+    }
+
+    /// The faces that came about by rounding or bevelling the edges of a body.
+    fn new_faces(&self, body: BodyId) -> Option<(usize, Part)> {
+        let index = self.bodies.index_of(body)?;
+        let made = &self.bodies.settled(index)?.vertices;
+        let last = made.iter().map(|vertex| vertex.face).max()?;
+        Some((index, Part::NewFaces(last + 1)))
+    }
+
+    /// What to light up while edges of a body are being rounded or bevelled: the outline of what came
+    /// of them, or the edges themselves until there is something. The one that the pointer is on
+    /// stands out as well.
+    fn lines_of_blend(&self, edging: &Edging, cursor: Option<DVec2>) -> Vec<[DVec3; 2]> {
+        let Some(index) = self.bodies.index_of(edging.body) else {
+            return Vec::new();
+        };
+        let made = &self.bodies.as_made(index).borders;
+        let hovered = cursor.and_then(|cursor| self.edge_under(cursor));
+        let hovered = hovered.map(|(_, edge)| edge);
+        let hovered = self.menu.edge(self.egui.egui_ctx()).or(hovered);
+        let is_shown = self.bodies.settled(index).is_some();
+        let chosen = edging.edges(made).into_iter().map(|edge| edge.number);
+        let lit: Vec<_> = chosen.filter(|_| !is_shown).chain(hovered).collect();
+        let lit = made.iter().filter(|border| lit.contains(&border.edge));
+        let new = blends::around_new(made, &self.bodies.meshes()[index].borders);
+        lit.chain(new).flat_map(Border::pieces).collect()
+    }
+
     fn aim(&self, cursor: DVec2, viewport: DVec2) -> Aim {
         Aim {
             viewport,
@@ -1907,6 +2234,11 @@ impl Session {
         let camera = self.navigator.camera();
         let meshes = self.bodies.meshes();
         let cursor = cursor.filter(|_| self.tools.shape.is_none());
+        if let Some(edging) = &self.edging {
+            let lit = self.lines_of_blend(edging, cursor).into_iter();
+            guides.light(camera, viewport, lit);
+            return;
+        }
         let pointed_at = cursor.map(|cursor| self.aim(cursor, viewport));
         let pointed_at = pointed_at.and_then(|aim| {
             if self.tools.is_selecting() {
@@ -1918,7 +2250,14 @@ impl Session {
         let listed = listed.and_then(|body| self.bodies.index_of(body));
         let listed = listed.map(|body| (body, Part::Whole));
         let lit = [pointed_at, listed].into_iter().flatten();
-        let lit = lit.chain(self.selected_parts());
+        // The edge that the menu is open for, which stands out only if no other is lit.
+        let edge = self.menu.edge(self.egui.egui_ctx()).map(Part::Edge);
+        let edge = edge.and_then(|edge| {
+            let body = self.selection.get()?.body;
+            Some((self.bodies.index_of(body)?, edge))
+        });
+        let selected = edge.map_or_else(|| self.selected_parts(), |edge| vec![edge]);
+        let lit = lit.chain(selected);
         let lit = lit.flat_map(|(body, part)| meshes[body].pieces_of(part));
         let preview = self.preview.iter();
         let preview = preview.flat_map(|preview| preview.mesh.pieces_of(Part::Whole));
@@ -1998,6 +2337,29 @@ fn show_mitre(
     for body in mover.try_out(tried) {
         show_as_it_will_be(bodies, mover, device, body);
     }
+}
+
+/// The edges being rounded or bevelled, and what goes round the faces of their body as that was
+/// before.
+fn edging_on<'a>(
+    edging: &'a mut Option<Edging>,
+    bodies: &'a Bodies<GpuMesh>,
+) -> Option<(&'a mut Edging, &'a [Border])> {
+    let edging = edging.as_mut()?;
+    let index = bodies.index_of(edging.body)?;
+    Some((edging, &bodies.as_made(index).borders))
+}
+
+/// Where the dot is to round or bevel edges by.
+fn dot_of(edging: &Edging, bodies: &Bodies<GpuMesh>) -> Option<DVec3> {
+    let index = bodies.index_of(edging.body)?;
+    edging.dot(&bodies.as_made(index).borders)
+}
+
+/// Shows a body without anything that was only being tried on it.
+fn restore(bodies: &mut Bodies<GpuMesh>, mover: &Mover, device: &wgpu::Device, body: BodyId) {
+    bodies.restore(body, |mesh| GpuMesh::upload(device, mesh));
+    show_as_it_will_be(bodies, mover, device, body);
 }
 
 /// The squares to slope the end of a body by while it is being mitred.
@@ -2117,7 +2479,7 @@ fn arrows_shown(
             sizes.bounds,
             ctx.pixels_per_point().into(),
         ),
-        Edit::Size | Edit::Rotate | Edit::Mitre => Vec::new(),
+        Edit::Size | Edit::Rotate | Edit::Mitre | Edit::Blend => Vec::new(),
     }
 }
 
@@ -2297,7 +2659,7 @@ fn show_rings(
     let lit = hovered.and_then(|held| match held {
         Held::Pivot => Some(rings::Hold::Pivot),
         Held::Body(Grip::Ring(hinge), near) => Some(rings::Hold::Ring(hinge.axis, near)),
-        Held::Body(..) | Held::EndEdge(..) => None,
+        Held::Body(..) | Held::EndEdge(..) | Held::BlendDot => None,
     });
     turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
 }

@@ -370,8 +370,9 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
 #[derive(Debug, Default)]
 pub struct Mover {
     carried: Option<Carried>,
-    /// The changes that the kernel has yet to answer, in the order they were asked for.
-    asked: Vec<(BodyId, Change)>,
+    /// The changes that the kernel has yet to answer, in the order they were asked for. One that
+    /// cannot be told here is there as well, as it is answered in its turn.
+    asked: Vec<(BodyId, Option<Change>)>,
     /// A change that is shown, but only asked for once it is to be kept.
     tried: Option<(BodyId, Change)>,
     /// What bodies are only shown to be made of, for as long as that is pointed at.
@@ -508,8 +509,29 @@ impl Mover {
                 carried.from += by;
             }
         }
-        self.asked.push((body, change));
+        self.asked.push((body, Some(change)));
         change.command(body)
+    }
+
+    /// Takes note that the kernel is about to be asked for something else to be done to a body.
+    pub fn expect_other(&mut self, body: BodyId) {
+        self.failure = None;
+        self.asked.push((body, None));
+    }
+
+    /// The one change to a body that has not been asked for yet, once the rest is answered.
+    pub fn unsettled(&self) -> Option<(BodyId, Change)> {
+        let carried = self.carried.and_then(|it| Some((it.body, it.change?)));
+        let (body, change) = carried.or(self.tried)?;
+        let is_answered = !self.asked.iter().any(|(asked, _)| *asked == body);
+        is_answered.then_some((body, change))
+    }
+
+    /// Takes the body in hand to be changed like this, whatever the pointer says.
+    pub fn settle_for(&mut self, change: Option<Change>) {
+        if let Some(carried) = &mut self.carried {
+            carried.change = change;
+        }
     }
 
     /// Goes on turning the body in hand about a point somewhere else, as it has moved.
@@ -529,7 +551,8 @@ impl Mover {
 
     /// How a body differs from what the kernel last said of it, in the order that it came about.
     pub fn pending(&self, body: BodyId) -> Vec<Change> {
-        let asked = self.asked.iter().copied();
+        let asked = self.asked.iter();
+        let asked = asked.filter_map(|(body, change)| Some((*body, (*change)?)));
         let carried = self.carried.and_then(|it| Some((it.body, it.change?)));
         let coats = self.tried_on.iter();
         let coats = coats.map(|(body, coat)| (*body, Change::Coat(*coat)));
@@ -574,6 +597,7 @@ impl Mover {
                     .take_if(|carried| updated.iter().any(|updated| updated.body == carried.body));
             }
             KernelResult::KernelError { body: None, .. }
+            | KernelResult::Tried(_)
             | KernelResult::FitChecked { .. }
             | KernelResult::ExportComplete { .. }
             | KernelResult::ProjectOpened { .. }

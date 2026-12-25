@@ -8,6 +8,7 @@ use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::viewport::axes::Axis;
+use crate::viewport::blends::Blending;
 use crate::viewport::changes::{Change, Size};
 use crate::viewport::finish::Coat;
 use crate::viewport::floor_contact::FloorContact;
@@ -98,10 +99,17 @@ pub enum KernelCommand {
     SnapToFloor {
         body: BodyId,
     },
+    /// Rounds edges by the numbers that they have at the time. The app has never asked for this, but
+    /// the format of its files has always had it.
     FilletEdges {
         body: BodyId,
         edges: Vec<u32>,
         radius: f64,
+    },
+    /// Rounds or bevels edges, which stay that size as the body changes.
+    BlendEdges {
+        body: BodyId,
+        blending: Blending,
     },
     /// Works all the `tools` into `body` at once, which uses them up.
     BooleanOp {
@@ -133,6 +141,8 @@ pub enum KernelCommand {
         step: StepId,
         on: bool,
     },
+    /// Works out what an edit would make of its body, without changing anything.
+    Try(Box<KernelCommand>),
     /// Finds out whether bodies could be joined, without changing anything.
     CheckFit {
         bodies: Vec<BodyId>,
@@ -206,7 +216,11 @@ impl KernelCommand {
 
     /// Whether this goes on without the user having any part in it.
     pub fn is_in_passing(&self) -> bool {
-        matches!(self, Self::Spare(command) if *command != SpareCommand::Recover)
+        match self {
+            Self::Try(_) => true,
+            Self::Spare(command) => *command != SpareCommand::Recover,
+            _ => false,
+        }
     }
 
     /// The body that this makes or changes, if it is about just one.
@@ -225,6 +239,7 @@ impl KernelCommand {
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
+            | Self::BlendEdges { body, .. }
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body } => Some(*body),
             Self::NewProject
@@ -235,6 +250,7 @@ impl KernelCommand {
             | Self::Undo
             | Self::Redo
             | Self::SwitchStep { .. }
+            | Self::Try(_)
             | Self::CheckFit { .. }
             | Self::ExportStep { .. }
             | Self::ExportStl { .. } => None,
@@ -298,6 +314,7 @@ impl KernelCommand {
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",
+            Self::BlendEdges { .. } => "BlendEdges",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::DeleteBody { .. } => "DeleteBody",
             Self::NewProject => "NewProject",
@@ -315,6 +332,7 @@ impl KernelCommand {
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::SwitchStep { .. } => "SwitchStep",
+            Self::Try(_) => "Try",
             Self::CheckFit { .. } => "CheckFit",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
@@ -367,6 +385,8 @@ pub enum KernelResult {
         updated: Vec<Updated>,
         removed: Vec<BodyId>,
     },
+    /// What an edit would make of its body, or in words for the user why it is not possible.
+    Tried(Result<Box<Tried>, String>),
     FitChecked {
         bodies: Vec<BodyId>,
         fit: Fit,
@@ -433,7 +453,8 @@ impl KernelResult {
             }
             Self::KernelError { body, .. } => Vec::from_iter(*body),
             // Nothing about them has changed.
-            Self::FitChecked { .. }
+            Self::Tried(_)
+            | Self::FitChecked { .. }
             | Self::ExportComplete { .. }
             | Self::ProjectGone { .. }
             | Self::ProjectSaved { .. }
@@ -443,6 +464,14 @@ impl KernelResult {
             }
         }
     }
+}
+
+/// A body as it would be.
+#[derive(Clone, Debug)]
+pub struct Tried {
+    pub mesh: Mesh,
+    /// How it would stand on the floor.
+    pub contact: FloorContact,
 }
 
 #[derive(Clone, Debug)]

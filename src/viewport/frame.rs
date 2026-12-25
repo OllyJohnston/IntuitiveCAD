@@ -91,6 +91,11 @@ impl Frame {
         self.origin + self.turn * own
     }
 
+    /// Which ways its own axes go.
+    pub fn directions(self) -> [DVec3; 3] {
+        Axis::ALL.map(|axis| self.direction(axis))
+    }
+
     /// Whether every side looks straight along an axis.
     pub fn is_square(self) -> bool {
         let parts = self.turn.to_cols_array();
@@ -135,6 +140,9 @@ pub struct OwnBox {
 
 impl OwnBox {
     pub fn of(mesh: &Mesh, contact: &FloorContact) -> Self {
+        if let Some(sharp) = &mesh.sharp {
+            return Self::of(&sharp.mesh, &sharp.contact);
+        }
         let own = Self::around(mesh, contact);
         let mitres = Mitres::of(mesh, own.frame, own.reach);
         Self {

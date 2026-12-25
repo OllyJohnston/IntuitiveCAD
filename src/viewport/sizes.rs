@@ -1,6 +1,6 @@
 //! Where a body is and how big it is, and which of its sides can be moved to change that.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use glam::{DVec3, Vec3};
 
@@ -121,27 +121,32 @@ pub struct Sizes {
 
 impl Sizes {
     pub fn of(mesh: &Mesh, contact: &FloorContact) -> Self {
+        let (bounds, position) = (contact.bounds, position_of(mesh, contact));
         let own = OwnBox::of(mesh, contact);
+        let (mesh, contact) = match &mesh.sharp {
+            Some(sharp) => (&sharp.mesh, &sharp.contact),
+            None => (mesh, contact),
+        };
         let round_about = round_about(mesh, contact, &own);
         let across = round_about.map(|about| Across::of(&own, about));
         let called = across
             .as_ref()
             .map_or(own.frame.called(), |across| across.called);
-        let is_flat = is_flat_throughout(mesh);
+        let round = round_faces(mesh);
         let sides = Axis::ALL.into_iter().flat_map(|axis| match &across {
             Some(across) if across.about != axis => across.sides(&own, axis),
             _ => {
                 let called = called[axis as usize];
-                let side = |end| side_at(mesh, is_flat, &own, axis, called, end);
+                let side = |end| side_at(mesh, &round, &own, axis, called, end);
                 End::ALL.into_iter().filter_map(side).collect()
             }
         });
         Self {
-            bounds: contact.bounds,
+            bounds,
             own,
-            position: position_of(mesh, contact),
+            position,
             sides: sides.collect(),
-            wedge: Wedge::of(mesh, &own).filter(|_| is_flat),
+            wedge: Wedge::of(mesh, &own).filter(|_| round.is_empty()),
             round_about,
             called,
         }
@@ -238,20 +243,22 @@ impl Sizes {
     }
 }
 
-/// Whether a body has no round parts at all.
-fn is_flat_throughout(mesh: &Mesh) -> bool {
+/// The faces that are round, if only partly.
+fn round_faces(mesh: &Mesh) -> BTreeSet<u32> {
     let mut looks = BTreeMap::new();
-    mesh.vertices.iter().all(|vertex| {
+    let is_round = |vertex: &&Vertex| {
         let first = *looks.entry(vertex.face).or_insert(vertex.normal);
-        first.dot(vertex.normal) > STRAIGHT_OUT
-    })
+        first.dot(vertex.normal) <= STRAIGHT_OUT
+    };
+    let round = mesh.vertices.iter().filter(is_round);
+    round.map(|vertex| vertex.face).collect()
 }
 
 /// The side at one end of a body, if there is a way to move it. One that everything beside runs
-/// straight out from moves by itself. From any other the body stretches, if it is flat throughout.
+/// straight out from moves by itself. From any other the body stretches, if no faces are `round`.
 fn side_at(
     mesh: &Mesh,
-    is_flat: bool,
+    round: &BTreeSet<u32>,
     own: &OwnBox,
     axis: Axis,
     called: Axis,
@@ -276,7 +283,9 @@ fn side_at(
     let middle = middle_of_face(mesh, outwards.as_vec3(), |vertex| is_on_side(&vertex));
     let goes_straight = mesh.vertices.iter().filter(is_on_side).all(|vertex| {
         let along = vertex.normal.dot(outwards.as_vec3());
-        along > STRAIGHT_OUT || along.abs() < LEVEL
+        // Where a round face meets the side, it looks the same way.
+        let is_part_of_it = along > STRAIGHT_OUT && !round.contains(&vertex.face);
+        is_part_of_it || along.abs() < LEVEL
     });
     let is_straight = middle.is_some() && goes_straight;
     let (size, middle, least) = if is_straight {
@@ -288,7 +297,7 @@ fn side_at(
         let next = depths.filter(|&depth| depth >= rounding);
         let least = size.within(own) - next.fold(f64::INFINITY, f64::min);
         (size, middle?, least)
-    } else if is_flat {
+    } else if round.is_empty() {
         let middle = middle.or_else(|| {
             let pieces = mesh.pieces().map(|(_, ends)| ends);
             let on_side = pieces.filter(|ends| ends.iter().all(|&point| depth(point) < rounding));
@@ -550,7 +559,11 @@ mod tests {
         mesh.vertices
             .extend(rod.vertices.iter().map(|vertex| Vertex {
                 // As the kernel has it, with one round side.
-                face: first,
+                face: match vertex.normal.y {
+                    ..-0.5 => first + 1,
+                    0.5.. => first + 2,
+                    _ => first,
+                },
                 ..*vertex
             }));
         mesh.indices

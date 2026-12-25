@@ -9,6 +9,7 @@ use super::merge_strip;
 use crate::kernel::protocol::Fit;
 use crate::merger::Verdict;
 use crate::units::LengthUnit;
+use crate::viewport::blends::Blend;
 use crate::viewport::floor_contact::Standing;
 use crate::viewport::landmarks::Landmark;
 
@@ -29,6 +30,8 @@ pub enum Choice {
     Rotate,
     /// Slope the end of a timber that was right-clicked.
     Mitre(u32),
+    /// Do that to the edge that was right-clicked, by its number, or else to those chosen next.
+    BlendEdge(Blend, Option<u32>),
     /// Make another one like it.
     Duplicate,
     /// Choose what it is made of.
@@ -62,6 +65,10 @@ pub struct Spot {
     /// Whether that is an end that can be mitred.
     pub is_end: bool,
     pub corner: Option<Landmark>,
+    /// The edge, if it can be rounded or bevelled.
+    pub edge: Option<u32>,
+    /// Whether there is any such edge on the body.
+    pub has_edges: bool,
     /// What all that is selected is made of, in a word.
     pub material: &'static str,
 }
@@ -82,6 +89,11 @@ impl BodyMenu {
         if Popup::is_id_open(ctx, Self::id()) {
             Popup::close_id(ctx, Self::id());
         }
+    }
+
+    /// The edge that it is open for, if it can be rounded or bevelled.
+    pub fn edge(&self, ctx: &egui::Context) -> Option<u32> {
+        self.on.edge.filter(|_| Popup::is_id_open(ctx, Self::id()))
     }
 
     /// Where it was last opened.
@@ -111,6 +123,8 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
         face,
         is_end,
         corner,
+        edge,
+        has_edges,
         material,
     } = on;
     pad_rows(ui);
@@ -129,6 +143,13 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
         row(Some(Choice::MoveBy(corner)), "Move by this corner", "");
         let about = Some(Choice::RotateAbout(corner));
         row(about, "Rotate about this corner", "");
+    }
+    if !matches!(target, Target::Several(..)) {
+        let aside = if has_edges { "" } else { "Straight edges only" };
+        for blend in Blend::ALL {
+            let choice = has_edges.then_some(Choice::BlendEdge(blend, edge));
+            row(choice, &format!("{} edge", blend.name()), aside);
+        }
     }
     match target {
         Target::Part => row(Some(Choice::SelectWhole), "Select whole object", ""),
@@ -182,6 +203,8 @@ mod tests {
         face: Some(3),
         is_end: false,
         corner: None,
+        edge: None,
+        has_edges: true,
         material: "Oak",
     };
 
@@ -195,7 +218,7 @@ mod tests {
     impl Rig {
         fn opened_at(at: Pos2) -> Self {
             let mut rig = Self {
-                screen: Screen::new(vec2(640.0, 400.0)),
+                screen: Screen::new(vec2(640.0, 600.0)),
                 menu: BodyMenu::default(),
                 target: Target::Part,
                 chosen: Vec::new(),
@@ -349,6 +372,41 @@ mod tests {
     }
 
     #[test]
+    fn edges_can_be_rounded_or_bevelled_wherever_the_body_is_right_clicked() {
+        for (words, blend) in [("Round edge", Blend::Round), ("Bevel edge", Blend::Bevel)] {
+            for target in [Target::Part, Target::Whole(Standing::Touching)] {
+                for edge in [None, Some(7)] {
+                    let mut rig = Rig::opened_at(AT);
+                    rig.target = target;
+                    rig.menu.open(&rig.screen.ctx, AT, Spot { edge, ..ON_FACE });
+                    rig.settle();
+                    assert_eq!(rig.menu.edge(&rig.screen.ctx), edge);
+                    let first = rig.screen.words.iter().find(|(words, _)| !words.is_empty());
+                    assert_eq!(first.expect("a row").0, "Round edge");
+                    rig.with(|screen, ui| screen.click(words, 0, ui));
+                    assert_eq!(rig.chosen, [Choice::BlendEdge(blend, edge)]);
+                    assert_eq!(rig.menu.edge(&rig.screen.ctx), None, "it is closed");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_without_straight_edges_says_why_there_is_nothing_to_round() {
+        let mut rig = Rig::opened_at(AT);
+        assert!(!rig.screen.shows("Straight edges only"));
+        let on = Spot {
+            has_edges: false,
+            ..ON_FACE
+        };
+        rig.menu.open(&rig.screen.ctx, AT, on);
+        rig.settle();
+        assert!(rig.screen.shows("Straight edges only"));
+        rig.with(|screen, ui| screen.click("Round edge", 0, ui));
+        assert_eq!(rig.chosen, []);
+    }
+
+    #[test]
     fn only_the_end_of_a_timber_can_be_mitred() {
         for target in [Target::Part, Target::Whole(Standing::Touching)] {
             let mut rig = Rig::opened_at(AT);
@@ -373,7 +431,7 @@ mod tests {
             rig.with(|screen, ui| screen.press(key, ui));
         }
         rig.settle();
-        assert_eq!(rig.chosen, [Choice::SelectWhole]);
+        assert_eq!(rig.chosen, [Choice::BlendEdge(Blend::Round, None)]);
         assert!(!rig.screen.shows("Move"), "it stays open");
     }
 
@@ -382,7 +440,7 @@ mod tests {
         let rig = Rig::opened_at(AT);
         let area = rig.screen.area(BodyMenu::id());
         assert!(area.min.distance(AT) < 4.0, "{area}");
-        for at in [pos2(638.0, 398.0), pos2(638.0, 2.0), pos2(1.0, 398.0)] {
+        for at in [pos2(638.0, 598.0), pos2(638.0, 2.0), pos2(1.0, 598.0)] {
             let rig = Rig::opened_at(at);
             let area = rig.screen.area(BodyMenu::id());
             let screen = egui::Rect::from_min_size(Pos2::ZERO, rig.screen.size);

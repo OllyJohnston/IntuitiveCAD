@@ -197,6 +197,11 @@ pub fn end_handle_under(handles: &[EndHandle], cursor: DVec2, scale: f64) -> Opt
     nearest.filter(|nearest| distance(nearest) <= GRIP * scale)
 }
 
+/// Whether the pointer is on a dot, both in pixels.
+pub fn is_on_dot(dot: DVec2, cursor: DVec2, scale: f64) -> bool {
+    dot.distance(cursor) <= GRIP * scale
+}
+
 /// The square or ring that the pointer is on.
 pub fn size_handle_under(handles: &[SizeHandle], cursor: DVec2, scale: f64) -> Option<SizeHandle> {
     let distance = |handle: &SizeHandle| handle.at.distance(cursor);

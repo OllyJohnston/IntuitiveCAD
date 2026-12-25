@@ -29,6 +29,7 @@ impl Body {
     /// Keeps a shape once it has proved that it can be drawn.
     fn new(shape: Shape) -> Outcome<Rc<Self>> {
         let mesh = mesh_of(&shape).map_err(explain)?;
+        shape.check_blends(&mesh)?;
         let contact = FloorContact::of(&mesh).ok_or("Nothing would be left of the body.")?;
         Ok(Rc::new(Self {
             shape,
@@ -115,6 +116,7 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
             edges,
             radius,
         } => shape(body)?.fillet(edges, *radius),
+        KernelCommand::BlendEdges { body, blending } => shape(body)?.blend(blending),
         KernelCommand::BooleanOp {
             body,
             tools,
@@ -135,6 +137,7 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }
+        | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => unreachable!("not an edit"),
@@ -176,6 +179,7 @@ mod tests {
     use super::super::protocol::Boolean;
     use super::*;
     use crate::viewport::axes::{Axis, WorkPlane};
+    use crate::viewport::blends::{self, Blend, Blending};
     use crate::viewport::box_edges::Edge;
     use crate::viewport::changes::{Change, End, Size};
     use crate::viewport::cuts::Cut;
@@ -1082,6 +1086,141 @@ mod tests {
             length: 101.0,
         };
         assert_eq!(refused(timber, wide), TOO_SHORT);
+    }
+
+    /// The body of an example with some of its edges rounded or bevelled, which are any that can be.
+    fn blended(example: &[KernelCommand], blend: Blend, count: usize) -> Rc<Body> {
+        let body = made(example);
+        let borders = &body.mesh.borders;
+        let edges = blends::flat_edges(borders).take(count);
+        let edges = edges.map(|edge| blends::ref_to(borders, edge.number).expect("a name"));
+        let edges = edges.collect();
+        let size = 2.0;
+        let blending = Blending { edges, blend, size };
+        let blend = KernelCommand::BlendEdges {
+            body: BODY,
+            blending,
+        };
+        carried_out(&[blend], Bodies::from([(BODY, body)]))
+    }
+
+    #[test]
+    fn a_body_with_blended_edges_is_shown_as_the_kernel_then_makes_it() {
+        let block = cuboid(
+            BODY,
+            DVec3::new(3.0, 4.0, 0.0),
+            DVec3::new(30.0, 20.0, 10.0),
+        );
+        let oak = coat(BODY, Material::Oak, Axis::X);
+        for (blend, count) in [(Blend::Round, 1), (Blend::Bevel, 3), (Blend::Round, 12)] {
+            let body = blended(slice::from_ref(&block), blend, count);
+            let by = Change::Move(DVec3::new(-70.0, 9.0, 5.0));
+            for change in changes_to(&body).into_iter().chain([
+                by,
+                turn(Axis::X, 30.0),
+                turn(Axis::Z, 70.0),
+                of_oak(&oak),
+            ]) {
+                let what = format!("{blend:?} {count} {change:?}");
+                let shown = change.apply(&body.mesh, &body.contact);
+                if change.is_uneven() {
+                    assert!(shown.is_none(), "{what}");
+                    continue;
+                }
+                let (mesh, contact) = shown.expect("left");
+                let exact = after(&body, &[change]);
+                let [shown, made] =
+                    [(&mesh, &contact), (&exact.mesh, &exact.contact)].map(|(mesh, contact)| {
+                        let sharp = mesh.sharp.as_ref().expect("what it was");
+                        let own = OwnBox::of(mesh, contact);
+                        let corners = End::ALL.map(|end| own.corner([end; 3]));
+                        let places = [corners, contact.bounds, sharp.contact.bounds].concat();
+                        (places, mesh.finishes.clone(), sharp.mesh.finishes.clone())
+                    });
+                for (one, other) in shown.0.iter().zip(&made.0) {
+                    // Of the round parts, only the kernel knows exactly how low they go.
+                    assert!(one.abs_diff_eq(*other, 0.05), "{what}: {one} {other}");
+                }
+                assert_eq!(
+                    (shown.1.len(), shown.2.len()),
+                    (made.1.len(), made.2.len()),
+                    "{what}"
+                );
+                let ends = |mesh: &Mesh| -> Vec<_> {
+                    let edges = mesh.before_blends().edges.iter();
+                    edges.flat_map(|edge| edge.ends).collect()
+                };
+                let near = ends(&mesh).into_iter().zip(ends(&exact.mesh));
+                for (one, other) in near {
+                    assert!(one.abs_diff_eq(other, 0.05), "{what}: {one} {other}");
+                }
+            }
+        }
+    }
+
+    fn of_oak(command: &KernelCommand) -> Change {
+        match command {
+            KernelCommand::SetMaterial { coat, .. } => Change::Coat(*coat),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_body_with_blended_edges_has_the_sizes_and_sides_that_it_had() {
+        for example in examples().iter().chain(&timbers()) {
+            let plain = made(example);
+            if blends::flat_edges(&plain.mesh.borders).next().is_none() {
+                continue;
+            }
+            let body = blended(example, Blend::Round, 1);
+            let [before, after] = [&plain, &body].map(|body| Sizes::of(&body.mesh, &body.contact));
+            assert_eq!(before.own, after.own);
+            assert_eq!(before.sides, after.sides);
+            assert_eq!(before.wedge, after.wedge);
+        }
+    }
+
+    #[test]
+    fn a_side_that_runs_into_a_round_part_for_good_offers_nothing_to_pull() {
+        let block = |body, x| cuboid(body, DVec3::X * x, DVec3::new(30.0, 20.0, 10.0));
+        let merge = KernelCommand::BooleanOp {
+            body: BODY,
+            tools: vec![BodyId(99)],
+            operation: Boolean::Union,
+        };
+        let next = block(BodyId(99), 30.0);
+        let next = work_out(&next, &Bodies::new())
+            .ok()
+            .flatten()
+            .expect("made");
+        let rounded = blended(&[block(BODY, 0.0)], Blend::Round, 1);
+        let bodies = Bodies::from([(BODY, rounded), (BodyId(99), next)]);
+        let merged = carried_out(&[merge], bodies);
+        assert!(merged.mesh.sharp.is_none());
+        let sizes = Sizes::of(&merged.mesh, &merged.contact);
+        assert!(!sizes.sides.is_empty() && sizes.sides.len() < 6);
+        for side in sizes.sides {
+            let change = Change::Resize {
+                size: side.size,
+                called: side.axis,
+                length: side.size.within(&sizes.own) + 5.0,
+            };
+            after(&merged, &[change]);
+        }
+    }
+
+    #[test]
+    fn a_blended_timber_can_be_mitred_and_a_blended_triangle_sloped() {
+        let timber = blended(&timbers()[0], Blend::Round, 1);
+        let mitred = mitre(End::Max, (Axis::Y, End::Min), 30.0);
+        assert!(after(&timber, &[mitred]).mesh.sharp.is_some());
+        let sizes = |body: &Body| Sizes::of(&body.mesh, &body.contact);
+        let ramp = blended(&examples()[2], Blend::Bevel, 1);
+        let slope = sizes(&ramp).sloped(Steepness::Angle(50.0));
+        let ramp = after(&ramp, &[slope.expect("a triangle")]);
+        assert!(ramp.mesh.sharp.is_some());
+        let wedge = sizes(&ramp).wedge.expect("still a triangle");
+        assert!((wedge.degrees() - 50.0).abs() < 1e-6);
     }
 
     /// What each face is made of, in order, and which way the grain goes.

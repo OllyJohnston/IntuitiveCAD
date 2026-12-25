@@ -1,11 +1,16 @@
 //! Turns exact solids into the triangles and lines that the GPU draws.
 
+use std::sync::Arc;
+
 use cadrum::{Edge, Error, Face, Solid, Surface, SurfaceKind, Tessellation};
 use glam::{DVec3, Vec3};
 
+use super::blending::Blended;
 use super::shape::Shape;
+use crate::viewport::axes::Axis;
+use crate::viewport::blends::Border;
 use crate::viewport::box_edges;
-use crate::viewport::mesh::{Mesh, OutlineVertex, Vertex, bounds_of};
+use crate::viewport::mesh::{Mesh, OutlineVertex, Sharp, Vertex, bounds_of};
 use crate::viewport::round::Round;
 
 /// Fine enough for curves to look round close up. Lines and triangles must share it, or the edges
@@ -32,19 +37,65 @@ pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
     mesh.rounds = shape.solid.iter_face().filter_map(round_of).collect();
     mesh.middle = Some(shape.solid.center());
     mesh.finishes.clone_from(&shape.finishes);
+    let faces = shape.solid.iter_face();
+    let undersides = faces.filter_map(|face| furthest_on(face, DVec3::NEG_Z));
+    let is_level = |[from, to]: &[DVec3; 2]| (from.z - to.z).abs() < STRAIGHT;
+    mesh.undersides = undersides.filter(is_level).collect();
+    mesh.borders = borders_of(shape);
+    mesh.sharp = shape.blended.as_ref().map(sharp_of).transpose()?;
     mesh.sort_triangles();
     Ok(mesh)
 }
 
+/// What a body with rounded or bevelled edges was before those.
+fn sharp_of(blended: &Blended) -> Result<Arc<Sharp>, Error> {
+    let mesh = mesh_of(&blended.sharp)?;
+    let sharp = Sharp::new(mesh).ok_or(Error::NotOne(0))?;
+    Ok(Arc::new(sharp))
+}
+
+/// All that goes round each of the flat faces.
+pub fn borders_of(shape: &Shape) -> Vec<Border> {
+    let faces = shape.solid.iter_face().filter(|face| {
+        let surface = face.surface();
+        surface.is_some_and(|surface| surface.kind == SurfaceKind::Plane)
+    });
+    let borders = faces.flat_map(|face| {
+        face.iter_edge().filter_map(|edge| {
+            let points = edge.approximation_segments(DETAIL);
+            let middle = middle_of(edge, &points);
+            let points = straight_ends(&points).map_or(points, Vec::from);
+            let look = face.project(middle).1;
+            let near = points.len() / 2;
+            let along = (points[near] - points[near - 1]).try_normalize()?;
+            let beside = middle + look.cross(along) * CLEARANCE;
+            Some(Border {
+                face: shape.names.faces[&face.id()],
+                edge: shape.names.edges[&edge.id()],
+                points,
+                look,
+                is_left: face.project(beside).0.distance(beside) < CLEARANCE / 2.0,
+            })
+        })
+    });
+    borders.collect()
+}
+
 fn add_faces(mesh: &mut Mesh, shape: &Shape) -> Result<(), Error> {
     let source = Solid::mesh([&shape.solid], DETAIL)?;
-    mesh.reach = bounds_of(source.vertices.iter().copied());
+    // Partly round sides reach a little beyond the flat triangles that stand in for them.
+    let ways = Axis::ALL.map(Axis::direction);
+    let ways = ways.into_iter().chain(shape.frame.directions());
+    let ways: Vec<_> = ways.flat_map(|way| [way, -way]).collect();
+    let furthest = shape.solid.iter_face().flat_map(|face| {
+        let ways = ways.iter();
+        ways.filter_map(move |&way| furthest_on(face, way))
+    });
+    let furthest: Vec<_> = furthest.flatten().collect();
+    let points = || source.vertices.iter().chain(&furthest).copied();
+    mesh.reach = bounds_of(points());
     mesh.frame = shape.frame;
-    let own = source
-        .vertices
-        .iter()
-        .map(|point| shape.frame.to_own(*point));
-    mesh.own_reach = bounds_of(own);
+    mesh.own_reach = bounds_of(points().map(|point| shape.frame.to_own(point)));
     mesh.vertices = source
         .vertices
         .iter()
@@ -109,6 +160,39 @@ fn add_edges(mesh: &mut Mesh, shape: &Shape) {
         // The parts still have a seam between them, which cuts edges in two that are really one.
         box_edges::join_up(&mut mesh.edges);
         box_edges::join_up(&mut mesh.hollows);
+    }
+}
+
+/// The line, or the point twice over, where a partly round face goes furthest in one direction, if
+/// that is not at one of its edges.
+fn furthest_on(face: &Face, way: DVec3) -> Option<[DVec3; 2]> {
+    let Surface {
+        origin,
+        axis_z: axis,
+        kind,
+        ..
+    } = face.surface()?;
+    let is_there = |point: &DVec3| face.project(*point).0.distance(*point) < STRAIGHT;
+    let is_outside = |point: DVec3| face.project(point).1.dot(way) > 0.0;
+    match kind {
+        SurfaceKind::Sphere { radius } => {
+            let point = origin + way * radius;
+            (is_there(&point) && is_outside(point)).then_some([point; 2])
+        }
+        SurfaceKind::Cylinder { radius } if round_of(face).is_none() => {
+            let out = way.reject_from_normalized(axis).try_normalize()? * radius;
+            let ends = face
+                .iter_edge()
+                .flat_map(|edge| [edge.start_point(), edge.end_point()]);
+            let along = ends.map(|end| (end - origin).dot(axis));
+            let (low, high) = along.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| {
+                (low.min(at), high.max(at))
+            });
+            let ends = [low, high].map(|along| origin + axis * along + out);
+            let is_whole = ends.iter().all(is_there) && is_outside(ends[0]);
+            is_whole.then_some(ends)
+        }
+        _ => None,
     }
 }
 

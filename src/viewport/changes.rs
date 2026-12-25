@@ -1,6 +1,8 @@
 //! The ways to change a body that is in place, and what each makes of a mesh. The kernel works the
 //! same changes out exactly, a moment later.
 
+use std::sync::Arc;
+
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
 
@@ -131,12 +133,44 @@ impl Change {
         }
     }
 
-    /// The same body after the change, unless nothing is left of it.
+    /// Whether some sides move and others do not, so that rounded and bevelled edges between them have
+    /// to be made again. That takes the kernel.
+    pub fn is_uneven(self) -> bool {
+        match self {
+            Self::Resize { .. } | Self::Mitre(_) | Self::Slope(_) => true,
+            Self::Move(_) | Self::Scale(_) | Self::Rotate(_) | Self::Coat(_) => false,
+        }
+    }
+
+    /// The same body after the change, unless nothing is left of it or only the kernel can tell.
     pub fn apply(self, mesh: &Mesh, contact: &FloorContact) -> Option<(Mesh, FloorContact)> {
-        let (own, position) = (OwnBox::of(mesh, contact), position_of(mesh, contact));
+        if let Self::Rotate(rotation) = self {
+            return rotation.apply(mesh, contact);
+        }
+        let position = position_of(mesh, contact);
+        let Some(sharp) = &mesh.sharp else {
+            return self.apply_about(position, mesh, contact);
+        };
+        if self.is_uneven() {
+            return None;
+        }
+        let (mut changed, contact) = self.apply_about(position, mesh, contact)?;
+        let sharp = self.apply_about(position, &sharp.mesh, &sharp.contact)?;
+        changed.sharp = Some(Arc::new(sharp.into()));
+        Some((changed, contact))
+    }
+
+    /// The same for a body placed by its `position`, unless it is turned.
+    fn apply_about(
+        self,
+        position: DVec3,
+        mesh: &Mesh,
+        contact: &FloorContact,
+    ) -> Option<(Mesh, FloorContact)> {
+        let own = OwnBox::of(mesh, contact);
         if let Self::Slope(slope) = self {
             slope.applied(mesh, &own)?;
-            return slope.as_resize(&own).apply(mesh, contact);
+            return slope.as_resize(&own).apply_about(position, mesh, contact);
         }
         let goes_to = |point| self.goes_to(point, &own, position);
         let after = self.own_box(own, position);
@@ -146,8 +180,7 @@ impl Change {
             return None;
         }
         let mut changed = match self {
-            Self::Rotate(rotation) => return rotation.apply(mesh, contact),
-            Self::Slope(_) => return None,
+            Self::Rotate(_) | Self::Slope(_) => return None,
             Self::Coat(coat) => return Some((mesh.coated(coat, &own), contact.clone())),
             Self::Move(by) => mesh.moved(by),
             Self::Scale(_) => mesh.reshaped(goes_to),

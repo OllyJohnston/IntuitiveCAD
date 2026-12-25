@@ -1,7 +1,8 @@
 //! What the strips above the toolbar have in common: where they sit, and how Tab reaches them.
 
 use egui::{
-    Align2, Area, FocusDirection, Frame, Id, Key, Modifiers, Rect, Response, Ui, UiBuilder, Vec2,
+    Align2, Area, Button, FocusDirection, Frame, Id, Key, Modifiers, Popup, Rect, Response, Ui,
+    UiBuilder, Vec2,
 };
 
 use super::{BACKDROP, PANEL_GAP, length_box, to_color};
@@ -12,6 +13,9 @@ const PADDING: i8 = 8;
 pub const NAME_GAP: f32 = 6.0;
 pub const NUMBER_GAP: f32 = 12.0;
 const NUMBER_SIZE: Vec2 = Vec2::new(72.0, 22.0);
+/// Between what a strip is about, its numbers and its button.
+pub const PART_GAP: f32 = 14.0;
+const BUTTON: Vec2 = Vec2::new(72.0, 26.0);
 
 /// What a strip remembers from one frame to the next.
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,6 +75,25 @@ pub fn show<R>(
         shown.inner
     });
     (shown.response.rect, shown.inner)
+}
+
+/// Draws the button that ends an edit, and returns whether to keep that, for which Enter does as well.
+pub fn keep(ui: &mut Ui, is_possible: bool, numbers: &[&Response]) -> bool {
+    let button = Button::new("Keep").min_size(BUTTON);
+    let button = ui.add_enabled(is_possible, button);
+    let button = button.on_hover_text("Enter keeps it, and Escape puts it back.");
+    button.clicked() || (is_possible && is_entered(ui, numbers))
+}
+
+/// Whether Enter was pressed, and not for a list or a button somewhere else.
+fn is_entered(ui: &Ui, numbers: &[&Response]) -> bool {
+    let is_here = numbers
+        .iter()
+        .any(|number| number.has_focus() || number.lost_focus());
+    let is_free = is_here || ui.memory(|memory| memory.focused().is_none());
+    is_free
+        && !Popup::is_any_open(ui.ctx())
+        && super::went_down(ui.ctx(), Key::Enter, Modifiers::is_none)
 }
 
 /// Makes Tab start with the first number, rather than whichever button comes first in the window.

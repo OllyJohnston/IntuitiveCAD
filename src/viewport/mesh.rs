@@ -2,13 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DVec3, Vec3};
 
+use super::blends::Border;
 use super::box_edges::Edge;
 use super::changes::rounding;
 use super::finish::{Coat, Finish};
+use super::floor_contact::FloorContact;
 use super::frame::{Frame, OwnBox};
 use super::picking::{Part, Ray};
 use super::round::Round;
@@ -93,13 +96,47 @@ pub struct Mesh {
     pub finishes: BTreeMap<u32, Finish>,
     /// The point it would balance on, for a body from the kernel.
     pub middle: Option<DVec3>,
+    /// The lines where sides that are only partly round are as low as they go, for a body from the
+    /// kernel that has not been turned since.
+    pub undersides: Vec<[DVec3; 2]>,
     /// Every sharp edge, curved ones included, as a list of lines.
     pub outline: Vec<OutlineVertex>,
+    /// What goes round each flat face, for a body from the kernel.
+    pub borders: Vec<Border>,
+    /// What it was before any of its edges were rounded or bevelled, if some are. Its sizes are
+    /// those of that.
+    pub sharp: Option<Arc<Sharp>>,
     /// Empty until the triangles are sorted.
     tree: TriangleTree,
 }
 
+/// A body as it was with all of its edges sharp.
+#[derive(Clone, Debug)]
+pub struct Sharp {
+    pub mesh: Mesh,
+    pub contact: FloorContact,
+}
+
+impl From<(Mesh, FloorContact)> for Sharp {
+    fn from((mesh, contact): (Mesh, FloorContact)) -> Self {
+        Self { mesh, contact }
+    }
+}
+
+impl Sharp {
+    /// Returns `None` for a mesh with no triangles.
+    pub fn new(mesh: Mesh) -> Option<Self> {
+        let contact = FloorContact::of(&mesh)?;
+        Some(Self { mesh, contact })
+    }
+}
+
 impl Mesh {
+    /// The body as it was with all of its edges sharp, which is what its sizes are of.
+    pub fn before_blends(&self) -> &Self {
+        self.sharp.as_ref().map_or(self, |sharp| &sharp.mesh)
+    }
+
     /// The corners of every triangle, in double precision for picking.
     pub fn triangles(&self) -> impl Iterator<Item = [DVec3; 3]> {
         let triangles = self.indices.as_chunks().0;
@@ -171,6 +208,7 @@ impl Mesh {
     pub fn turned(&self, turn: DMat3, pivot: DVec3) -> Self {
         let mut turned = self.with_points(|point| pivot + turn * (point - pivot));
         turned.turn_sides(|normal| turn * normal);
+        turned.undersides.clear();
         turned.frame = turned.frame.turned(turn, pivot);
         turned.carry_finishes(|finish| finish.turned(turn, pivot));
         turned
@@ -201,6 +239,9 @@ impl Mesh {
         }
         for edge in self.edges.iter_mut().chain(&mut self.hollows) {
             edge.faces = edge.faces.map(&looks);
+        }
+        for border in &mut self.borders {
+            border.look = looks(border.look);
         }
     }
 
@@ -261,8 +302,12 @@ impl Mesh {
         let edges = mesh.edges.iter_mut().chain(&mut mesh.hollows);
         let edges = edges.flat_map(|edge| &mut edge.ends);
         let rounds = mesh.rounds.iter_mut().flat_map(|round| &mut round.ends);
+        let borders = mesh.borders.iter_mut();
+        let borders = borders.flat_map(|border| &mut border.points);
+        let undersides = mesh.undersides.iter_mut().flatten();
         let others = mesh.reach.iter_mut().flatten().chain(&mut mesh.middle);
-        for point in edges.chain(rounds).chain(others) {
+        let others = others.chain(undersides);
+        for point in edges.chain(rounds).chain(borders).chain(others) {
             *point = goes_to(*point);
         }
         mesh
@@ -282,7 +327,7 @@ impl Mesh {
             .filter(move |(edge, _)| match part {
                 Part::Whole => true,
                 Part::Edge(chosen) => *edge == chosen,
-                Part::Face(_) => false,
+                Part::Face(_) | Part::NewFaces(_) => false,
             })
             .map(|(_, ends)| ends)
     }
@@ -291,6 +336,7 @@ impl Mesh {
         match part {
             Part::Whole => true,
             Part::Face(face) => self.vertices.iter().any(|vertex| vertex.face == face),
+            Part::NewFaces(first) => self.vertices.iter().any(|vertex| vertex.face >= first),
             Part::Edge(edge) => self.outline.iter().any(|end| end.edge == edge),
         }
     }

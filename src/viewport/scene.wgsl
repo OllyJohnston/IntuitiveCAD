@@ -15,9 +15,9 @@ struct VertexInput {
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
     @location(3) face: u32,
-    /// The rest is the same all over a body: the one face to light up, how strongly to tint
-    /// everything, and how solid the body looks.
-    @location(4) lit_face: u32,
+    /// The rest is the same all over a body: the one face to light up and the first of those to tint,
+    /// how strongly to do that, and how solid the body looks.
+    @location(4) lit_and_first_tinted: vec2<u32>,
     @location(5) tint_and_opacity: vec2<f32>,
     /// Where in the material this is, in millimetres, with X along the grain or the way it is
     /// brushed.
@@ -49,7 +49,9 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.clip_position = scene.view_projection * vec4<f32>(in.position, 1.0);
     out.normal = in.normal;
     out.color = in.color;
-    let tint = select(in.tint_and_opacity.x, 1.0, in.face == in.lit_face);
+    let is_tinted = in.face >= in.lit_and_first_tinted.y;
+    let own = select(0.0, in.tint_and_opacity.x, is_tinted);
+    let tint = select(own, 1.0, in.face == in.lit_and_first_tinted.x);
     out.tint_and_opacity = vec2<f32>(tint, in.tint_and_opacity.y);
     out.at = in.at;
     out.material = in.material;

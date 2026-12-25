@@ -9,6 +9,7 @@ use egui::{
 use glam::DVec3;
 
 use super::angle_marks::LIT_COLOR;
+use super::edge_strip::{self, Blends};
 use super::strip::{self, Numbers};
 use super::{length_box, mitre_strip, to_color};
 use crate::mover::REACH;
@@ -42,6 +43,8 @@ pub struct Place {
     pub turning: Turning,
     /// What the saw is set to for the end being mitred, in degrees.
     pub cut: f64,
+    /// The edges being rounded or bevelled.
+    pub blends: Option<Blends>,
 }
 
 /// What a body is being turned about, and how far.
@@ -63,6 +66,7 @@ pub enum Entry {
     /// Where to turn it about, unless that is the middle.
     Pivot(Option<DVec3>),
     Mitre(mitre_strip::Entered),
+    Blend(edge_strip::Entered),
     /// A new angle for the slope of a triangle.
     Slope(Steepness),
 }
@@ -124,6 +128,11 @@ pub fn show(
             Edit::Mitre => {
                 let takes_typing = |ui: &Ui| takes_typing(ui, enter_sizes);
                 mitre_strip::show(ui, numbers, place.cut, takes_typing).map(Entry::Mitre)
+            }
+            Edit::Blend => {
+                let takes_typing = |ui: &Ui| takes_typing(ui, enter_sizes);
+                let entered = edge_strip::show(ui, numbers, place.blends?, unit, takes_typing);
+                entered.map(Entry::Blend)
             }
         });
         rows.inner
@@ -280,6 +289,7 @@ mod tests {
     use crate::ui::toolbar::{self, Tools};
     use crate::ui::{PANEL_GAP, SMALLEST_WINDOW};
     use crate::viewport::axes::WorkPlane;
+    use crate::viewport::blends::Blend;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::FloorContact;
     use crate::viewport::mesh::Mesh;
@@ -309,7 +319,8 @@ mod tests {
         dragged_by: DVec3,
         turning: Turning,
         cut: f64,
-        /// How many times it was said to keep that.
+        blends: Blends,
+        /// How many times it was said to keep one of those.
         kept: usize,
         /// Every angle and pivot asked for.
         turns: Vec<Entry>,
@@ -347,6 +358,12 @@ mod tests {
                     degrees: 0.0,
                 },
                 cut: 45.0,
+                blends: Blends {
+                    blend: Blend::Round,
+                    size: 8.0,
+                    count: 2,
+                    most: 19.9,
+                },
                 kept: 0,
                 turns: Vec::new(),
                 unit: LengthUnit::Millimetre,
@@ -381,6 +398,7 @@ mod tests {
                     scale: self.scale,
                     turning: self.turning,
                     cut: self.cut,
+                    blends: Some(self.blends),
                 };
                 let enter = &mut self.enter_sizes;
                 let (strip, change) =
@@ -393,6 +411,11 @@ mod tests {
                     }
                     Some(Entry::Mitre(entered)) => {
                         self.cut = entered.cut.unwrap_or(self.cut);
+                        self.kept += usize::from(entered.is_done);
+                    }
+                    Some(Entry::Blend(entered)) => {
+                        self.blends.blend = entered.blend.unwrap_or(self.blends.blend);
+                        self.blends.size = entered.size.unwrap_or(self.blends.size);
                         self.kept += usize::from(entered.is_done);
                     }
                     Some(Entry::Slope(to)) => self.slopes.push((self.body, to)),
@@ -558,6 +581,48 @@ mod tests {
         rig.with(|screen, ui| screen.click("Keep", 0, ui));
         rig.settle();
         assert_eq!((rig.cut, rig.kept), (45.0, 1));
+    }
+
+    fn blending() -> Rig {
+        let mut rig = Rig::new(START);
+        rig.enter_sizes = true;
+        rig.change_to(Edit::Blend);
+        rig
+    }
+
+    #[test]
+    fn edges_can_be_rounded_or_bevelled_by_a_size_typed_at_once() {
+        let mut rig = blending();
+        for words in ["Round", "Bevel", "8", "Keep", "2 edges, up to 19.9 mm"] {
+            assert!(rig.screen.shows(words), "{words} in {:?}", rig.screen.words);
+        }
+        rig.with(|screen, ui| screen.type_in("4.5", ui));
+        rig.settle();
+        assert_eq!((rig.blends.size, rig.kept), (4.5, 0));
+        rig.press(Key::Enter);
+        rig.settle();
+        assert_eq!((rig.blends.size, rig.kept), (4.5, 1));
+        for (words, blend) in [("Bevel", Blend::Bevel), ("Round", Blend::Round)] {
+            rig.with(|screen, ui| screen.click(words, 0, ui));
+            rig.settle();
+            assert_eq!((rig.blends.blend, rig.kept), (blend, 1));
+        }
+        rig.with(|screen, ui| screen.click("Keep", 0, ui));
+        assert_eq!(rig.kept, 2);
+    }
+
+    #[test]
+    fn without_any_edges_there_is_nothing_to_keep() {
+        let mut rig = blending();
+        rig.blends.count = 0;
+        rig.settle();
+        assert!(rig.screen.shows("Click an edge of the object"));
+        rig.press(Key::Enter);
+        rig.with(|screen, ui| screen.click("Keep", 0, ui));
+        assert_eq!(rig.kept, 0);
+        rig.blends.count = 1;
+        rig.settle();
+        assert!(rig.screen.shows("1 edge, up to 19.9 mm"));
     }
 
     #[test]

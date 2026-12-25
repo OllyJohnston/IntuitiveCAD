@@ -1,11 +1,13 @@
 //! Turning a body about a point.
 
+use std::sync::Arc;
+
 use glam::{DMat3, DVec3};
 use serde::{Deserialize, Serialize};
 
 use super::axes::Axis;
 use super::floor_contact::{FloorContact, Standing};
-use super::mesh::Mesh;
+use super::mesh::{Mesh, Sharp};
 
 /// In degrees.
 pub const FULL_TURN: f64 = 360.0;
@@ -53,7 +55,12 @@ impl Rotation {
         } else {
             0.0
         };
-        let settled = turned.settled(bounds, lift);
+        let mut settled = turned.settled(bounds, lift);
+        if let Some(sharp) = &mesh.sharp {
+            let sharp = sharp.mesh.turned(turn, pivot);
+            let sharp = Sharp::new(sharp.settled(sharp.exact_bounds()?, lift))?;
+            settled.sharp = Some(Arc::new(sharp));
+        }
         let contact = FloorContact::of(&settled)?;
         Some((settled, contact))
     }

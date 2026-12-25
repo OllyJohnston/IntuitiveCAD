@@ -60,7 +60,7 @@ impl CutMark {
             format!("{} side", unit.describe(fence.edge.length()))
         });
         let held = cut.fence.and_then(|fence| {
-            let edges = edges_held(&bodies[measured], &fence);
+            let edges = edges_held(bodies[measured].before_blends(), &fence);
             let lines = edges.filter_map(|edge| line_along(camera, viewport, edge, bodies));
             // With the body on both sides of it, a fence beside it would hide some of that.
             let lines = lines.filter(|line| line.away != Vec2::ZERO);

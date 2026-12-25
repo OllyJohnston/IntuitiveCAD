@@ -12,7 +12,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever files from before could no longer be read as they are.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
 const NEWER: &str = "It was made with a newer version of IntuitiveCAD.";
 const UNWRITABLE: &str = "Something in the project cannot be put in a file.";
@@ -171,6 +171,7 @@ mod tests {
     use crate::kernel::protocol::{BodyId, Boolean, KernelCommand};
     use crate::units::LengthUnit;
     use crate::viewport::axes::Axis;
+    use crate::viewport::blends::{Blend, Blending};
     use crate::viewport::changes::{End, Size};
     use crate::viewport::finish::{Coat, Material};
     use crate::viewport::rotation::Rotation;
@@ -187,6 +188,24 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let names = [
+            r#"{"between":[2,5],"nth":0}"#,
+            r#"{"between":[0,7],"nth":1}"#,
+        ];
+        let names = names.map(|name| serde_json::from_str(name).expect("a name"));
+        let blends = Blend::ALL.map(|blend| KernelCommand::BlendEdges {
+            body: BODY,
+            blending: Blending {
+                edges: names.to_vec(),
+                blend,
+                size: 0.1 + 0.2,
+            },
+        });
+        blends.into_iter().chain(third_edits()).collect()
+    }
+
+    /// Those of the third version, in which no edge could be bevelled.
+    fn third_edits() -> Vec<KernelCommand> {
         edits_with(Material::all())
     }
 
@@ -370,10 +389,11 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 3] = [
+        let versions: [(&[u8], _); 4] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
-            (include_bytes!("testdata/version_3.icad"), every_edit()),
+            (include_bytes!("testdata/version_3.icad"), third_edits()),
+            (include_bytes!("testdata/version_4.icad"), every_edit()),
         ];
         for (file, edits) in versions {
             let (_folder, path) = folder();
@@ -458,7 +478,7 @@ mod tests {
         ] {
             assert_eq!(damaged.as_deref(), Some(UNREADABLE));
         }
-        let newer = changed(r#""version":3"#, r#""extra":[],"version":4"#);
+        let newer = changed(r#""version":4"#, r#""extra":[],"version":5"#);
         assert_eq!(newer.as_deref(), Some(NEWER));
     }
 }

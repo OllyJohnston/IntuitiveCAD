@@ -420,7 +420,7 @@ fn measures(
     unit: LengthUnit,
 ) -> [Vec<Measure>; 2] {
     let mut measures: Vec<Measure> = Vec::new();
-    let sides = sides_of(camera, &bodies[measured], unit);
+    let sides = sides_of(camera, bodies[measured].before_blends(), unit);
     let sight = camera.sight_to(middle_of(&sides)).normalize();
     let is_straight_on = |Side { edge, .. }: &Side| {
         let mut faces = edge.faces.iter();

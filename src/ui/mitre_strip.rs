@@ -1,13 +1,10 @@
 //! The numbers and the button on the strip while the end of a timber is being mitred.
 
-use egui::{Button, Key, Modifiers, Popup, Response, Ui, Vec2, vec2};
+use egui::Ui;
 
 use super::length_box;
-use super::strip::{self, Numbers};
+use super::strip::{self, Numbers, PART_GAP};
 
-const BUTTON: Vec2 = vec2(72.0, 26.0);
-/// Between what the strip is about, the numbers and the button.
-const PART_GAP: f32 = 14.0;
 /// Two square ends make a straight line.
 const STRAIGHT: f64 = 180.0;
 
@@ -45,25 +42,12 @@ pub fn show(
         let corner = corner.on_hover_text("The corner that two pieces cut like this make.");
         numbers.push(&corner);
         ui.add_space(PART_GAP);
-        let keep = ui.add(Button::new("Keep").min_size(BUTTON));
-        let keep = keep.on_hover_text("Enter keeps it, and Escape puts it back.");
         let typed = typed.or(joined.map(|corner| (STRAIGHT - corner) / 2.0));
-        let is_done = keep.clicked() || is_entered(ui, &[&saw, &corner]);
+        let is_done = strip::keep(ui, true, &[&saw, &corner]);
         (typed.is_some() || is_done).then_some(Entered {
             cut: typed,
             is_done,
         })
     })
     .inner
-}
-
-/// Whether Enter was pressed, and not for a list or a button somewhere else.
-fn is_entered(ui: &Ui, numbers: &[&Response]) -> bool {
-    let is_here = numbers
-        .iter()
-        .any(|number| number.has_focus() || number.lost_focus());
-    let is_free = is_here || ui.memory(|memory| memory.focused().is_none());
-    is_free
-        && !Popup::is_any_open(ui.ctx())
-        && super::went_down(ui.ctx(), Key::Enter, Modifiers::is_none)
 }

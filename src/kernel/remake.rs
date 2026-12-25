@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use cadrum::{Edge, Face, Solid, Surface, SurfaceKind, Tessellation};
 use glam::DVec3;
 
-use super::shape::{Names, Outcome, Shape, check_length, check_point, explain};
+use super::shape::{Outcome, Shape, check_length, check_point, explain};
 use crate::viewport::stretch::Remake;
 
 impl Shape {
@@ -69,16 +69,14 @@ impl Shape {
                 .map(|(new, old)| (new, names[&old]))
                 .collect()
         };
-        let names = Names {
-            next: self.names.next,
-            faces: numbers(faces, &self.names.faces),
-            edges: numbers(edges, &self.names.edges),
-        };
+        let faces = numbers(faces, &self.names.faces);
+        let names = self.names.on(faces, numbers(edges, &self.names.edges));
         Self {
             solid,
             names,
             frame: self.frame,
             finishes: self.finishes_after(|finish| finish),
+            blended: None,
         }
     }
 }

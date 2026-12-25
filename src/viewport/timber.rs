@@ -166,7 +166,7 @@ pub struct Mitre {
 impl Mitre {
     /// The box of its own that a body is in once it has been mitred, if that can be done.
     pub fn applied(self, mesh: &Mesh, own: &OwnBox) -> Option<OwnBox> {
-        Mitres::of(mesh, own.frame, own.reach)?;
+        Mitres::of(mesh.before_blends(), own.frame, own.reach)?;
         own.mitred(self)
     }
 }
@@ -209,6 +209,7 @@ impl Timber {
 
     /// Which end of the timber a face is, if it is one and can be mitred.
     pub fn end_of(mesh: &Mesh, own: &OwnBox, face: u32) -> Option<Facing> {
+        let mesh = mesh.before_blends();
         Mitres::of(mesh, own.frame, own.reach)?;
         let mut vertices = mesh.vertices.iter();
         let looks = vertices

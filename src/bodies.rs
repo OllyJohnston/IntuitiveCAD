@@ -1,6 +1,8 @@
 //! What the app knows of the kernel's bodies: how to draw them, and how they stand.
 
-use crate::kernel::protocol::{BodyId, KernelResult, Updated};
+use std::mem;
+
+use crate::kernel::protocol::{BodyId, KernelResult, Tried, Updated};
 use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
@@ -113,6 +115,47 @@ impl<G> Bodies<G> {
         self.meshes[index] = mesh;
     }
 
+    /// Shows a body as the kernel has worked out that an edit would make it, which is what these
+    /// changes come to if they can be told in such words.
+    pub fn show_tried(
+        &mut self,
+        body: BodyId,
+        changes: Vec<Change>,
+        Tried { mesh, contact }: Tried,
+        upload: impl FnOnce(&Mesh) -> G,
+    ) {
+        let Some(index) = self.index_of(body) else {
+            return;
+        };
+        self.uploads[index] = upload(&mesh);
+        let shown_mesh = mem::replace(&mut self.meshes[index], mesh);
+        let shown_contact = mem::replace(&mut self.contacts[index], contact);
+        let settled = self.settled[index].get_or_insert(Settled {
+            mesh: shown_mesh,
+            contact: shown_contact,
+            changes: Vec::new(),
+        });
+        settled.changes = changes;
+    }
+
+    /// Counts a body as being the way it is shown, as the kernel is about to say that it is.
+    pub fn accept(&mut self, body: BodyId) {
+        if let Some(index) = self.index_of(body) {
+            self.settled[index] = None;
+        }
+    }
+
+    /// Shows a body the way that the kernel last said it was.
+    pub fn restore(&mut self, body: BodyId, upload: impl FnOnce(&Mesh) -> G) {
+        if let Some(index) = self.index_of(body)
+            && let Some(settled) = self.settled[index].take()
+        {
+            self.uploads[index] = upload(&settled.mesh);
+            self.meshes[index] = settled.mesh;
+            self.contacts[index] = settled.contact;
+        }
+    }
+
     /// Takes in what the kernel has done.
     pub fn apply(&mut self, result: KernelResult, upload: impl Fn(&Mesh) -> G) {
         match result {
@@ -146,7 +189,7 @@ impl<G> Bodies<G> {
             KernelResult::ProjectSaved { path, .. } => log::info!(path:?; "Project saved"),
             KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
             KernelResult::BodyDeleted { body } => self.remove(body),
-            KernelResult::FitChecked { .. } | KernelResult::Spare(_) => {}
+            KernelResult::Tried(_) | KernelResult::FitChecked { .. } | KernelResult::Spare(_) => {}
             KernelResult::KernelError {
                 command, message, ..
             } => {
@@ -303,6 +346,40 @@ mod tests {
         bodies.show_changed(BodyId(2), up(1.0), |_| 31.0);
         assert_eq!(listed(&bodies), [(1, 10.0), (2, 31.0)]);
         bodies.show_changed(BodyId(9), up(1.0), |_| unreachable!("no such body"));
+    }
+
+    #[test]
+    fn a_body_is_shown_as_it_was_tried_until_that_is_kept_or_put_back() {
+        let tried = |size| {
+            let KernelResult::MeshUpdate { mesh, contact, .. } = update(1, size, None) else {
+                unreachable!("a mesh");
+            };
+            Tried {
+                mesh: *mesh,
+                contact,
+            }
+        };
+        let height = |mesh: &Mesh| mesh.vertices[2].position.z;
+        let mut bodies = bodies([update(1, 10.0, None)]);
+        bodies.show_tried(BodyId(1), vec![], tried(20.0), height);
+        bodies.show_tried(BodyId(1), vec![], tried(30.0), height);
+        // There is nothing else to show it by, and that must not bring back what it was.
+        bodies.show_changed(BodyId(1), vec![], |_| unreachable!("nothing changed"));
+        assert_eq!(listed(&bodies), [(1, 30.0)]);
+        assert_eq!(height(bodies.as_made(0)), 10.0);
+        bodies.restore(BodyId(1), height);
+        assert_eq!(listed(&bodies), [(1, 10.0)]);
+
+        bodies.show_tried(BodyId(1), up(5.0), tried(40.0), height);
+        bodies.show_changed(BodyId(1), up(5.0), |_| unreachable!("that is shown"));
+        bodies.show_changed(BodyId(1), vec![], height);
+        assert_eq!(listed(&bodies), [(1, 10.0)]);
+
+        bodies.show_tried(BodyId(1), vec![], tried(20.0), height);
+        bodies.accept(BodyId(1));
+        bodies.restore(BodyId(1), |_| unreachable!("that is how it is"));
+        bodies.show_changed(BodyId(1), up(5.0), height);
+        assert_eq!(listed(&bodies), [(1, 25.0)]);
     }
 
     #[test]

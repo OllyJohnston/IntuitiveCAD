@@ -91,7 +91,7 @@ pub fn angle_marks(
     measured: usize,
     scale: f32,
 ) -> [Vec<AngleMark>; 2] {
-    let corners = facing_corners(camera, &bodies[measured]);
+    let corners = facing_corners(camera, bodies[measured].before_blends());
     let view = View {
         camera,
         viewport,
@@ -167,7 +167,7 @@ impl View<'_> {
 
     /// The one to light up out of those at the ends of an edge.
     fn lit_arc(&self, measured: usize, edge: [DVec3; 2]) -> Option<Arc> {
-        let mut corners = facing_corners(self.camera, &self.bodies[measured]);
+        let mut corners = facing_corners(self.camera, self.bodies[measured].before_blends());
         corners.retain(|corner| {
             let is_at = |end: &DVec3| end.abs_diff_eq(corner.at, SAME_PLACE);
             !corner.is_inward && edge.iter().any(is_at)
@@ -209,7 +209,7 @@ pub fn light_corner<'a>(
 
 /// Where in the view the corners are that have an angle to show, in points.
 pub fn corners_shown(camera: &Camera, viewport: DVec2, body: &Mesh, scale: f32) -> Vec<Pos2> {
-    let corners = facing_corners(camera, body).into_iter();
+    let corners = facing_corners(camera, body.before_blends()).into_iter();
     let places = corners.filter_map(|corner| camera.pixel_of(corner.at, viewport));
     places.map(|at| to_point(at, scale)).collect()
 }

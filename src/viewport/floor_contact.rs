@@ -63,7 +63,11 @@ impl FloorContact {
             z => Standing::Below(-z),
         };
         let passes_through = matches!(standing, Standing::Below(_)) && max.z > TOLERANCE;
-        let lowest = || round_sides().filter_map(Round::lowest);
+        let partly_round = mesh.undersides.iter().copied();
+        let lowest = || {
+            let round = round_sides().filter_map(Round::lowest);
+            round.chain(partly_round.clone())
+        };
         let resting: Vec<_> = lowest()
             .filter(|ends| ends.iter().all(|end| is_level(*end, min.z)))
             .collect();

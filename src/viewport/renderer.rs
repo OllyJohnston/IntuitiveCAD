@@ -202,13 +202,15 @@ pub struct Scene<'a> {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct Look {
     lit_face: u32,
+    /// The tint is only for the faces from this number on.
+    first_tinted: u32,
     tint: f32,
     opacity: f32,
 }
 
 impl Look {
     const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![4 => Uint32, 5 => Float32x2];
+        wgpu::vertex_attr_array![4 => Uint32x2, 5 => Float32x2];
 
     const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Self>() as wgpu::BufferAddress,
@@ -218,6 +220,7 @@ impl Look {
 
     const PLAIN: Self = Self {
         lit_face: u32::MAX,
+        first_tinted: 0,
         tint: 0.0,
         opacity: 1.0,
     };
@@ -235,6 +238,11 @@ impl Look {
             },
             Part::Face(lit_face) => Self {
                 lit_face,
+                ..Self::PLAIN
+            },
+            Part::NewFaces(first_tinted) => Self {
+                first_tinted,
+                tint: BODY_TINT,
                 ..Self::PLAIN
             },
             // Lines are lit by the guides.
@@ -791,6 +799,23 @@ mod tests {
         for other in [[20.0, 10.0, 10.0], [10.0, 10.0, 20.0]] {
             let other = image.at(pixel_at(&camera, other));
             assert!(!is_orange(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_faces_that_came_last_are_tinted_when_those_are_shown() {
+        let camera = front_right(70.0);
+        let faces = [[10.0, 0.0, 10.0], [20.0, 10.0, 10.0], [10.0, 10.0, 20.0]];
+        let block = block();
+        let number = |at: [f64; 3]| {
+            let ray = camera.ray(pixel_at(&camera, at), VIEWPORT);
+            block.face_under(ray).expect("in view").1
+        };
+        let first = faces.map(number)[1];
+        let image = shot(&camera, Some(Part::NewFaces(first)), None);
+        for face in faces {
+            let is_tinted = is_orange(image.at(pixel_at(&camera, face)));
+            assert_eq!(is_tinted, number(face) >= first, "{face:?}");
         }
     }
 

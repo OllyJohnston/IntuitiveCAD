@@ -11,7 +11,8 @@ use cadrum::{Solid, Tessellation};
 
 use super::project_file::{self, Copied};
 use super::protocol::{
-    BodyId, Found, KernelCommand, KernelResult, Past, SpareCommand, SpareNews, StepId, Updated,
+    BodyId, Found, KernelCommand, KernelResult, Past, SpareCommand, SpareNews, StepId, Tried,
+    Updated,
 };
 use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
@@ -94,6 +95,7 @@ impl Modeler {
                     .map_err(explain)?;
                 save(path, &file)
             }
+            KernelCommand::Try(edit) => Ok(KernelResult::Tried(self.attempt(&edit))),
             KernelCommand::CheckFit { bodies } => {
                 let fit = Shape::fit(&self.shapes(&bodies)?)?;
                 Ok(KernelResult::FitChecked { bodies, fit })
@@ -127,6 +129,16 @@ impl Modeler {
             }
             edit => self.edit(edit),
         }
+    }
+
+    /// Works out what an edit would make of its body.
+    fn attempt(&self, edit: &KernelCommand) -> Outcome<Box<Tried>> {
+        let made = work_out(edit, &self.bodies).map_err(in_words)?;
+        let made = made.ok_or(GONE)?;
+        Ok(Box::new(Tried {
+            mesh: made.mesh.clone(),
+            contact: made.contact.clone(),
+        }))
     }
 
     fn see_to_spares(&mut self, command: SpareCommand) -> Outcome<KernelResult> {
@@ -173,10 +185,7 @@ impl Modeler {
             return Err("A body cannot be combined with itself.".into());
         }
         let from = inputs(&edit, &self.bodies);
-        let made = work_out(&edit, &self.bodies).map_err(|trouble| match trouble {
-            Trouble::Resting => GONE.into(),
-            Trouble::Failed(reason) => reason,
-        })?;
+        let made = work_out(&edit, &self.bodies).map_err(in_words)?;
         apply(&edit, made.clone(), &mut self.bodies);
         let step = self.timeline.add(edit);
         let result = made.as_ref().map_or_else(
@@ -272,6 +281,13 @@ impl Modeler {
     }
 }
 
+fn in_words(trouble: Trouble) -> String {
+    match trouble {
+        Trouble::Resting => GONE.into(),
+        Trouble::Failed(reason) => reason,
+    }
+}
+
 fn changes(before: &Bodies, after: &Bodies) -> KernelResult {
     let updated = updated(before, after);
     let removed = before.keys().filter(|&body| !after.contains_key(body));
@@ -312,6 +328,7 @@ mod tests {
     use super::*;
     use crate::mover::Anchor;
     use crate::viewport::axes::Axis;
+    use crate::viewport::blends::{self, Blend, Blending, EdgeRef};
     use crate::viewport::changes::{End, Size};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::frame::OwnBox;
@@ -960,12 +977,10 @@ mod tests {
         assert!((shape.solid.volume() - volume).abs() < 1e-6 * volume);
         let faces: HashSet<_> = shape.solid.iter_face().map(cadrum::Face::id).collect();
         assert_eq!(shape.names.faces.len(), faces.len());
-        let names = shape.names.faces.values().chain(shape.names.edges.values());
-        let names: HashSet<_> = names.collect();
-        assert_eq!(
-            names.len(),
-            shape.names.faces.len() + shape.names.edges.len()
-        );
+        for names in [&shape.names.faces, &shape.names.edges] {
+            let different: HashSet<_> = names.values().collect();
+            assert_eq!(different.len(), names.len());
+        }
     }
 
     #[test]
@@ -1424,6 +1439,119 @@ mod tests {
         assert_eq!(modeler.bodies[&BLOCK].contact.bounds[0].x, 5.0);
         switch(&mut modeler, 2, true);
         assert_eq!(modeler.past().rows[3].state, RowState::InEffect);
+    }
+
+    /// The edge of a block between the sides that look two ways, by name.
+    fn edge_between(modeler: &Modeler, ways: [DVec3; 2]) -> EdgeRef {
+        let borders = &modeler.bodies[&BLOCK].mesh.borders;
+        let looks = |edge: u32| {
+            let own = borders.iter().filter(move |border| border.edge == edge);
+            own.map(|border| border.look)
+        };
+        let is_it = |edge: &u32| ways.iter().all(|way| looks(*edge).any(|look| look == *way));
+        let edge = borders.iter().map(|border| border.edge).find(is_it);
+        blends::ref_to(borders, edge.expect("such an edge")).expect("a straight one")
+    }
+
+    fn blend(edges: Vec<EdgeRef>, size: f64) -> KernelCommand {
+        let blend = Blend::Round;
+        KernelCommand::BlendEdges {
+            body: BLOCK,
+            blending: Blending { edges, blend, size },
+        }
+    }
+
+    #[test]
+    fn rounded_edges_find_their_places_whatever_is_switched_off_before() {
+        use RowState::{InEffect, Off};
+        let states = |modeler: &Modeler, from: usize| -> Vec<_> {
+            let rows = modeler.past().rows.into_iter().skip(from);
+            rows.map(|row| row.state).collect()
+        };
+        let mut modeler = modeler();
+        let resize = KernelCommand::ResizeBody {
+            body: BLOCK,
+            size: Size::Along(Axis::X, End::Max),
+            called: Axis::X,
+            length: 60.0,
+        };
+        updated(modeler.execute(resize));
+        let front = edge_between(&modeler, [DVec3::Z, DVec3::NEG_Y]);
+        updated(modeler.execute(blend(vec![front], 3.0)));
+        let end = edge_between(&modeler, [DVec3::X, DVec3::Y]);
+        updated(modeler.execute(blend(vec![end], 2.0)));
+        updated(modeler.execute(slide(DVec3::Y)));
+        let faces = |modeler: &Modeler| modeler.bodies[&BLOCK].shape.names.faces.len();
+        let before = modeler.bodies[&BLOCK].mesh.indices.len();
+        for on in [false, true] {
+            switch(&mut modeler, 2, on);
+            let resized = if on { InEffect } else { Off };
+            let expected = [resized, InEffect, InEffect, InEffect];
+            assert_eq!(states(&modeler, 2), expected);
+            assert_eq!(faces(&modeler), 8);
+        }
+        assert_eq!(modeler.bodies[&BLOCK].mesh.indices.len(), before);
+        // Without the first of them, the second still knows where it was.
+        switch(&mut modeler, 3, false);
+        assert_eq!(states(&modeler, 4), [InEffect, InEffect]);
+        assert_eq!(faces(&modeler), 7);
+    }
+
+    #[test]
+    fn trying_an_edit_shows_what_it_would_make_and_changes_nothing() {
+        let mut modeler = modeler();
+        let past = modeler.past();
+        let edge = edge_between(&modeler, [DVec3::Z, DVec3::X]);
+        let mut attempt = |edit: KernelCommand| {
+            let result = modeler.execute(KernelCommand::Try(edit.into()));
+            assert!(result.bodies().is_empty());
+            let KernelResult::Tried(made) = result else {
+                panic!("{result:?}");
+            };
+            assert_eq!(modeler.past(), past);
+            assert_eq!(modeler.bodies[&BLOCK].mesh.indices.len(), 36);
+            made
+        };
+        let tried = attempt(blend(vec![edge], 4.0)).expect("possible");
+        assert!(tried.mesh.indices.len() > 36 && tried.mesh.sharp.is_some());
+        let refused = attempt(blend(vec![edge], 40.0)).expect_err("too large");
+        assert!(!refused.is_empty());
+        attempt(KernelCommand::DeleteBody { body: BLOCK }).expect_err("nothing left");
+    }
+
+    #[test]
+    fn a_body_that_rests_on_a_rounded_edge_is_exactly_on_the_floor() {
+        let mut modeler = modeler();
+        let edge = edge_between(&modeler, [DVec3::NEG_Z, DVec3::NEG_Y]);
+        updated(modeler.execute(blend(vec![edge], 4.0)));
+        for degrees in [40.0, -7.0] {
+            let rotation = Rotation {
+                axis: Axis::X,
+                degrees,
+                pivot: None,
+            };
+            let turn = KernelCommand::RotateBody {
+                body: BLOCK,
+                rotation,
+            };
+            updated(modeler.execute(turn));
+            let body = &modeler.bodies[&BLOCK];
+            assert_eq!(body.contact.standing, Standing::Touching);
+            let round = body
+                .shape
+                .solid
+                .iter_face()
+                .filter_map(|face| face.surface());
+            let round = round.filter(|surface| surface.kind != cadrum::SurfaceKind::Plane);
+            let middles: Vec<_> = round.map(|surface| surface.origin.z).collect();
+            assert_eq!(middles.len(), 1);
+            assert!((middles[0] - 4.0).abs() < 1e-9, "{middles:?}");
+            // A line all along it.
+            assert_eq!(body.contact.outline.len(), 1);
+            let [from, to] = body.contact.outline[0];
+            assert!((from.distance(to) - 20.0).abs() < 1e-6);
+            assert_eq!(body.contact.corners.len(), 2);
+        }
     }
 
     #[test]

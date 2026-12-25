@@ -5,6 +5,7 @@
 mod app;
 mod bodies;
 mod copying;
+mod edging;
 mod frame_stats;
 mod gpu;
 mod grid;
@@ -20,6 +21,7 @@ mod sample_scene;
 mod selection;
 mod shape_maker;
 mod snap;
+mod trials;
 mod ui;
 mod units;
 mod viewport;

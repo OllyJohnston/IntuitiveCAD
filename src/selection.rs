@@ -26,6 +26,8 @@ pub enum Edit {
     Size,
     Rotate,
     Mitre,
+    /// Its edges are being rounded or bevelled.
+    Blend,
 }
 
 /// What the last click did, which decides what a second one just after it means.

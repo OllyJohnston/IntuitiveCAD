@@ -317,6 +317,15 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let radius = unit.describe(*radius);
             [format!("Round edges of {name}"), format!("radius {radius}")]
         }
+        KernelCommand::BlendEdges { blending, .. } => {
+            let what = blending.blend.name();
+            let size = unit.describe(blending.size);
+            let edges = match blending.edges.len() {
+                1 => "edge".to_owned(),
+                count => format!("{count} edges"),
+            };
+            [format!("{what} {edges} of {name}"), size]
+        }
         KernelCommand::BooleanOp { operation, .. } => {
             let what = match operation {
                 Boolean::Union => format!("Merge into {name}"),
@@ -334,6 +343,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }
+        | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],

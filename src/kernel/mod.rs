@@ -2,6 +2,7 @@
 //!
 //! Only plain data crosses between the threads: no solid ever leaves the worker.
 
+mod blending;
 mod distance;
 pub mod modeler;
 mod project_file;

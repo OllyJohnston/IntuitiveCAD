@@ -166,7 +166,7 @@ impl Slope {
 
     /// The new size that this comes to for a body, if that has such a slope.
     pub fn applied(self, mesh: &Mesh, own: &OwnBox) -> Option<(Size, f64)> {
-        let axes = Wedge::of(mesh, own)?.axes();
+        let axes = Wedge::of(mesh.before_blends(), own)?.axes();
         let (across, _) = self.side;
         let is_there = axes.contains(&self.along) && axes.contains(&across) && across != self.along;
         is_there.then(|| self.size(own))
