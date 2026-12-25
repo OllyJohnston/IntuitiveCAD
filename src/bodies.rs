@@ -140,7 +140,7 @@ impl<G> Bodies<G> {
             KernelResult::ProjectSaved { path, .. } => log::info!(path:?; "Project saved"),
             KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
             KernelResult::BodyDeleted { body } => self.remove(body),
-            KernelResult::FitChecked { .. } => {}
+            KernelResult::FitChecked { .. } | KernelResult::Spare(_) => {}
             KernelResult::KernelError {
                 command, message, ..
             } => {

@@ -8,6 +8,7 @@ mod project_file;
 pub mod protocol;
 mod remake;
 mod shape;
+mod spares;
 mod steps;
 mod tessellator;
 mod timeline;

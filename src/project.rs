@@ -3,10 +3,13 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use crate::kernel::protocol::{KernelCommand, KernelResult, Past, RowState, StepId};
+use crate::kernel::protocol::{
+    Found, KernelCommand, KernelResult, Past, RowState, SpareCommand, SpareNews, StepId,
+};
 use crate::workspace::Workspace;
 
 const UNNAMED: &str = "Untitled";
+const NO_SPARE: &str = "No recovery copy could be made";
 
 /// What can be asked for with the buttons, the keys and the window itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,10 +29,11 @@ enum Leaving {
     Close,
 }
 
-/// What to do with changes that are not in the file.
+/// What to do with changes that are not in the file, or with a copy that has some.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reply {
     Save,
+    Recover,
     Discard,
     Cancel,
 }
@@ -41,6 +45,8 @@ pub enum Errand {
     AskWhatToOpen,
     Send(KernelCommand),
     CloseApp,
+    /// Closes the app before it is known what there is to lose, so any spare copy stays.
+    LeaveApp,
 }
 
 /// What the user has to be told or asked, or has to wait for, before going on.
@@ -48,6 +54,8 @@ pub enum Errand {
 pub enum Notice {
     /// Whether to keep the changes to the project of this name.
     Unsaved(String),
+    /// Whether to go on from a copy that a crash left behind.
+    Spare(Found),
     /// What could not be done, and why.
     Failure {
         what: String,
@@ -97,17 +105,33 @@ enum Stage {
     Choosing,
     /// `None` for a new one.
     Opening(Option<PathBuf>),
+    /// Whether to go on from this copy.
+    Offering(Found),
+    Recovering(Found),
     Telling {
         what: String,
         why: String,
     },
 }
 
+/// The copy of the project that is there in case the app crashes.
+#[derive(Debug, Default)]
+struct Spare {
+    /// What it has, or is about to have, and the file that it is of.
+    of: Option<(Option<PathBuf>, Kept)>,
+    is_being_made: bool,
+    /// Whether the user knows that there may not be one.
+    has_failed: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Project {
     path: Option<PathBuf>,
     saved: Kept,
+    /// Whether it came from a spare copy, and what its own file has is anyone's guess.
+    is_recovered: bool,
     stage: Stage,
+    spare: Spare,
 }
 
 impl Project {
@@ -120,7 +144,7 @@ impl Project {
     }
 
     pub fn is_unsaved(&self, now: Now<'_>) -> bool {
-        now.kept() != self.saved
+        self.is_recovered || now.kept() != self.saved
     }
 
     /// What the window is called.
@@ -133,14 +157,44 @@ impl Project {
         match &self.stage {
             Stage::Working | Stage::Saving(_, None) => None,
             Stage::Asking(_) => Some(Notice::Unsaved(self.name())),
+            Stage::Offering(found) => Some(Notice::Spare(found.clone())),
             Stage::Telling { what, why } => Some(Notice::Failure {
                 what: what.clone(),
                 why: why.clone(),
             }),
-            Stage::Naming(_) | Stage::Saving(_, Some(_)) | Stage::Choosing | Stage::Opening(_) => {
-                Some(Notice::Wait)
-            }
+            Stage::Naming(_)
+            | Stage::Saving(_, Some(_))
+            | Stage::Choosing
+            | Stage::Opening(_)
+            | Stage::Recovering(_) => Some(Notice::Wait),
         }
+    }
+
+    /// Keeps the spare copy in step with the project: there is one just as long as there is
+    /// anything to lose. To be called after everything that could have changed that.
+    pub fn see_to_spare(&mut self, now: Now<'_>) -> Option<Errand> {
+        if self.spare.is_being_made || self.is_changing_over() {
+            return None;
+        }
+        if !self.is_unsaved(now) {
+            self.spare.of.take()?;
+            return Some(to_spare(SpareCommand::Discard));
+        }
+        let wanted = Some((self.path.clone(), now.kept()));
+        if self.spare.of == wanted {
+            return None;
+        }
+        self.spare.of = wanted;
+        self.spare.is_being_made = true;
+        Some(to_spare(SpareCommand::Keep {
+            original: self.path.clone(),
+            sheet: now.sheet,
+        }))
+    }
+
+    /// Whether the kernel may have another project by now than is known here.
+    fn is_changing_over(&self) -> bool {
+        matches!(self.stage, Stage::Opening(_) | Stage::Recovering(_))
     }
 
     pub fn wish(&mut self, wish: Wish, now: Now<'_>) -> Option<Errand> {
@@ -166,6 +220,9 @@ impl Project {
             }
             // There is nothing left of the project to lose.
             (Stage::Opening(_), Some(Leaving::Close)) => Some(Errand::CloseApp),
+            (Stage::Offering(_) | Stage::Recovering(_), Some(Leaving::Close)) => {
+                Some(Errand::LeaveApp)
+            }
             _ => None,
         }
     }
@@ -202,19 +259,34 @@ impl Project {
         errand
     }
 
-    /// Goes on from [`Notice::Unsaved`].
+    /// Goes on from [`Notice::Unsaved`] or [`Notice::Spare`].
     pub fn reply(&mut self, reply: Reply, now: Now<'_>) -> Option<Errand> {
-        let Stage::Asking(leaving) = self.stage else {
-            return None;
+        let leaving = match &self.stage {
+            Stage::Asking(leaving) => *leaving,
+            Stage::Offering(found) => {
+                let found = found.clone();
+                return Some(self.answer_offer(reply, found));
+            }
+            _ => return None,
         };
         match reply {
             Reply::Save => Some(self.save(self.path.clone(), Some(leaving), now)),
             Reply::Discard => Some(self.go(leaving)),
-            Reply::Cancel => {
+            Reply::Cancel | Reply::Recover => {
                 self.stage = Stage::Working;
                 None
             }
         }
+    }
+
+    fn answer_offer(&mut self, reply: Reply, found: Found) -> Errand {
+        let (stage, command) = match reply {
+            Reply::Recover => (Stage::Recovering(found), SpareCommand::Recover),
+            Reply::Discard => (Stage::Working, SpareCommand::Reject),
+            Reply::Save | Reply::Cancel => (Stage::Working, SpareCommand::Leave),
+        };
+        self.stage = stage;
+        to_spare(command)
     }
 
     /// Goes on from [`Notice::Failure`].
@@ -241,6 +313,7 @@ impl Project {
         match result {
             KernelResult::ProjectSaved { path, sheet } => {
                 self.path = Some(path.clone());
+                self.is_recovered = false;
                 self.saved = Now {
                     sheet: *sheet,
                     ..now
@@ -251,18 +324,35 @@ impl Project {
                 };
                 self.leave(then?, now)
             }
-            KernelResult::ProjectOpened { path, sheet, .. } => {
+            KernelResult::ProjectOpened {
+                path,
+                is_saved,
+                sheet,
+                ..
+            } => {
+                let kept = Now {
+                    sheet: *sheet,
+                    ..now
+                }
+                .kept();
+                let mut spare = mem::take(&mut self.spare);
+                if !is_saved {
+                    spare.of = Some((path.clone(), kept.clone()));
+                }
                 *self = Self {
                     path: path.clone(),
-                    saved: Now {
-                        sheet: *sheet,
-                        ..now
-                    }
-                    .kept(),
-                    stage: Stage::Working,
+                    saved: kept,
+                    is_recovered: !is_saved,
+                    spare,
+                    ..Self::default()
                 };
                 None
             }
+            KernelResult::Spare(SpareNews::Kept) => {
+                self.spare.is_being_made = false;
+                None
+            }
+            KernelResult::Spare(SpareNews::Found(found)) => self.hear_of_find(found, now),
             KernelResult::KernelError {
                 command, message, ..
             } => {
@@ -273,8 +363,19 @@ impl Project {
         }
     }
 
+    /// Offers what a crash left, unless something has been started on already.
+    fn hear_of_find(&mut self, found: &Found, now: Now<'_>) -> Option<Errand> {
+        let is_free = self.stage == Stage::Working && !now.is_busy && !self.is_unsaved(now);
+        if !is_free {
+            return Some(to_spare(SpareCommand::Leave));
+        }
+        self.stage = Stage::Offering(found.clone());
+        None
+    }
+
     /// Whatever was to come after what failed no longer does.
     fn hear_failure(&mut self, command: &str, why: &str) {
+        let mut why = why.to_owned();
         let what = match (&self.stage, command) {
             (Stage::Saving(path, _), "SaveProject") => {
                 format!("{} could not be saved", name_of(Some(path)))
@@ -282,20 +383,42 @@ impl Project {
             (Stage::Opening(path), "OpenProject" | "NewProject") => {
                 format!("{} could not be opened", name_of(path.as_deref()))
             }
+            (Stage::Recovering(found), "RecoverSpare") => {
+                format!(
+                    "{} could not be recovered",
+                    name_of(found.original.as_deref())
+                )
+            }
+            (Stage::Working, "RejectSpare") => "The recovery copy could not be deleted".into(),
+            (stage, "KeepSpare") => {
+                let is_free = *stage == Stage::Working;
+                self.spare.is_being_made = false;
+                if !is_free || mem::replace(&mut self.spare.has_failed, true) {
+                    return;
+                }
+                why += " Save your project often, as a crash would lose your changes.";
+                NO_SPARE.into()
+            }
             _ => return,
         };
-        let why = why.into();
         self.stage = Stage::Telling { what, why };
     }
 }
 
-fn name_of(path: Option<&Path>) -> String {
+fn to_spare(command: SpareCommand) -> Errand {
+    Errand::Send(KernelCommand::Spare(command))
+}
+
+/// What the project in a file is called.
+pub fn name_of(path: Option<&Path>) -> String {
     let name = path.and_then(Path::file_stem);
     name.map_or(UNNAMED.into(), |name| name.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
     use crate::kernel::protocol::{BodyId, Row};
 
@@ -369,10 +492,15 @@ mod tests {
         }
 
         fn is_opened(&mut self, path: Option<&str>) {
+            self.opens(path, true);
+        }
+
+        fn opens(&mut self, path: Option<&str>, is_saved: bool) {
             self.past = Past::default();
             self.sheet = Workspace::default().resized(0, 900.0);
             let result = KernelResult::ProjectOpened {
                 path: path.map(PathBuf::from),
+                is_saved,
                 sheet: self.sheet,
                 bodies: Vec::new(),
                 next: BodyId(0),
@@ -386,6 +514,14 @@ mod tests {
                 command,
                 message: "The disk is full.".into(),
             })
+        }
+
+        fn spare(&mut self) -> Option<Errand> {
+            with!(self, see_to_spare)
+        }
+
+        fn hears_of_spare(&mut self, news: SpareNews) -> Option<Errand> {
+            self.hear(&KernelResult::Spare(news))
         }
 
         fn title(&self) -> String {
@@ -407,6 +543,23 @@ mod tests {
     fn open(path: &str) -> Errand {
         let path = path.into();
         Errand::Send(KernelCommand::OpenProject { path })
+    }
+
+    fn spare(command: SpareCommand) -> Errand {
+        Errand::Send(KernelCommand::Spare(command))
+    }
+
+    fn keep(path: Option<&str>, sheet: Workspace) -> Errand {
+        let original = path.map(PathBuf::from);
+        spare(SpareCommand::Keep { original, sheet })
+    }
+
+    fn found(path: Option<&str>) -> Found {
+        Found {
+            original: path.map(PathBuf::from),
+            made: SystemTime::UNIX_EPOCH,
+            is_outdated: false,
+        }
     }
 
     const NEW: Errand = Errand::Send(KernelCommand::NewProject);
@@ -596,5 +749,187 @@ mod tests {
         rig.is_opened(None);
         assert_eq!(rig.title(), "Untitled - IntuitiveCAD");
         assert_eq!(rig.wish(Wish::Save), Some(Errand::AskWhereToSave));
+    }
+
+    #[test]
+    fn there_is_a_spare_copy_just_as_long_as_there_is_something_to_lose() {
+        let mut rig = Rig::saved();
+        assert_eq!(rig.spare(), None);
+        rig.edit();
+        let sheet = rig.sheet;
+        assert_eq!(rig.spare(), Some(keep(Some(BENCH), sheet)));
+        assert_eq!(rig.spare(), None, "it is on its way");
+        // Whatever comes meanwhile goes into the next, all at once.
+        rig.edit();
+        rig.sheet = sheet.resized(0, 700.0);
+        rig.edit();
+        assert_eq!(rig.spare(), None);
+        assert_eq!(rig.hears_of_spare(SpareNews::Kept), None);
+        assert_eq!(rig.spare(), Some(keep(Some(BENCH), rig.sheet)));
+        rig.hears_of_spare(SpareNews::Kept);
+        assert_eq!(rig.spare(), None);
+        // It does for the one before as well, until that is no longer wanted.
+        rig.wish(Wish::Save);
+        assert_eq!(rig.spare(), None);
+        rig.is_saved(BENCH);
+        assert_eq!(rig.spare(), Some(spare(SpareCommand::Discard)));
+        assert_eq!(rig.spare(), None);
+
+        rig.edit();
+        assert!(rig.spare().is_some());
+        rig.past.rows.pop();
+        rig.hears_of_spare(SpareNews::Kept);
+        let discard = Some(spare(SpareCommand::Discard));
+        assert_eq!(rig.spare(), discard, "that was taken back");
+        rig.hears_of_spare(SpareNews::Discarded);
+        assert_eq!(rig.spare(), None);
+    }
+
+    #[test]
+    fn a_spare_copy_knows_what_the_project_was_last_saved_as() {
+        let mut rig = Rig::default();
+        rig.edit();
+        assert_eq!(rig.spare(), Some(keep(None, rig.sheet)));
+        rig.hears_of_spare(SpareNews::Kept);
+        rig.wish(Wish::Save);
+        rig.chosen(Some(CHAIR));
+        let old = rig.sheet;
+        // Something else is changed before that is done.
+        rig.sheet = old.resized(0, 700.0);
+        assert_eq!(rig.spare(), Some(keep(None, rig.sheet)));
+        rig.hears_of_spare(SpareNews::Kept);
+        rig.hear(&KernelResult::ProjectSaved {
+            path: CHAIR.into(),
+            sheet: old,
+        });
+        assert_eq!(rig.spare(), Some(keep(Some(CHAIR), rig.sheet)));
+    }
+
+    #[test]
+    fn the_spare_copy_stays_until_another_project_has_taken_its_place() {
+        let mut rig = Rig::saved();
+        rig.edit();
+        rig.spare();
+        rig.hears_of_spare(SpareNews::Kept);
+        rig.wish(Wish::Open);
+        rig.reply(Reply::Discard);
+        rig.chosen(Some(CHAIR));
+        // Anything copied now would be of the wrong project by the time it is.
+        rig.edit();
+        assert_eq!(rig.spare(), None);
+        rig.fails("OpenProject");
+        assert!(rig.spare().is_some(), "it is still the same one");
+        rig.hears_of_spare(SpareNews::Kept);
+        rig.project.dismiss();
+        rig.wish(Wish::New);
+        rig.reply(Reply::Discard);
+        rig.is_opened(None);
+        assert_eq!(rig.spare(), Some(spare(SpareCommand::Discard)));
+    }
+
+    #[test]
+    fn a_spare_copy_that_cannot_be_made_is_told_of_once() {
+        let mut rig = Rig::saved();
+        rig.edit();
+        rig.spare();
+        assert_eq!(rig.fails("KeepSpare"), None);
+        assert!(matches!(
+            rig.project.notice(),
+            Some(Notice::Failure { what, why })
+                if what == NO_SPARE && why.starts_with("The disk is full. ")
+        ));
+        rig.project.dismiss();
+        assert_eq!(rig.spare(), None, "it would only go wrong again");
+        rig.edit();
+        assert!(rig.spare().is_some(), "but there may be room by now");
+        rig.fails("KeepSpare");
+        assert_eq!(rig.project.notice(), None);
+        rig.edit();
+        assert!(rig.spare().is_some());
+    }
+
+    #[test]
+    fn what_a_crash_left_is_offered_and_opened_only_if_it_is_wanted() {
+        for (reply, command) in [
+            (Reply::Recover, SpareCommand::Recover),
+            (Reply::Discard, SpareCommand::Reject),
+            (Reply::Cancel, SpareCommand::Leave),
+        ] {
+            let mut rig = Rig::default();
+            assert_eq!(rig.hears_of_spare(SpareNews::NoneFound), None);
+            assert_eq!(rig.project.notice(), None);
+            let found = found(Some(BENCH));
+            assert_eq!(rig.hears_of_spare(SpareNews::Found(found.clone())), None);
+            assert_eq!(rig.project.notice(), Some(Notice::Spare(found)));
+            assert_eq!(rig.wish(Wish::Save), None);
+            assert_eq!(rig.spare(), None);
+            assert_eq!(rig.reply(reply), Some(spare(command)));
+            let waits = (reply == Reply::Recover).then_some(Notice::Wait);
+            assert_eq!(rig.project.notice(), waits);
+        }
+        // Closing the window is no answer.
+        let mut rig = Rig::default();
+        rig.hears_of_spare(SpareNews::Found(found(None)));
+        assert_eq!(rig.wish(Wish::Close), Some(Errand::LeaveApp));
+    }
+
+    #[test]
+    fn a_recovered_project_is_unsaved_until_it_is_saved() {
+        let mut rig = Rig::default();
+        rig.hears_of_spare(SpareNews::Found(found(Some(BENCH))));
+        rig.reply(Reply::Recover);
+        assert_eq!(rig.wish(Wish::New), None);
+        assert_eq!(rig.wish(Wish::Close), Some(Errand::LeaveApp));
+        rig.opens(Some(BENCH), false);
+        assert_eq!(rig.project.notice(), None);
+        assert_eq!(rig.title(), "Garden bench • IntuitiveCAD");
+        assert_eq!(rig.spare(), None, "the copy is already there");
+        assert_eq!(rig.wish(Wish::Close), None);
+        assert!(rig.is_asking());
+        assert_eq!(
+            rig.reply(Reply::Save),
+            Some(Errand::Send(KernelCommand::SaveProject {
+                path: BENCH.into(),
+                sheet: rig.sheet,
+            }))
+        );
+        rig.is_saved(BENCH);
+        assert_eq!(rig.title(), "Garden bench - IntuitiveCAD");
+        assert_eq!(rig.spare(), Some(spare(SpareCommand::Discard)));
+    }
+
+    #[test]
+    fn what_cannot_be_recovered_says_why() {
+        let mut rig = Rig::default();
+        rig.hears_of_spare(SpareNews::Found(found(Some(BENCH))));
+        rig.reply(Reply::Recover);
+        rig.fails("RecoverSpare");
+        assert!(matches!(
+            rig.project.notice(),
+            Some(Notice::Failure { what, .. }) if what == "Garden bench could not be recovered"
+        ));
+        assert_eq!(rig.title(), "Untitled - IntuitiveCAD");
+
+        let mut rig = Rig::default();
+        rig.hears_of_spare(SpareNews::Found(found(None)));
+        rig.reply(Reply::Discard);
+        rig.fails("RejectSpare");
+        assert!(matches!(
+            rig.project.notice(),
+            Some(Notice::Failure { what, .. }) if what == "The recovery copy could not be deleted"
+        ));
+    }
+
+    /// The project before would be gone without a word.
+    #[test]
+    fn nothing_is_offered_once_there_is_work_to_lose() {
+        let (mut edited, mut busy) = (Rig::default(), Rig::default());
+        edited.edit();
+        busy.is_busy = true;
+        for mut rig in [edited, busy] {
+            let offer = rig.hears_of_spare(SpareNews::Found(found(None)));
+            assert_eq!(offer, Some(spare(SpareCommand::Leave)));
+            assert_eq!(rig.project.notice(), None);
+        }
     }
 }

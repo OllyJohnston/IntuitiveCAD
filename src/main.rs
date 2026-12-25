@@ -25,6 +25,8 @@ mod units;
 mod viewport;
 mod workspace;
 
+use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
@@ -40,7 +42,7 @@ fn main() -> ExitCode {
     let started = Instant::now();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(DEFAULT_LOG_FILTER))
         .init();
-    let show_stats = std::env::args().any(|argument| argument == "--frame-stats");
+    let show_stats = env::args().any(|argument| argument == "--frame-stats");
 
     match run(started, show_stats) {
         Ok(()) => ExitCode::SUCCESS,
@@ -56,13 +58,19 @@ fn run(started: Instant, show_stats: bool) -> Result<(), InitError> {
     let event_loop = EventLoop::with_user_event().build()?;
     let waker = event_loop.create_proxy();
     let app_waker = waker.clone();
-    let kernel = Kernel::start(move || {
+    let kernel = Kernel::start(spares_folder(), move || {
         // This only fails once the app has closed, when there is nothing left to show.
         let _ = waker.send_event(AppEvent::KernelReady);
     })?;
     let mut app = App::new(started, show_stats, kernel, app_waker);
     event_loop.run_app(&mut app)?;
     app.into_failure().map_or(Ok(()), Err)
+}
+
+/// Where to put spare copies of projects: with whatever else Windows keeps for this user alone.
+fn spares_folder() -> Option<PathBuf> {
+    let own = env::var_os("LOCALAPPDATA").filter(|folder| !folder.is_empty())?;
+    Some(PathBuf::from(own).join("IntuitiveCAD").join("Recovery"))
 }
 
 /// A windowed program has no console, so a fatal error needs its own dialog.

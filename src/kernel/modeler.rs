@@ -9,9 +9,12 @@ use std::rc::Rc;
 
 use cadrum::{Solid, Tessellation};
 
-use super::project_file;
-use super::protocol::{BodyId, KernelCommand, KernelResult, Past, StepId, Updated};
+use super::project_file::{self, Copied};
+use super::protocol::{
+    BodyId, Found, KernelCommand, KernelResult, Past, SpareCommand, SpareNews, StepId, Updated,
+};
 use super::shape::{Outcome, Shape, explain};
+use super::spares::Spares;
 use super::steps::{Bodies, Body, Made, apply, inputs, work_out};
 use super::timeline::{Step, Timeline, Trouble};
 use crate::workspace::Workspace;
@@ -48,9 +51,18 @@ pub struct Modeler {
     timeline: Timeline,
     /// Spares working out again whatever a change to the history makes no difference to.
     done: HashMap<StepId, Done>,
+    spares: Spares,
 }
 
 impl Modeler {
+    /// `spares` is the folder for spare copies, if there is anywhere to put them.
+    pub fn new(spares: Option<PathBuf>) -> Self {
+        Self {
+            spares: Spares::new(spares),
+            ..Self::default()
+        }
+    }
+
     /// Carries out a command, or changes nothing and says why.
     pub fn execute(&mut self, command: KernelCommand) -> KernelResult {
         let (name, body) = (command.name(), command.body());
@@ -87,16 +99,17 @@ impl Modeler {
                 Ok(KernelResult::FitChecked { bodies, fit })
             }
             KernelCommand::NewProject => {
-                Ok(self.replace(None, Workspace::default(), Timeline::default()))
+                Ok(self.replace(None, true, Workspace::default(), Timeline::default()))
             }
             KernelCommand::OpenProject { path } => {
                 let (sheet, timeline) = project_file::read(&path)?;
-                Ok(self.replace(Some(path), sheet, timeline))
+                Ok(self.replace(Some(path), true, sheet, timeline))
             }
             KernelCommand::SaveProject { path, sheet } => {
                 project_file::write(&path, &sheet, &self.timeline)?;
                 Ok(KernelResult::ProjectSaved { path, sheet })
             }
+            KernelCommand::Spare(command) => self.see_to_spares(command),
             KernelCommand::Undo => Ok(self.rebuild(Timeline::undo)),
             KernelCommand::Redo => Ok(self.rebuild(Timeline::redo)),
             KernelCommand::SwitchStep { step, on } => {
@@ -104,6 +117,34 @@ impl Modeler {
             }
             edit => self.edit(edit),
         }
+    }
+
+    fn see_to_spares(&mut self, command: SpareCommand) -> Outcome<KernelResult> {
+        let told_of = |found: Option<Found>| found.map_or(SpareNews::NoneFound, SpareNews::Found);
+        let news = match command {
+            SpareCommand::Find => told_of(self.spares.find()),
+            SpareCommand::Keep { original, sheet } => {
+                self.spares.keep(original, &sheet, &self.timeline)?;
+                SpareNews::Kept
+            }
+            SpareCommand::Discard => {
+                self.spares.discard()?;
+                SpareNews::Discarded
+            }
+            SpareCommand::Recover => {
+                let Copied {
+                    original,
+                    sheet,
+                    history,
+                } = self.spares.open()?;
+                let opened = self.replace(original, false, sheet, history);
+                self.spares.adopt();
+                return Ok(opened);
+            }
+            SpareCommand::Reject => told_of(self.spares.reject()?),
+            SpareCommand::Leave => told_of(self.spares.leave()),
+        };
+        Ok(KernelResult::Spare(news))
     }
 
     /// Carries out something new. Only what works goes down in the history.
@@ -168,6 +209,7 @@ impl Modeler {
     fn replace(
         &mut self,
         path: Option<PathBuf>,
+        is_saved: bool,
         sheet: Workspace,
         timeline: Timeline,
     ) -> KernelResult {
@@ -179,9 +221,11 @@ impl Modeler {
         opened.rebuild(|_| {});
         let bodies = updated(&Bodies::new(), &opened.bodies);
         let next = opened.timeline.next_body();
+        opened.spares = mem::take(&mut self.spares);
         *self = opened;
         KernelResult::ProjectOpened {
             path,
+            is_saved,
             sheet,
             bodies,
             next,
@@ -1180,6 +1224,7 @@ mod tests {
         match result {
             KernelResult::ProjectOpened {
                 path,
+                is_saved: true,
                 sheet,
                 bodies,
                 next,
@@ -1239,6 +1284,47 @@ mod tests {
             updated(second.execute(block())).0 == BLOCK,
             "numbers are free again"
         );
+    }
+
+    #[test]
+    fn a_project_comes_back_from_the_copy_that_a_crash_left() {
+        let folder = tempfile::tempdir().expect("a folder");
+        let spare = |command| KernelCommand::Spare(command);
+        let sheet = Workspace::default().resized(0, 1200.0);
+        let original = Some(folder.path().join("Bench.icad"));
+        let mut crashed = Modeler::new(Some(folder.path().to_owned()));
+        for edit in [block(), duplicate(BLOCK, DRILL, 90.0)] {
+            updated(crashed.execute(edit));
+        }
+        let kept = crashed.execute(spare(SpareCommand::Keep {
+            original: original.clone(),
+            sheet,
+        }));
+        assert!(matches!(kept, KernelResult::Spare(SpareNews::Kept)));
+        let (before, past) = (model(&crashed), crashed.past());
+        drop(crashed);
+
+        let mut next = Modeler::new(Some(folder.path().to_owned()));
+        let found = next.execute(spare(SpareCommand::Find));
+        assert!(matches!(found, KernelResult::Spare(SpareNews::Found(_))));
+        assert_eq!(next.past(), Past::default(), "not without being asked to");
+        match next.execute(spare(SpareCommand::Recover)) {
+            KernelResult::ProjectOpened {
+                path,
+                is_saved: false,
+                sheet: own,
+                ..
+            } => assert_eq!((path, own), (original, sheet)),
+            other => panic!("not recovered: {other:?}"),
+        }
+        assert_eq!((model(&next), next.past()), (before, past));
+        // The copy is still the only one, and goes once it is no longer needed.
+        next.execute(KernelCommand::NewProject);
+        next.execute(spare(SpareCommand::Discard));
+        drop(next);
+        let mut last = Modeler::new(Some(folder.path().to_owned()));
+        let found = last.execute(spare(SpareCommand::Find));
+        assert!(matches!(found, KernelResult::Spare(SpareNews::NoneFound)));
     }
 
     #[test]

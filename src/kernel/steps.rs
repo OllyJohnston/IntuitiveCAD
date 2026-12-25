@@ -125,6 +125,7 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
         KernelCommand::NewProject
         | KernelCommand::OpenProject { .. }
         | KernelCommand::SaveProject { .. }
+        | KernelCommand::Spare(_)
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }

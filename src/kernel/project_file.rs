@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,21 +30,39 @@ struct Heading {
 struct Contents<'a> {
     format: &'a str,
     version: u32,
+    /// Only in a spare copy: where the project itself is, if it was ever saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    original: Option<&'a Path>,
     sheet: &'a Workspace,
     history: &'a Timeline,
 }
 
-#[derive(Deserialize)]
-struct Project {
-    sheet: Workspace,
-    history: Timeline,
+/// What is in a file, or in a spare copy of one.
+#[derive(Debug, Deserialize)]
+pub struct Copied {
+    /// Where the project itself is, for a copy of one that was ever saved.
+    pub original: Option<PathBuf>,
+    pub sheet: Workspace,
+    pub history: Timeline,
 }
 
 /// Puts a project in a file. Whatever was there before stays as it was unless all goes well.
 pub fn write(path: &Path, sheet: &Workspace, history: &Timeline) -> Outcome<()> {
+    write_copy(path, None, sheet, history)
+}
+
+/// Does the same for a copy, which knows where the `original` is.
+pub fn write_copy(
+    path: &Path,
+    original: Option<&Path>,
+    sheet: &Workspace,
+    history: &Timeline,
+) -> Outcome<()> {
     let contents = Contents {
         format: FORMAT,
         version: VERSION,
+        // A name that is no proper text cannot go in. Better a copy without it than none.
+        original: original.filter(|path| path.to_str().is_some()),
         sheet,
         history,
     };
@@ -80,7 +98,7 @@ fn replace(path: &Path, file: &[u8]) -> io::Result<()> {
 }
 
 /// Why a file could not be used, in words for the user.
-fn trouble(error: &io::Error, gone: &str) -> String {
+pub fn trouble(error: &io::Error, gone: &str) -> String {
     /// What Windows says of a file that another program has to itself.
     const IN_USE: i32 = 32;
     if error.raw_os_error() == Some(IN_USE) {
@@ -97,6 +115,11 @@ fn trouble(error: &io::Error, gone: &str) -> String {
 
 /// Reads a project back, or says in words for the user why it cannot be.
 pub fn read(path: &Path) -> Outcome<(Workspace, Timeline)> {
+    let Copied { sheet, history, .. } = read_copy(path)?;
+    Ok((sheet, history))
+}
+
+pub fn read_copy(path: &Path) -> Outcome<Copied> {
     let file = fs::read(path).map_err(|error| {
         log::warn!(error:%; "Project file could not be opened");
         trouble(&error, "The file is no longer there.")
@@ -104,7 +127,7 @@ pub fn read(path: &Path) -> Outcome<(Workspace, Timeline)> {
     parse(&file)
 }
 
-fn parse(file: &[u8]) -> Outcome<(Workspace, Timeline)> {
+fn parse(file: &[u8]) -> Outcome<Copied> {
     let damaged = |error: serde_json::Error| {
         log::warn!(error:%; "Project file could not be read");
         UNREADABLE
@@ -116,16 +139,15 @@ fn parse(file: &[u8]) -> Outcome<(Workspace, Timeline)> {
     if heading.version > VERSION {
         return Err(NEWER.into());
     }
-    let project: Project = serde_json::from_slice(file).map_err(damaged)?;
-    let sheet = Some(project.sheet).filter(Workspace::is_usable);
-    let project = sheet.zip(project.history.revived());
-    project.ok_or(UNREADABLE.into())
+    let copied: Copied = serde_json::from_slice(file).map_err(damaged)?;
+    let history = copied.history.revived();
+    let history = history.filter(|_| copied.sheet.is_usable());
+    let history = history.ok_or(UNREADABLE)?;
+    Ok(Copied { history, ..copied })
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use glam::{DVec2, DVec3, Vec3};
     use tempfile::TempDir;
 
@@ -283,6 +305,22 @@ mod tests {
         read.redo();
         let edit = || KernelCommand::SnapToFloor { body: BODY };
         assert_eq!(read.add(edit()), history.add(edit()));
+    }
+
+    #[test]
+    fn a_copy_knows_what_it_is_of_and_a_project_does_not() {
+        let (_folder, path) = folder();
+        let original = Path::new("C:/Work/Chair.icad");
+        write_copy(&path, Some(original), &SHEET, &history()).expect("written");
+        let copied = read_copy(&path).expect("read");
+        assert_eq!(copied.original.as_deref(), Some(original));
+        assert_eq!(copied.history.past(), history().past());
+        // It can stand in for the project itself.
+        assert_eq!(read(&path).expect("read").0, SHEET);
+        write(&path, &SHEET, &history()).expect("written");
+        assert_eq!(read_copy(&path).expect("read").original, None);
+        let text = fs::read_to_string(&path).expect("text");
+        assert!(!text.contains("original"), "nothing says where it was");
     }
 
     /// A file from the first version, which must be readable for good. Do not write it anew to make

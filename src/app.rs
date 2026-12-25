@@ -20,7 +20,7 @@ use crate::bodies::Bodies;
 use crate::copying;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
-use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past};
+use crate::kernel::protocol::{Answer, BodyId, KernelCommand, KernelResult, Past, SpareCommand};
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
 use crate::mitring::Mitring;
@@ -199,7 +199,11 @@ impl ApplicationHandler<AppEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.session.as_ref().is_some_and(|session| session.is_over) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        session.see_to_spare();
+        if session.is_over {
             event_loop.exit();
         }
     }
@@ -403,6 +407,8 @@ impl Session {
         };
         session.redraw(event_loop)?;
         session.window.set_visible(true);
+        let find = SpareCommand::Find;
+        session.kernel.send(KernelCommand::Spare(find));
         Ok(session)
     }
 
@@ -539,6 +545,17 @@ impl Session {
         }
     }
 
+    /// Has whatever there is to lose copied, unless the app is closing with that settled.
+    fn see_to_spare(&mut self) {
+        if self.is_over {
+            return;
+        }
+        let now = now(&self.past, self.workspace, &self.kernel);
+        if let Some(errand) = self.project.see_to_spare(now) {
+            self.run_errand(errand);
+        }
+    }
+
     fn update_title(&mut self) {
         let now = now(&self.past, self.workspace, &self.kernel);
         let title = self.project.title(now);
@@ -568,7 +585,12 @@ impl Session {
     fn run_errand(&mut self, errand: Errand) {
         match errand {
             Errand::Send(command) => self.kernel.send(command),
-            Errand::CloseApp => self.is_over = true,
+            Errand::CloseApp => {
+                let discard = SpareCommand::Discard;
+                self.kernel.send(KernelCommand::Spare(discard));
+                self.is_over = true;
+            }
+            Errand::LeaveApp => self.is_over = true,
             Errand::AskWhereToSave => {
                 let name = self.project.name();
                 self.ask_for_file(|dialog| dialog.set_file_name(name).save_file());

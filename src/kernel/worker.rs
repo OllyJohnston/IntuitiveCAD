@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::io;
 use std::iter;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -12,14 +13,15 @@ use std::time::Instant;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 
 use super::modeler::Modeler;
-use super::protocol::{Answer, KernelCommand, KernelResult};
+use super::protocol::{Answer, KernelCommand, KernelResult, SpareCommand};
 
 /// The app's end of the kernel. Dropping it stops the kernel after the command in hand,
 /// or once the last file already asked for has been saved.
 pub struct Kernel {
     commands: Option<Sender<KernelCommand>>,
-    results: Receiver<Answer>,
-    /// How many of the commands have no answer yet that was taken in.
+    /// Each with whether the user has any part in what it answers.
+    results: Receiver<(bool, Answer)>,
+    /// How many of the commands that the user has a part in have no answer yet that was taken in.
     unanswered: Cell<usize>,
     closing: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -27,9 +29,10 @@ pub struct Kernel {
 
 impl Kernel {
     /// Calls `wake` from the kernel's thread each time that a result is ready.
-    pub fn start(wake: impl Fn() + Send + 'static) -> io::Result<Self> {
+    /// Spare copies of projects go in the folder `spares`, if there is one.
+    pub fn start(spares: Option<PathBuf>, wake: impl Fn() + Send + 'static) -> io::Result<Self> {
         let work = || {
-            let mut modeler = Modeler::default();
+            let mut modeler = Modeler::new(spares);
             move |command| {
                 let result = modeler.execute(command);
                 let past = Some(modeler.past());
@@ -53,8 +56,9 @@ impl Kernel {
             .spawn(move || {
                 let mut execute = start_work();
                 let mut carry_out = |command: KernelCommand| {
-                    let result = carry_out(&mut execute, command);
-                    if outbox.send(result).is_ok() {
+                    let counts = !command.is_in_passing();
+                    let answer = carry_out(&mut execute, command);
+                    if outbox.send((counts, answer)).is_ok() {
                         wake();
                     }
                 };
@@ -78,24 +82,26 @@ impl Kernel {
 
     /// Queues a command and returns at once.
     pub fn send(&self, command: KernelCommand) {
-        let name = command.name();
+        let (name, counts) = (command.name(), !command.is_in_passing());
         let sent = self.commands.as_ref().map(|queue| queue.send(command));
         if !matches!(sent, Some(Ok(()))) {
             log::error!(command = name; "Kernel is not running");
             return;
         }
-        self.unanswered.update(|count| count + 1);
+        self.unanswered.update(|count| count + usize::from(counts));
     }
 
-    /// Whether there is more to come of what was asked for.
+    /// Whether there is more to come of what the user asked for.
     pub fn is_busy(&self) -> bool {
         self.unanswered.get() > 0
     }
 
     /// The results that are ready, without waiting for more.
     pub fn results(&self) -> impl Iterator<Item = Answer> {
-        let results = self.results.try_iter();
-        results.inspect(|_| self.unanswered.update(|count| count - 1))
+        self.results.try_iter().map(|(counts, answer)| {
+            self.unanswered.update(|count| count - usize::from(counts));
+            answer
+        })
     }
 }
 
@@ -120,8 +126,14 @@ fn carry_out(execute: &mut impl FnMut(KernelCommand) -> Answer, command: KernelC
 
 /// What is left to do when the app closes: only what a file is waiting for.
 fn still_wanted(mut commands: Vec<KernelCommand>) -> Vec<KernelCommand> {
+    let discard = commands.pop_if(|last| *last == KernelCommand::Spare(SpareCommand::Discard));
+    if discard.is_some() {
+        // It would only be deleted again.
+        commands.retain(|command| !matches!(command, KernelCommand::Spare(_)));
+    }
     let last_file = commands.iter().rposition(KernelCommand::saves_a_file);
     commands.truncate(last_file.map_or(0, |index| index + 1));
+    commands.extend(discard);
     commands
 }
 
@@ -148,6 +160,7 @@ mod tests {
 
     use super::super::protocol::BodyId;
     use super::*;
+    use crate::workspace::Workspace;
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -175,11 +188,18 @@ mod tests {
     #[test]
     fn a_solid_made_in_the_background_wakes_the_app() {
         let (wake, woken) = unbounded();
-        let kernel = Kernel::start(move || wake.send(()).expect("a listener")).expect("a thread");
+        let kernel =
+            Kernel::start(None, move || wake.send(()).expect("a listener")).expect("a thread");
         kernel.send(block(1, 20.0));
         woken.recv_timeout(PATIENCE).expect("woken");
         assert!(kernel.is_busy(), "until it is taken in");
         let answers: Vec<_> = kernel.results().collect();
+        assert!(!kernel.is_busy());
+        // Nobody asked for this, so it is nothing to wait for.
+        kernel.send(KernelCommand::Spare(SpareCommand::Find));
+        assert!(!kernel.is_busy());
+        woken.recv_timeout(PATIENCE).expect("woken");
+        assert_eq!(kernel.results().count(), 1);
         assert!(!kernel.is_busy());
         let past = answers[0].past.as_ref().expect("a history");
         assert_eq!(past.rows[0].command, block(1, 20.0));
@@ -284,5 +304,37 @@ mod tests {
         let commands = vec![block(0, 20.0), block(1, 20.0), export, block(2, 20.0)];
         let expected = ["CreateBox", "CreateBox", "ExportStl"];
         assert_eq!(done_after_closing(commands), expected);
+    }
+
+    #[test]
+    fn closing_the_app_leaves_the_spare_copy_as_it_should_be() {
+        let keep = || {
+            KernelCommand::Spare(SpareCommand::Keep {
+                original: None,
+                sheet: Workspace::default(),
+            })
+        };
+        let discard = || KernelCommand::Spare(SpareCommand::Discard);
+        let save = || KernelCommand::SaveProject {
+            path: "part.icad".into(),
+            sheet: Workspace::default(),
+        };
+        let edit = || block(0, 20.0);
+        for (commands, expected) in [
+            // The app is closing because of something that went wrong.
+            (vec![edit(), edit(), keep()], vec!["CreateBox", "KeepSpare"]),
+            // It would only be deleted again.
+            (
+                vec![edit(), edit(), keep(), discard()],
+                vec!["DiscardSpare"],
+            ),
+            (
+                vec![edit(), save(), keep(), discard()],
+                vec!["SaveProject", "DiscardSpare"],
+            ),
+        ] {
+            let expected = [vec!["CreateBox"], expected].concat();
+            assert_eq!(done_after_closing(commands), expected);
+        }
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,7 @@ pub enum KernelCommand {
         path: PathBuf,
         sheet: Workspace,
     },
+    Spare(SpareCommand),
     Undo,
     Redo,
     /// Leaves one edit out, or puts it back, without undoing those after it.
@@ -135,6 +137,27 @@ pub enum KernelCommand {
         bodies: Vec<BodyId>,
         path: PathBuf,
     },
+}
+
+/// What to do with the spare copies that are there in case the app crashes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum SpareCommand {
+    /// Looks for copies that a crash left behind.
+    Find,
+    /// Makes a copy of the project as it is, in place of the one before.
+    Keep {
+        /// The file that the project was last saved in.
+        original: Option<PathBuf>,
+        sheet: Workspace,
+    },
+    /// Deletes the copy of this project.
+    Discard,
+    /// Leaves everything behind for what is in the copy that was found.
+    Recover,
+    /// Deletes the copy that was found.
+    Reject,
+    /// Leaves the copy that was found for another time.
+    Leave,
 }
 
 impl Change {
@@ -164,8 +187,16 @@ impl KernelCommand {
     pub fn saves_a_file(&self) -> bool {
         matches!(
             self,
-            Self::SaveProject { .. } | Self::ExportStep { .. } | Self::ExportStl { .. }
+            Self::SaveProject { .. }
+                | Self::Spare(SpareCommand::Keep { .. })
+                | Self::ExportStep { .. }
+                | Self::ExportStl { .. }
         )
+    }
+
+    /// Whether this goes on without the user having any part in it.
+    pub fn is_in_passing(&self) -> bool {
+        matches!(self, Self::Spare(command) if *command != SpareCommand::Recover)
     }
 
     /// The body that this makes or changes, if it is about just one.
@@ -188,6 +219,7 @@ impl KernelCommand {
             Self::NewProject
             | Self::OpenProject { .. }
             | Self::SaveProject { .. }
+            | Self::Spare(_)
             | Self::Undo
             | Self::Redo
             | Self::SwitchStep { .. }
@@ -258,6 +290,14 @@ impl KernelCommand {
             Self::NewProject => "NewProject",
             Self::OpenProject { .. } => "OpenProject",
             Self::SaveProject { .. } => "SaveProject",
+            Self::Spare(command) => match command {
+                SpareCommand::Find => "FindSpare",
+                SpareCommand::Keep { .. } => "KeepSpare",
+                SpareCommand::Discard => "DiscardSpare",
+                SpareCommand::Recover => "RecoverSpare",
+                SpareCommand::Reject => "RejectSpare",
+                SpareCommand::Leave => "LeaveSpare",
+            },
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::SwitchStep { .. } => "SwitchStep",
@@ -323,6 +363,8 @@ pub enum KernelResult {
     /// All of a project that was left empty or came from a file, in place of what there was.
     ProjectOpened {
         path: Option<PathBuf>,
+        /// Whether that file has all of it, which it may not for one from a spare copy.
+        is_saved: bool,
         sheet: Workspace,
         bodies: Vec<Updated>,
         /// The first number that no body in its history has.
@@ -333,6 +375,7 @@ pub enum KernelResult {
         /// As it is in the file.
         sheet: Workspace,
     },
+    Spare(SpareNews),
     /// The command changed nothing.
     KernelError {
         /// The body it was about.
@@ -340,6 +383,25 @@ pub enum KernelResult {
         command: &'static str,
         message: String,
     },
+}
+
+/// What has become of the spare copies.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpareNews {
+    /// A crash left this one behind.
+    Found(Found),
+    NoneFound,
+    Kept,
+    Discarded,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    /// The file that the project was last saved in.
+    pub original: Option<PathBuf>,
+    pub made: SystemTime,
+    /// Whether that file has been saved again since.
+    pub is_outdated: bool,
 }
 
 impl KernelResult {
@@ -353,9 +415,10 @@ impl KernelResult {
             }
             Self::KernelError { body, .. } => Vec::from_iter(*body),
             // Nothing about them has changed.
-            Self::FitChecked { .. } | Self::ExportComplete { .. } | Self::ProjectSaved { .. } => {
-                Vec::new()
-            }
+            Self::FitChecked { .. }
+            | Self::ExportComplete { .. }
+            | Self::ProjectSaved { .. }
+            | Self::Spare(_) => Vec::new(),
             Self::ProjectOpened { bodies, .. } => {
                 bodies.iter().map(|updated| updated.body).collect()
             }

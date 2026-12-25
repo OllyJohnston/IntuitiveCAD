@@ -322,6 +322,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         KernelCommand::NewProject
         | KernelCommand::OpenProject { .. }
         | KernelCommand::SaveProject { .. }
+        | KernelCommand::Spare(_)
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }
