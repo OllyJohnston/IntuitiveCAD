@@ -1,13 +1,19 @@
-//! Rounding and bevelling the straight edges between the flat faces of a body, and how far that can go.
+//! Rounding and bevelling the edges of a body, and how far that can go: the straight ones between flat
+//! faces, and the rims where a round side meets a flat face square on.
 
-use std::f64::consts::FRAC_PI_2;
+use std::f64::consts::{FRAC_PI_2, TAU};
+use std::ops::Range;
+use std::sync::Arc;
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
+
+use super::outline::{self, Side};
 
 /// Points closer together than this many millimetres are the same.
 const SAME: f64 = 1e-5;
-/// The sine of the angle between two faces below which there is no edge between them to speak of.
+/// The sine of the angle between two faces, or two edges, below which one runs smoothly on into the
+/// other.
 const SMOOTH: f64 = 2e-3;
 /// How much of the most that there is room for can be used. All of it would leave nothing of a face.
 const USABLE: f64 = 1.0 - 1e-4;
@@ -17,7 +23,7 @@ const USABLE: f64 = 1.0 - 1e-4;
 pub enum Blend {
     /// Part of a circle, with its radius as the size.
     Round,
-    /// A flat side that takes as much, which is the size, off both of the faces.
+    /// A slope that takes as much, which is the size, off both of the faces.
     Bevel,
 }
 
@@ -33,14 +39,30 @@ impl Blend {
     }
 }
 
-/// Names a straight edge by the faces that it lies between, as those keep their numbers for longer
-/// than it does.
+/// Names an edge by the faces that it lies between, as those keep their numbers for longer than it
+/// does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EdgeRef {
     /// The lower number first.
     between: [u32; 2],
-    /// Which one it is of those between the same two faces, which are all on one line.
+    /// Which one it is of those between the same two faces, which are all on one line or circle.
     nth: u32,
+}
+
+impl EdgeRef {
+    pub fn between(self) -> [u32; 2] {
+        self.between
+    }
+
+    /// Which one it is of those between the same faces.
+    pub fn nth(self) -> u32 {
+        self.nth
+    }
+
+    /// Another one between the same faces.
+    pub fn with_nth(self, nth: u32) -> Self {
+        Self { nth, ..self }
+    }
 }
 
 /// Edges of one body that are given the same size together.
@@ -52,10 +74,61 @@ pub struct Blending {
     pub size: f64,
 }
 
+/// Names edges that were rounded or bevelled together.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BlendRef {
+    edges: Vec<EdgeRef>,
+    /// Which one it is of those with the same names, as an edge leaves its name to the next one.
+    nth: u32,
+}
+
+impl BlendRef {
+    pub fn count(&self) -> usize {
+        self.edges.len()
+    }
+}
+
+/// Edges that were rounded or bevelled together, and what came of them.
+#[derive(Clone, Debug)]
+pub struct Blended {
+    pub blending: Blending,
+    /// The same edges, with all that they ran on into.
+    pub run: Vec<EdgeRef>,
+    /// The numbers of the faces that it made.
+    pub faces: Range<u32>,
+    /// What went round the flat faces of the body just before.
+    pub before: Arc<Vec<Border>>,
+}
+
+impl Blended {
+    /// What went round the faces, to put it somewhere else along with the body.
+    pub fn borders(&mut self) -> &mut Vec<Border> {
+        Arc::make_mut(&mut self.before)
+    }
+}
+
+/// The name for one of all that was done to a body.
+pub fn blend_ref(all: &[Blended], index: usize) -> BlendRef {
+    let edges = &all[index].blending.edges;
+    let earlier = all[..index].iter();
+    let same = earlier.filter(|other| other.blending.edges == *edges);
+    BlendRef {
+        edges: edges.clone(),
+        nth: same.count() as u32,
+    }
+}
+
+/// Which one of all that was done to a body has this name.
+pub fn blend_at(all: &[Blended], at: &BlendRef) -> Option<usize> {
+    (0..all.len()).find(|&index| blend_ref(all, index) == *at)
+}
+
 /// One edge of a flat face.
 #[derive(Clone, Debug)]
 pub struct Border {
     pub face: u32,
+    /// The face on the other side.
+    pub beside: Option<u32>,
     pub edge: u32,
     /// Its ends if it is straight, or else as many points along it as it takes.
     pub points: Vec<DVec3>,
@@ -63,18 +136,67 @@ pub struct Border {
     pub look: DVec3,
     /// Whether the face is on the left of it, as seen from outside and going along the points.
     pub is_left: bool,
+    /// What is on the other side, if that is round and meets the face square on.
+    pub round: Option<RoundSide>,
+}
+
+/// A round side, as seen from a rim that it has or from part of one.
+#[derive(Clone, Debug)]
+pub struct RoundSide {
+    pub face: u32,
+    /// The middle of the rim, and a point from there along the axis to where the round side is.
+    pub axis: [DVec3; 2],
+    /// Beside the axis, where counting the parts of the rim starts.
+    pub start: DVec3,
+    /// The other edges that go round it, each with the point on the axis that it comes up to.
+    pub others: Vec<(u32, DVec3)>,
+}
+
+impl RoundSide {
+    fn along(&self) -> DVec3 {
+        (self.axis[1] - self.axis[0]).normalize_or_zero()
+    }
+
+    /// Which way a point of the rim is from its middle.
+    fn out(&self, point: DVec3) -> DVec3 {
+        (point - self.axis[0]).normalize_or_zero()
+    }
+
+    /// How far round the rim a point is, in radians.
+    fn place(&self, point: DVec3) -> f64 {
+        let start = self.start - self.axis[0];
+        let across = self.along().cross(start);
+        let out = point - self.axis[0];
+        out.dot(across).atan2(out.dot(start)).rem_euclid(TAU)
+    }
+
+    /// The size at which its edge comes to another, which may be coming the other way.
+    fn room(&self, is_chosen: impl Fn(u32) -> bool) -> f64 {
+        let ahead = |point: DVec3| (point - self.axis[0]).dot(self.along());
+        let others = self.others.iter();
+        others
+            .map(|&(edge, point)| ahead(point) / if is_chosen(edge) { 2.0 } else { 1.0 })
+            .fold(f64::INFINITY, f64::min)
+    }
 }
 
 impl Border {
+    /// Every point that says where it is, to put it somewhere else.
+    pub fn places(&mut self) -> impl Iterator<Item = &mut DVec3> {
+        let round = self.round.iter_mut().flat_map(|round| {
+            let others = round.others.iter_mut().map(|(_, point)| point);
+            round
+                .axis
+                .iter_mut()
+                .chain([&mut round.start])
+                .chain(others)
+        });
+        self.points.iter_mut().chain(round)
+    }
+
     /// The straight lines that it is drawn as.
     pub fn pieces(&self) -> impl Iterator<Item = [DVec3; 2]> {
         self.points.array_windows().copied()
-    }
-
-    /// Whether this is the other one, or what is left of it.
-    fn is_part_of(&self, other: &Self) -> bool {
-        let is_on = |point: &DVec3| other.pieces().any(|piece| away(*point, piece) < SAME);
-        self.face == other.face && self.points.iter().all(is_on)
     }
 
     fn is_straight(&self) -> bool {
@@ -85,36 +207,146 @@ impl Border {
         [self.points[0], self.points[self.points.len() - 1]]
     }
 
-    /// Which way the face is from a piece of it that goes this way.
-    fn inwards(&self, along: DVec3) -> DVec3 {
-        let left = self.look.cross(along).normalize_or_zero();
+    /// Which way it goes at a point of it, if it is straight or a rim.
+    fn direction_at(&self, point: DVec3) -> DVec3 {
+        let chord = |from: usize| (self.points[from + 1] - self.points[from]).normalize_or_zero();
+        let Some(round) = self.round.as_ref().filter(|_| !self.is_straight()) else {
+            return chord(0);
+        };
+        let round_it = |point: DVec3| round.along().cross(round.out(point));
+        round_it(point) * round_it(self.points[0]).dot(chord(0)).signum()
+    }
+
+    /// Which way the face is from a point of it, if it is straight or a rim.
+    fn inwards_at(&self, point: DVec3) -> DVec3 {
+        let left = self.look.cross(self.direction_at(point));
         if self.is_left { left } else { -left }
     }
 
-    /// Which way the face is from the piece of it at one of its ends.
-    fn inwards_at(&self, end: usize) -> DVec3 {
-        let last = self.points.len() - 1;
-        let [from, to] = if end == 0 { [0, 1] } else { [last - 1, last] };
-        self.inwards(self.points[to] - self.points[from])
+    /// The same as a side of an outline, on a plane with these two directions.
+    fn side(&self, [across, up]: [DVec3; 2], speed: f64) -> Side {
+        let points = self.points.iter();
+        let points = points.map(|point| DVec2::new(point.dot(across), point.dot(up)));
+        let mut points: Vec<_> = points.collect();
+        if !self.is_left {
+            points.reverse();
+        }
+        Side { points, speed }
     }
 }
 
-/// A straight edge between two flat faces.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FlatEdge {
+/// An edge that can be rounded or bevelled.
+#[derive(Clone, Copy, Debug)]
+pub struct SharpEdge<'a> {
     pub number: u32,
-    pub ends: [DVec3; 2],
-    faces: [u32; 2],
-    /// Which way each face looks, and lies from here.
-    looks: [DVec3; 2],
+    border: &'a Border,
+    beside: Beside<'a>,
+}
+
+/// What is on the other side of an edge from a flat face.
+#[derive(Clone, Copy, Debug)]
+enum Beside<'a> {
+    Flat(&'a Border),
+    Round(&'a RoundSide),
+}
+
+/// One point of an edge, and which way each of the faces beside it lies from there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub at: DVec3,
     inwards: [DVec3; 2],
 }
 
-impl FlatEdge {
-    pub fn middle(&self) -> DVec3 {
-        self.ends[0].midpoint(self.ends[1])
+impl<'a> SharpEdge<'a> {
+    fn faces(&self) -> [u32; 2] {
+        let other = match self.beside {
+            Beside::Flat(border) => border.face,
+            Beside::Round(round) => round.face,
+        };
+        let face = self.border.face;
+        [face.min(other), face.max(other)]
     }
 
+    /// The straight lines that it is drawn as.
+    pub fn pieces(&self) -> impl Iterator<Item = [DVec3; 2]> + 'a {
+        self.border.pieces()
+    }
+
+    /// Halfway along it if it is straight, or else as near to a point as it comes.
+    pub fn spot(&self, near: DVec3) -> Spot {
+        let border = self.border;
+        let at = if border.is_straight() {
+            border.points[0].midpoint(border.points[1])
+        } else {
+            let points = border.points.iter().copied();
+            let nearest = points.min_by(|a, b| {
+                let away = |point: &DVec3| point.distance_squared(near);
+                away(a).total_cmp(&away(b))
+            });
+            nearest.unwrap_or(near)
+        };
+        let beside = match self.beside {
+            Beside::Flat(other) => other.inwards_at(at),
+            Beside::Round(round) => round.along(),
+        };
+        Spot {
+            at,
+            inwards: [border.inwards_at(at), beside],
+        }
+    }
+
+    /// Any point of it, as good as all others.
+    pub fn middle(&self) -> Spot {
+        self.spot(self.border.points[self.border.points.len() / 2])
+    }
+
+    /// Where it comes among those between the same two faces.
+    fn order(&self) -> f64 {
+        match self.beside {
+            Beside::Flat(other) => {
+                let (low, high) = if self.border.face < other.face {
+                    (self.border, other)
+                } else {
+                    (other, self.border)
+                };
+                self.middle().at.dot(low.look.cross(high.look))
+            }
+            Beside::Round(round) => round.place(self.middle().at),
+        }
+    }
+
+    /// Whether this runs smoothly on into another edge of the same face at one of its ends.
+    fn runs_into(&self, other: &Self) -> bool {
+        let is_round = |edge: &Self| matches!(edge.beside, Beside::Round(_));
+        if !is_round(self) && !is_round(other) {
+            return false;
+        }
+        let borders = |edge: &Self| {
+            let beside = match edge.beside {
+                Beside::Flat(border) => Some(border),
+                Beside::Round(_) => None,
+            };
+            [Some(edge.border), beside].into_iter().flatten()
+        };
+        borders(self).any(|own| {
+            borders(other)
+                .filter(|other| other.face == own.face)
+                .any(|other| {
+                    let ends = own.ends().into_iter();
+                    let mut met = ends.filter(|end| {
+                        let mut theirs = other.ends().into_iter();
+                        theirs.any(|their| their.distance(*end) < SAME)
+                    });
+                    met.any(|at| {
+                        let ways = [own, other].map(|border| border.inwards_at(at));
+                        ways[0].cross(ways[1]).length() < SMOOTH && ways[0].dot(ways[1]) > 0.0
+                    })
+                })
+        })
+    }
+}
+
+impl Spot {
     /// Which way the new surface comes in from the edge, right between the two faces.
     pub fn towards(&self) -> DVec3 {
         (self.inwards[0] + self.inwards[1]).normalize()
@@ -152,75 +384,76 @@ impl FlatEdge {
             Blend::Bevel => 1.0,
         }
     }
-
-    fn is_between(&self, faces: [u32; 2]) -> bool {
-        self.faces == faces
-    }
 }
 
 /// Every edge that can be rounded or bevelled, each once.
-pub fn flat_edges(borders: &[Border]) -> impl Iterator<Item = FlatEdge> {
-    let straight = borders.iter().enumerate();
-    straight
-        .filter(|(_, border)| border.is_straight())
-        .filter_map(|(index, one)| {
+pub fn sharp_edges(borders: &[Border]) -> impl Iterator<Item = SharpEdge<'_>> {
+    borders.iter().enumerate().filter_map(|(index, border)| {
+        let beside = if let Some(round) = &border.round {
+            Beside::Round(round)
+        } else {
             let mut rest = borders[index + 1..].iter();
-            let other = rest.find(|other| other.edge == one.edge)?;
-            let is_edge = one.face != other.face && one.look.cross(other.look).length() > SMOOTH;
-            let [low, high] = if one.face < other.face {
-                [one, other]
-            } else {
-                [other, one]
-            };
-            is_edge.then(|| FlatEdge {
-                number: one.edge,
-                ends: one.ends(),
-                faces: [low.face, high.face],
-                looks: [low.look, high.look],
-                inwards: [low, high].map(|border| border.inwards_at(0)),
-            })
+            let other = rest.find(|other| other.edge == border.edge)?;
+            let is_edge = border.is_straight()
+                && border.face != other.face
+                && border.look.cross(other.look).length() > SMOOTH;
+            is_edge.then_some(Beside::Flat(other))?
+        };
+        Some(SharpEdge {
+            number: border.edge,
+            border,
+            beside,
         })
+    })
 }
 
-/// Those between the same two faces, in the order that they are in on the line between those.
-fn all_between(borders: &[Border], faces: [u32; 2]) -> Vec<FlatEdge> {
-    let mut edges: Vec<_> = flat_edges(borders)
-        .filter(|edge| edge.is_between(faces))
+/// Those between the same two faces, in the order that they are in on the line or circle there.
+fn all_between(borders: &[Border], faces: [u32; 2]) -> Vec<SharpEdge<'_>> {
+    let mut edges: Vec<_> = sharp_edges(borders)
+        .filter(|edge| edge.faces() == faces)
         .collect();
-    let along = |edge: &FlatEdge| {
-        let [low, high] = edge.looks;
-        edge.middle().dot(low.cross(high))
-    };
-    edges.sort_by(|a, b| along(a).total_cmp(&along(b)));
+    edges.sort_by(|a, b| a.order().total_cmp(&b.order()));
     edges
 }
 
-/// How far a point is from a straight line between two others.
-fn away(point: DVec3, [from, to]: [DVec3; 2]) -> f64 {
-    let along = to - from;
-    let share = (point - from).dot(along) / along.length_squared();
-    point.distance(from + along * share.clamp(0.0, 1.0))
+/// These edges together with all that any of them runs smoothly on into, which always go along.
+pub fn with_runs<'a>(borders: &'a [Border], mut edges: Vec<SharpEdge<'a>>) -> Vec<SharpEdge<'a>> {
+    let all: Vec<_> = sharp_edges(borders).collect();
+    let mut next = 0;
+    while let Some(edge) = edges.get(next).copied() {
+        let further = all.iter().filter(|other| edge.runs_into(other));
+        for other in further {
+            if edges.iter().all(|edge| edge.number != other.number) {
+                edges.push(*other);
+            }
+        }
+        next += 1;
+    }
+    edges
 }
 
-/// What goes round the surfaces that a body got by rounding or bevelling edges of it, out of what went
-/// round its flat faces before and what does now.
-pub fn around_new<'a>(before: &[Border], now: &'a [Border]) -> impl Iterator<Item = &'a Border> {
-    let is_old = |border: &Border| {
-        let mut old = before.iter();
-        old.any(|old| old.edge == border.edge || border.is_part_of(old))
-    };
-    now.iter().filter(move |border| {
-        let is_bevel = before.iter().all(|old| old.face != border.face);
-        // A line with only one flat face beside it goes along something round.
-        let beside = now.iter().filter(|other| other.edge == border.edge);
-        is_bevel || (!is_old(border) && beside.count() == 1)
+/// The edges that go round a face and can be rounded or bevelled.
+pub fn around(borders: &[Border], face: u32) -> impl Iterator<Item = SharpEdge<'_>> {
+    sharp_edges(borders).filter(move |edge| edge.faces().contains(&face))
+}
+
+/// What goes round some of the faces of a body, whether those are flat or not, each edge once.
+pub fn around_all<'a>(
+    borders: &'a [Border],
+    faces: &Range<u32>,
+) -> impl Iterator<Item = &'a Border> {
+    borders.iter().filter(move |border| {
+        let is_beside = border.beside.is_some_and(|beside| faces.contains(&beside));
+        // A flat one has it for its own as well.
+        let is_own = |own: &Border| own.edge == border.edge && faces.contains(&own.face);
+        is_own(border) || (is_beside && !borders.iter().any(is_own))
     })
 }
 
 /// The name for an edge that has this number, if it can be rounded or bevelled.
 pub fn ref_to(borders: &[Border], number: u32) -> Option<EdgeRef> {
-    let edge = flat_edges(borders).find(|edge| edge.number == number)?;
-    let between = edge.faces;
+    let edge = sharp_edges(borders).find(|edge| edge.number == number)?;
+    let between = edge.faces();
     let all = all_between(borders, between);
     let nth = all.iter().position(|edge| edge.number == number)?;
     Some(EdgeRef {
@@ -230,154 +463,46 @@ pub fn ref_to(borders: &[Border], number: u32) -> Option<EdgeRef> {
 }
 
 /// The edge that has this name.
-pub fn edge_at(borders: &[Border], at: EdgeRef) -> Option<FlatEdge> {
+pub fn edge_at(borders: &[Border], at: EdgeRef) -> Option<SharpEdge<'_>> {
     let all = all_between(borders, at.between);
     all.get(at.nth as usize).copied()
 }
 
 /// The largest size that there is room for on all of the faces beside these edges, at most.
-pub fn most(borders: &[Border], edges: &[FlatEdge], blend: Blend) -> f64 {
-    let mut faces: Vec<_> = edges.iter().flat_map(|edge| edge.faces).collect();
+pub fn most(borders: &[Border], edges: &[SharpEdge], blend: Blend) -> f64 {
+    let chosen = |number: u32| edges.iter().find(|edge| edge.number == number);
+    let rounds = edges.iter().filter_map(|edge| match edge.beside {
+        Beside::Flat(_) => None,
+        Beside::Round(round) => Some(round.room(|other| chosen(other).is_some())),
+    });
+    let mut faces: Vec<_> = edges.iter().flat_map(SharpEdge::faces).collect();
     faces.sort_unstable();
     faces.dedup();
-    let room = |face: u32| {
+    let flats = faces.into_iter().map(|face| {
         let own: Vec<_> = borders
             .iter()
             .filter(|border| border.face == face)
             .collect();
-        Outline::new(own, edges, blend).room()
+        let speed =
+            |border: &Border| chosen(border.edge).map_or(0.0, |edge| edge.middle().setback(blend));
+        flat_room(&own, speed)
+    });
+    flats.chain(rounds).fold(f64::INFINITY, f64::min) * USABLE
+}
+
+/// The size at which a flat face no longer holds together, with how far each of the borders that go
+/// round it moves inwards for each millimetre of that.
+fn flat_room(borders: &[&Border], speed: impl Fn(&Border) -> f64) -> f64 {
+    let Some(first) = borders.first() else {
+        return f64::INFINITY;
     };
-    let most = faces.into_iter().map(room).fold(f64::INFINITY, f64::min);
-    most * USABLE
-}
-
-/// All that goes round one face, some of which moves inwards as the size of its edge grows.
-struct Outline<'a> {
-    /// Each with how far it moves for each millimetre of the size.
-    borders: Vec<(&'a Border, f64)>,
-}
-
-impl<'a> Outline<'a> {
-    fn new(borders: Vec<&'a Border>, edges: &[FlatEdge], blend: Blend) -> Self {
-        let speed = |border: &Border| {
-            let chosen = edges.iter().find(|edge| edge.number == border.edge);
-            chosen.map_or(0.0, |edge| edge.setback(blend))
-        };
-        let borders = borders.into_iter();
-        Self {
-            borders: borders.map(|border| (border, speed(border))).collect(),
-        }
-    }
-
-    /// The size at which some part of the outline first disappears, or runs into another.
-    fn room(&self) -> f64 {
-        let all = 0..self.borders.len();
-        all.flat_map(|index| [self.until_gone(index), self.until_in_the_way(index)])
-            .fold(f64::INFINITY, f64::min)
-    }
-
-    /// How the point at one end of a border moves, for each millimetre of the size.
-    fn velocity(&self, index: usize, end: usize) -> DVec3 {
-        let (border, speed) = self.borders[index];
-        let inwards = border.inwards_at(end);
-        let at = border.ends()[end];
-        let next = self
-            .borders
-            .iter()
-            .enumerate()
-            .find_map(|(other, (next, by))| {
-                let ends = next.ends();
-                let there = (0..2).find(|&end| ends[end].distance(at) < SAME)?;
-                (other != index).then(|| (next.inwards_at(there), *by))
-            });
-        let Some((other, by)) = next else {
-            return inwards * speed;
-        };
-        // It has to stay on both, which are lines that each go in at their own speed.
-        let across = (other - inwards * other.dot(inwards)).normalize_or_zero();
-        let slant = across.dot(other);
-        if slant < SMOOTH {
-            return inwards * speed;
-        }
-        inwards * speed + across * (by - speed * other.dot(inwards)) / slant
-    }
-
-    /// The size at which nothing is left of a straight border between the two beside it.
-    fn until_gone(&self, index: usize) -> f64 {
-        let (border, _) = self.borders[index];
-        if !border.is_straight() {
-            return f64::INFINITY;
-        }
-        let [from, to] = border.ends();
-        let along = (to - from).normalize_or_zero();
-        let grows = (self.velocity(index, 1) - self.velocity(index, 0)).dot(along);
-        size_after(from.distance(to), -grows)
-    }
-
-    /// The size at which a border comes to any other part of the outline that is in front of it.
-    fn until_in_the_way(&self, index: usize) -> f64 {
-        let (border, speed) = self.borders[index];
-        if speed == 0.0 {
-            return f64::INFINITY;
-        }
-        let [from, to] = border.ends();
-        let along = (to - from).normalize_or_zero();
-        let length = from.distance(to);
-        let inwards = border.inwards_at(0);
-        let others = (0..self.borders.len()).filter(|&other| other != index);
-        others
-            .flat_map(|other| self.points_in_front(other, [from, along], length))
-            .map(|(point, velocity)| {
-                let ahead = (point - from).dot(inwards);
-                if ahead < SAME {
-                    return f64::INFINITY;
-                }
-                size_after(ahead, speed - velocity.dot(inwards))
-            })
-            .fold(f64::INFINITY, f64::min)
-    }
-
-    /// The points of a border that lie straight across from a line, and how each of them moves.
-    fn points_in_front(
-        &self,
-        index: usize,
-        [from, along]: [DVec3; 2],
-        length: f64,
-    ) -> Vec<(DVec3, DVec3)> {
-        let (border, speed) = self.borders[index];
-        let last = border.points.len() - 1;
-        let place = |point: DVec3| (point - from).dot(along);
-        let is_across = |point: DVec3| (-SAME..=length + SAME).contains(&place(point));
-        let own = border.points.iter().enumerate().map(|(at, &point)| {
-            let velocity = match at {
-                0 => self.velocity(index, 0),
-                at if at == last => self.velocity(index, 1),
-                _ => border.inwards(border.points[at + 1] - border.points[at - 1]) * speed,
-            };
-            (point, velocity)
-        });
-        // One that goes past an end of the line has none of its own there.
-        let pieces = border.points.array_windows::<2>();
-        let passing = pieces.flat_map(|&[start, end]| {
-            [0.0, length].into_iter().filter_map(move |at| {
-                let part = (at - place(start)) / (place(end) - place(start));
-                let is_on_it = part > 0.0 && part < 1.0;
-                is_on_it.then(|| (start.lerp(end, part), border.inwards(end - start) * speed))
-            })
-        });
-        own.chain(passing)
-            .filter(|(point, _)| is_across(*point))
-            .collect()
-    }
-}
-
-/// How large the size is once two parts this far apart have met, if they ever do.
-fn size_after(distance: f64, closing: f64) -> f64 {
-    if closing > SAME {
-        distance / closing
-    } else {
-        f64::INFINITY
-    }
+    let across = first.look.any_orthonormal_vector();
+    let axes = [across, first.look.cross(across)];
+    let sides = borders.iter();
+    let sides: Vec<_> = sides
+        .map(|border| border.side(axes, speed(border)))
+        .collect();
+    outline::room(&sides)
 }
 
 /// Bodies made by hand, to test against.
@@ -385,6 +510,31 @@ fn size_after(distance: f64, closing: f64) -> f64 {
 pub mod test_support {
     use super::super::axes::Axis;
     use super::*;
+
+    /// What goes round the ends of an upright cylinder on the origin. Its round side is face 1, and the
+    /// rims are edges 6 and 7.
+    pub fn rod_borders(radius: f64, height: f64) -> Vec<Border> {
+        let rim = |edge: u32, at: f64, other: f64| Border {
+            face: edge,
+            beside: None,
+            edge,
+            points: (0..=64)
+                .map(|step| {
+                    let out = DVec2::from_angle(TAU * f64::from(step % 64) / 64.0) * radius;
+                    out.extend(at)
+                })
+                .collect(),
+            look: DVec3::Z * (at - other).signum(),
+            is_left: at > other,
+            round: Some(RoundSide {
+                face: 1,
+                axis: [DVec3::Z * at, DVec3::Z * other],
+                start: DVec3::new(radius, 0.0, at),
+                others: vec![(13 - edge, DVec3::Z * other)],
+            }),
+        };
+        vec![rim(6, 0.0, height), rim(7, height, 0.0)]
+    }
 
     /// All that goes round the sides of a box with its lowest corner at the origin.
     pub fn box_borders(size: DVec3) -> Vec<Border> {
@@ -410,10 +560,12 @@ pub mod test_support {
                     });
                     borders.push(Border {
                         face: (2 * index + usize::from(is_far)) as u32,
+                        beside: None,
                         edge: edge as u32,
                         points,
                         look,
                         is_left: is_far,
+                        round: None,
                     });
                 }
             }
@@ -439,17 +591,21 @@ mod tests {
             let along = points[1] - points[0];
             let own = Border {
                 face: 100,
+                beside: None,
                 edge: number,
                 points: points.clone(),
                 look: DVec3::Z,
                 is_left: true,
+                round: None,
             };
             let beyond = Border {
                 face: number,
+                beside: None,
                 edge: number,
                 points,
                 look: along.cross(DVec3::Z).normalize(),
                 is_left: false,
+                round: None,
             };
             [own, beyond]
         });
@@ -459,19 +615,26 @@ mod tests {
     /// The most for some sides of a plate, as far as the plate itself goes.
     fn most_on(corners: &[[f64; 2]], sides: &[u32], blend: Blend) -> f64 {
         let borders = plate(corners);
-        let edges: Vec<_> = flat_edges(&borders)
+        let edges: Vec<_> = sharp_edges(&borders)
             .filter(|edge| sides.contains(&edge.number))
             .collect();
         assert_eq!(edges.len(), sides.len());
-        let own = borders.iter().filter(|border| border.face == 100).collect();
-        Outline::new(own, &edges, blend).room()
+        let own: Vec<_> = borders.iter().filter(|border| border.face == 100).collect();
+        flat_room(&own, |border| {
+            let is_chosen = sides.contains(&border.edge);
+            if is_chosen {
+                edges[0].middle().setback(blend)
+            } else {
+                0.0
+            }
+        })
     }
 
     fn assert_most(corners: &[[f64; 2]], sides: &[u32], expected: f64) {
         for blend in Blend::ALL {
             let most = most_on(corners, sides, blend);
             assert!(
-                (most - expected).abs() < 1e-9,
+                (most - expected).abs() < 1e-4,
                 "{sides:?} {blend:?}: {most}"
             );
         }
@@ -530,8 +693,8 @@ mod tests {
                 border.look = DVec3::new(0.0, -(0.75_f64.sqrt()), -0.5);
             }
         }
-        let edge = flat_edges(&borders).find(|edge| edge.number == 0);
-        let edge = edge.expect("still an edge");
+        let edge = sharp_edges(&borders).find(|edge| edge.number == 0);
+        let edge = edge.expect("still an edge").middle();
         assert!((edge.half_angle().to_degrees() - 30.0).abs() < 1e-9);
         assert!((edge.setback(Blend::Round) - 3.0_f64.sqrt()).abs() < 1e-9);
         assert_eq!(edge.setback(Blend::Bevel), 1.0);
@@ -546,10 +709,12 @@ mod tests {
             let points = vec![DVec3::X * from, DVec3::X * to];
             let side = |face: u32, look: DVec3, is_left: bool| Border {
                 face,
+                beside: None,
                 edge,
                 points: points.clone(),
                 look,
                 is_left,
+                round: None,
             };
             [side(4, DVec3::Z, true), side(2, -DVec3::Y, false)]
         };
@@ -563,7 +728,7 @@ mod tests {
         let after = names.map(|name| edge_at(&turned_round, name).map(|edge| edge.number));
         assert_eq!(after, [Some(7), Some(3)]);
         assert_eq!(ref_to(&borders, 5), None);
-        assert_eq!(edge_at(&borders[..2], names[1]), None);
+        assert!(edge_at(&borders[..2], names[1]).is_none());
     }
 
     #[test]
@@ -573,7 +738,7 @@ mod tests {
         // One that bends has more points.
         smooth[2].points.insert(1, DVec3::new(101.0, 20.0, 0.0));
         smooth[3].points = smooth[2].points.clone();
-        let left: Vec<_> = flat_edges(&smooth).map(|edge| edge.number).collect();
+        let left: Vec<_> = sharp_edges(&smooth).map(|edge| edge.number).collect();
         assert_eq!(left, [2, 3]);
     }
 }

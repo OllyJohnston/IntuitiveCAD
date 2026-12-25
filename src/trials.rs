@@ -4,29 +4,36 @@
 use std::mem;
 
 use crate::kernel::protocol::{BodyId, KernelCommand};
-use crate::viewport::blends::Blending;
+use crate::viewport::blends::{BlendRef, Blending};
 use crate::viewport::changes::Change;
 
 /// An edit that only the kernel can tell the outcome of.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Trial {
     Change(BodyId, Change),
-    Blend(BodyId, Blending),
+    /// Along with what was rounded or bevelled before, if that is to be changed.
+    Blend(BodyId, Option<BlendRef>, Blending),
 }
 
 impl Trial {
     pub fn body(&self) -> BodyId {
         match self {
-            Self::Change(body, _) | Self::Blend(body, _) => *body,
+            Self::Change(body, _) | Self::Blend(body, ..) => *body,
         }
     }
 
     pub fn command(&self) -> KernelCommand {
         match self {
             Self::Change(body, change) => change.command(*body),
-            Self::Blend(body, blending) => KernelCommand::BlendEdges {
+            Self::Blend(body, None, blending) => KernelCommand::BlendEdges {
                 body: *body,
                 blending: blending.clone(),
+            },
+            Self::Blend(body, Some(which), blending) => KernelCommand::ReblendEdges {
+                body: *body,
+                which: which.clone(),
+                blend: blending.blend,
+                size: blending.size,
             },
         }
     }

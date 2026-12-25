@@ -16,7 +16,7 @@ use super::protocol::{
 };
 use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
-use super::steps::{Bodies, Body, Made, apply, inputs, work_out};
+use super::steps::{Bodies, Body, Made, apply, inputs, try_out, work_out};
 use super::timeline::{Step, Timeline, Trouble};
 use crate::workspace::Workspace;
 
@@ -133,7 +133,7 @@ impl Modeler {
 
     /// Works out what an edit would make of its body.
     fn attempt(&self, edit: &KernelCommand) -> Outcome<Box<Tried>> {
-        let made = work_out(edit, &self.bodies).map_err(in_words)?;
+        let made = try_out(edit, &self.bodies).map_err(in_words)?;
         let made = made.ok_or(GONE)?;
         Ok(Box::new(Tried {
             mesh: made.mesh.clone(),
@@ -1498,6 +1498,48 @@ mod tests {
     }
 
     #[test]
+    fn a_rounding_that_was_changed_or_taken_away_still_goes_by_its_own_name_in_the_history() {
+        let mut modeler = modeler();
+        let front = edge_between(&modeler, [DVec3::Z, DVec3::NEG_Y]);
+        updated(modeler.execute(blend(vec![front], 3.0)));
+        let upright = edge_between(&modeler, [DVec3::X, DVec3::Y]);
+        updated(modeler.execute(blend(vec![upright], 2.0)));
+        let radii = |modeler: &Modeler| -> Vec<_> {
+            let blends = modeler.bodies[&BLOCK].mesh.blends.iter();
+            blends.map(|blended| blended.blending.size).collect()
+        };
+        let second = blends::blend_ref(&modeler.bodies[&BLOCK].mesh.blends, 1);
+        let larger = KernelCommand::ReblendEdges {
+            body: BLOCK,
+            which: second.clone(),
+            blend: Blend::Round,
+            size: 4.0,
+        };
+        updated(modeler.execute(larger));
+        assert_eq!(radii(&modeler), [3.0, 4.0]);
+        // Whether the first is there makes no difference to it.
+        switch(&mut modeler, 2, false);
+        assert_eq!(radii(&modeler), [4.0]);
+        switch(&mut modeler, 2, true);
+        // Without the second itself, there is nothing left to change.
+        switch(&mut modeler, 3, false);
+        assert_eq!(radii(&modeler), [3.0]);
+        let RowState::Failed(reason) = modeler.past().rows[4].state.clone() else {
+            panic!("it changed something else");
+        };
+        assert!(reason.contains("no longer there"), "{reason}");
+        switch(&mut modeler, 3, true);
+        let sharpen = KernelCommand::SharpenEdges {
+            body: BLOCK,
+            which: second,
+        };
+        updated(modeler.execute(sharpen));
+        assert_eq!(radii(&modeler), [3.0]);
+        modeler.execute(KernelCommand::Undo);
+        assert_eq!(radii(&modeler), [3.0, 4.0]);
+    }
+
+    #[test]
     fn trying_an_edit_shows_what_it_would_make_and_changes_nothing() {
         let mut modeler = modeler();
         let past = modeler.past();
@@ -1517,6 +1559,32 @@ mod tests {
         let refused = attempt(blend(vec![edge], 40.0)).expect_err("too large");
         assert!(!refused.is_empty());
         attempt(KernelCommand::DeleteBody { body: BLOCK }).expect_err("nothing left");
+    }
+
+    #[test]
+    fn a_rounded_rim_is_only_drawn_in_full_once_it_is_kept() {
+        let mut modeler = Modeler::default();
+        updated(modeler.execute(KernelCommand::CreateCylinder {
+            body: BLOCK,
+            base: DVec3::ZERO,
+            height: DVec3::Z * 25.0,
+            radius: 12.5,
+            color: Vec3::ONE,
+        }));
+        let borders = &modeler.bodies[&BLOCK].mesh.borders;
+        let rims = borders.iter().map(|border| border.edge);
+        let rims = rims.filter_map(|edge| blends::ref_to(borders, edge));
+        let edit = blend(rims.collect(), 5.0);
+        let tried = match modeler.execute(KernelCommand::Try(edit.clone().into())) {
+            KernelResult::Tried(tried) => tried.expect("possible").mesh,
+            other => panic!("{other:?}"),
+        };
+        updated(modeler.execute(edit));
+        let kept = &modeler.bodies[&BLOCK].mesh;
+        // What it takes goes by how many triangles there are.
+        let [quick, full] = [&tried, kept].map(|mesh| mesh.indices.len());
+        assert!(quick * 3 < full, "{quick} {full}");
+        assert_eq!(tried.reach, kept.reach);
     }
 
     #[test]

@@ -8,7 +8,7 @@ use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::viewport::axes::Axis;
-use crate::viewport::blends::Blending;
+use crate::viewport::blends::{Blend, BlendRef, Blending};
 use crate::viewport::changes::{Change, Size};
 use crate::viewport::finish::Coat;
 use crate::viewport::floor_contact::FloorContact;
@@ -110,6 +110,18 @@ pub enum KernelCommand {
     BlendEdges {
         body: BodyId,
         blending: Blending,
+    },
+    /// Gives edges that were rounded or bevelled another shape or size.
+    ReblendEdges {
+        body: BodyId,
+        which: BlendRef,
+        blend: Blend,
+        size: f64,
+    },
+    /// Makes edges that were rounded or bevelled sharp again.
+    SharpenEdges {
+        body: BodyId,
+        which: BlendRef,
     },
     /// Works all the `tools` into `body` at once, which uses them up.
     BooleanOp {
@@ -240,6 +252,8 @@ impl KernelCommand {
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
             | Self::BlendEdges { body, .. }
+            | Self::ReblendEdges { body, .. }
+            | Self::SharpenEdges { body, .. }
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body } => Some(*body),
             Self::NewProject
@@ -315,6 +329,8 @@ impl KernelCommand {
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",
             Self::BlendEdges { .. } => "BlendEdges",
+            Self::ReblendEdges { .. } => "ReblendEdges",
+            Self::SharpenEdges { .. } => "SharpenEdges",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::DeleteBody { .. } => "DeleteBody",
             Self::NewProject => "NewProject",

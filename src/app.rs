@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::mem;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::Arc;
@@ -61,7 +62,7 @@ use crate::ui::{
 };
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
-use crate::viewport::blends::{self, Blend, Border, EdgeRef};
+use crate::viewport::blends::{self, Blend, BlendRef, Border, EdgeRef, SharpEdge};
 use crate::viewport::camera::Camera;
 use crate::viewport::changes::Change;
 use crate::viewport::finish::{Coat, Material};
@@ -964,8 +965,9 @@ impl Session {
     fn wanted_trial(&self) -> Option<Trial> {
         if let Some(edging) = &self.edging {
             let index = self.bodies.index_of(edging.body)?;
-            let blending = edging.blending(&self.bodies.as_made(index).borders)?;
-            return Some(Trial::Blend(edging.body, blending));
+            let blending = edging.blending(edging.borders(self.bodies.as_made(index)))?;
+            let which = edging.changes().cloned();
+            return Some(Trial::Blend(edging.body, which, blending));
         }
         let (body, change) = self.mover.unsettled()?;
         let mesh = self.bodies.as_made(self.bodies.index_of(body)?);
@@ -1000,7 +1002,7 @@ impl Session {
             return;
         };
         self.selection.end_edit();
-        let Some(trial) = trial else {
+        let Some(trial) = trial.filter(|_| !edging.is_as_it_was()) else {
             restore(&mut self.bodies, &self.mover, &self.gpu.device, edging.body);
             return;
         };
@@ -1294,7 +1296,7 @@ impl Session {
                     turning: turning_of(&self.pivot, middle, carried),
                     cut: self.mitring.map_or(0.0, |mitring| mitring.mitre().degrees),
                     blends: self.edging.as_ref().map(|edging| {
-                        let borders = &self.bodies.as_made(index).borders;
+                        let borders = edging.borders(self.bodies.as_made(index));
                         Blends {
                             blend: edging.blend(),
                             size: edging.size(),
@@ -1305,8 +1307,8 @@ impl Session {
                 };
                 let objection = self.mitring.and_then(|it| it.objection(&sizes.own));
                 let objection = objection.or_else(|| {
-                    let borders = &self.bodies.as_made(index).borders;
-                    self.edging.as_ref()?.objection(borders, unit)
+                    let edging = self.edging.as_ref()?;
+                    edging.objection(edging.borders(self.bodies.as_made(index)), unit)
                 });
                 let failure = objection.as_deref().or(self.mover.failure(body));
                 let enter = &mut self.enter_sizes;
@@ -1775,7 +1777,7 @@ impl Session {
         // The colour of what is selected would hide what it is made of. Its edges still stand out.
         let is_tinted = !MaterialPanel::is_open(&ctx);
         let selected = if let Some(edging) = &self.edging {
-            self.new_faces(edging.body).into_iter().collect()
+            self.new_faces(edging).into_iter().collect()
         } else if is_tinted {
             self.selected_parts()
         } else {
@@ -1818,11 +1820,14 @@ impl Session {
         let camera = self.navigator.camera();
         if self.edging.is_some() && self.tools.shape.is_none() {
             // A near miss must not cost all the edges chosen so far.
-            let edge = self.edge_under(click.cursor);
-            if let Some(((edging, borders), (_, edge))) =
+            let edge = self.edge_under(click.cursor).and_then(|(index, edge)| {
+                let edge = blends::ref_to(&self.bodies.as_made(index).borders, edge)?;
+                Some((edge, self.point_at(click.cursor, index)))
+            });
+            if let Some(((edging, borders), (edge, near))) =
                 edging_on(&mut self.edging, &self.bodies).zip(edge)
             {
-                edging.toggle(borders, edge);
+                edging.toggle(borders, edge, near);
                 // The size is what comes next.
                 self.enter_sizes = true;
                 if edging.edges(borders).is_empty() {
@@ -1880,24 +1885,38 @@ impl Session {
             .as_ref()
             .and_then(|((mesh, _), _)| mesh.face_under(ray));
         let face = face.map(|(_, face)| face);
-        let is_end = shown.zip(face).is_some_and(|(((mesh, _), sizes), face)| {
-            Timber::end_of(mesh, &sizes.own, face).is_some()
-        });
+        let is_end = shown
+            .as_ref()
+            .zip(face)
+            .is_some_and(|(((mesh, _), sizes), face)| {
+                Timber::end_of(mesh, &sizes.own, face).is_some()
+            });
         let corner = corner.or_else(|| self.corner_at(click.cursor, on.body));
         // Around a corner there is no telling which of its edges is meant.
         let edge = self.edge_under(click.cursor).filter(|_| corner.is_none());
         let edge = edge.filter(|(index, _)| self.bodies.id(*index) == Some(on.body));
-        let has_edges = self.bodies.index_of(on.body).is_some_and(|index| {
-            let borders = &self.bodies.as_made(index).borders;
-            blends::flat_edges(borders).next().is_some()
+        let made = self.bodies.index_of(on.body);
+        let made = made.map(|index| &self.bodies.as_made(index).borders);
+        let has_edges = made.is_some_and(|borders| blends::sharp_edges(borders).next().is_some());
+        let around = made
+            .zip(face)
+            .map_or(0, |(borders, face)| blends::around(borders, face).count());
+        let blended = shown.zip(face).and_then(|(((mesh, _), _), face)| {
+            let mut blends = mesh.blends.iter();
+            blends.find(|blended| blended.faces.contains(&face))
         });
         let material = self.material_subject().and_then(|subject| subject.material);
+        let near = self.bodies.index_of(on.body);
+        let near = near.map(|index| self.point_at(click.cursor, index));
         let spot = Spot {
+            near: near.unwrap_or_default(),
             face,
             is_end,
             corner,
             edge: edge.map(|(_, edge)| edge),
             has_edges,
+            around,
+            blended: blended.map(|blended| (blended.blending.blend, blended.run.len())),
             material: material.map_or("Mixed", Material::name),
         };
         self.menu.open(ctx, at, spot);
@@ -1941,13 +1960,23 @@ impl Session {
     fn choose(&mut self, choice: Choice) {
         let only = self.selection.get().map(|selected| selected.body);
         // Keeping what is shown may give the edge another number, but not another name.
-        let edge = match choice {
-            Choice::BlendEdge(_, Some(edge)) => only.and_then(|body| {
-                let index = self.bodies.index_of(body)?;
-                blends::ref_to(&self.bodies.as_made(index).borders, edge)
-            }),
+        let named = only.and_then(|body| Some((body, self.bodies.index_of(body)?)));
+        let edge = named.and_then(|(_, index)| match choice {
+            Choice::BlendEdge(_, edge) => {
+                blends::ref_to(&self.bodies.as_made(index).borders, edge?)
+            }
             _ => None,
-        };
+        });
+        let which = named.and_then(|(_, index)| match choice {
+            Choice::ChangeBlend(face) | Choice::SharpenBlend(face) => {
+                let all = &self.bodies.shown(index).0.blends;
+                let made = all
+                    .iter()
+                    .position(|blended| blended.faces.contains(&face))?;
+                Some(blends::blend_ref(all, made))
+            }
+            _ => None,
+        });
         // Going on to something else with the same body is no reason to lose it.
         if choice != Choice::Delete {
             self.keep_edit();
@@ -1988,7 +2017,20 @@ impl Session {
             (Choice::RotateAbout(corner), Some(body)) => self.start_rotate(body, Some(corner)),
             (Choice::Mitre(face), Some(body)) => self.start_mitre(body, face),
             (Choice::BlendEdge(blend, _), Some(body)) => {
-                self.start_blend(body, blend, edge);
+                self.start_blend(body, blend, edge.into_iter().collect());
+            }
+            (Choice::BlendAround(face), Some(body)) => self.start_blend_around(body, face),
+            (Choice::ChangeBlend(_), Some(body)) => {
+                if let Some(which) = which {
+                    self.change_blend(body, which);
+                }
+            }
+            (Choice::SharpenBlend(_), Some(body)) => {
+                if let Some(which) = which {
+                    self.mover.expect_other(body);
+                    self.kernel
+                        .send(KernelCommand::SharpenEdges { body, which });
+                }
             }
             (Choice::Duplicate, Some(body)) => self.duplicate(body),
             (Choice::Delete, Some(body)) => self.delete(body),
@@ -2087,21 +2129,47 @@ impl Session {
         }
     }
 
-    /// Starts rounding or bevelling an edge of a body, or those that are clicked next.
-    fn start_blend(&mut self, body: BodyId, blend: Blend, edge: Option<EdgeRef>) {
+    /// Starts rounding or bevelling edges of a body, or those that are clicked next.
+    fn start_blend(&mut self, body: BodyId, blend: Blend, edges: Vec<EdgeRef>) {
         let Some(index) = self.bodies.index_of(body) else {
             return;
         };
         let [min, max] = sizes_of(&self.bodies, index).own.reach;
         let across = (max - min).min_element();
         let borders = &self.bodies.as_made(index).borders;
-        self.edging = Edging::start(body, borders, edge, blend, across);
-        if self.edging.is_some() {
+        let has_edges = !edges.is_empty();
+        let edging = Edging::start(body, borders, edges, self.menu.near(), blend, across);
+        self.take_up(edging);
+        self.enter_sizes = has_edges;
+    }
+
+    /// Starts rounding all of the edges that go round a face of a body.
+    fn start_blend_around(&mut self, body: BodyId, face: u32) {
+        let Some(index) = self.bodies.index_of(body) else {
+            return;
+        };
+        let borders = &self.bodies.as_made(index).borders;
+        let edges = blends::around(borders, face);
+        let edges = edges.filter_map(|edge| blends::ref_to(borders, edge.number));
+        self.start_blend(body, Blend::Round, edges.collect());
+    }
+
+    /// Starts changing edges of a body that were rounded or bevelled before.
+    fn change_blend(&mut self, body: BodyId, which: BlendRef) {
+        let index = self.bodies.index_of(body);
+        let made = index.map(|index| self.bodies.as_made(index));
+        let edging = made.and_then(|mesh| Edging::change(body, which, mesh, self.menu.near()));
+        self.take_up(edging);
+        self.enter_sizes = true;
+    }
+
+    fn take_up(&mut self, edging: Option<Edging>) {
+        self.edging = edging;
+        if let Some(edging) = &self.edging {
             // It would show the body as it was before, only made of something else.
             MaterialPanel::close(self.egui.egui_ctx());
-            self.selection.start_edit(body, Edit::Blend);
+            self.selection.start_edit(edging.body, Edit::Blend);
             self.tools.select = true;
-            self.enter_sizes = edge.is_some();
         }
     }
 
@@ -2151,8 +2219,16 @@ impl Session {
     }
 
     /// The edge near the pointer that can be rounded or bevelled, and the index of its body. While
-    /// that is being done, it can only be another one of the same body, as that was before.
+    /// that is being done, it can only be another one of the same body, as that was before,
+    /// and none at all while something that was done before is being changed.
     fn edge_under(&self, cursor: DVec2) -> Option<(usize, u32)> {
+        if self
+            .edging
+            .as_ref()
+            .is_some_and(|it| it.changes().is_some())
+        {
+            return None;
+        }
         let camera = self.navigator.camera();
         let aim = Aim {
             reach: BLEND_REACH * self.window.scale_factor(),
@@ -2180,12 +2256,43 @@ impl Session {
         Some((index, edge))
     }
 
-    /// The faces that came about by rounding or bevelling the edges of a body.
-    fn new_faces(&self, body: BodyId) -> Option<(usize, Part)> {
-        let index = self.bodies.index_of(body)?;
-        let made = &self.bodies.settled(index)?.vertices;
-        let last = made.iter().map(|vertex| vertex.face).max()?;
-        Some((index, Part::NewFaces(last + 1)))
+    /// Where the pointer is on a body as that was before, or how far off that is if it is beside it.
+    fn point_at(&self, cursor: DVec2, index: usize) -> DVec3 {
+        let ray = self.navigator.camera().ray(cursor, self.viewport());
+        let made = self.bodies.as_made(index);
+        let distance = made.nearest_to(ray).unwrap_or_else(|| {
+            let [min, max] = self.bodies.contacts()[index].bounds;
+            (min.midpoint(max) - ray.origin).dot(ray.direction)
+        });
+        ray.origin + ray.direction * distance
+    }
+
+    /// What the edges in hand were made into, if that is shown: which one it is of all that was done
+    /// to their body, and the index of that.
+    fn blend_shown(&self, edging: &Edging) -> Option<(usize, usize)> {
+        let index = self.bodies.index_of(edging.body)?;
+        let all = &self.bodies.meshes()[index].blends;
+        let which = match edging.changes() {
+            Some(which) => blends::blend_at(all, which)?,
+            None => {
+                self.bodies.settled(index)?;
+                all.len().checked_sub(1)?
+            }
+        };
+        Some((index, which))
+    }
+
+    /// The faces that come about by rounding or bevelling the edges in hand.
+    fn new_faces(&self, edging: &Edging) -> Option<(usize, Part)> {
+        let (index, which) = self.blend_shown(edging)?;
+        let Range { start, end } = self.bodies.meshes()[index].blends[which].faces;
+        Some((
+            index,
+            Part::Faces {
+                from: start,
+                to: end,
+            },
+        ))
     }
 
     /// What to light up while edges of a body are being rounded or bevelled: the outline of what came
@@ -2199,12 +2306,17 @@ impl Session {
         let hovered = cursor.and_then(|cursor| self.edge_under(cursor));
         let hovered = hovered.map(|(_, edge)| edge);
         let hovered = self.menu.edge(self.egui.egui_ctx()).or(hovered);
-        let is_shown = self.bodies.settled(index).is_some();
-        let chosen = edging.edges(made).into_iter().map(|edge| edge.number);
-        let lit: Vec<_> = chosen.filter(|_| !is_shown).chain(hovered).collect();
-        let lit = made.iter().filter(|border| lit.contains(&border.edge));
-        let new = blends::around_new(made, &self.bodies.meshes()[index].borders);
-        lit.chain(new).flat_map(Border::pieces).collect()
+        let hovered = made.iter().filter(|border| Some(border.edge) == hovered);
+        let mut lines: Vec<_> = hovered.flat_map(Border::pieces).collect();
+        if let Some((index, which)) = self.blend_shown(edging) {
+            let shown = &self.bodies.meshes()[index];
+            let around = blends::around_all(&shown.borders, &shown.blends[which].faces);
+            lines.extend(around.flat_map(Border::pieces));
+        } else {
+            let chosen = edging.edges(edging.borders(self.bodies.as_made(index)));
+            lines.extend(chosen.iter().flat_map(SharpEdge::pieces));
+        }
+        lines
     }
 
     fn aim(&self, cursor: DVec2, viewport: DVec2) -> Aim {
@@ -2346,14 +2458,14 @@ fn edging_on<'a>(
     bodies: &'a Bodies<GpuMesh>,
 ) -> Option<(&'a mut Edging, &'a [Border])> {
     let edging = edging.as_mut()?;
-    let index = bodies.index_of(edging.body)?;
-    Some((edging, &bodies.as_made(index).borders))
+    let borders = edging.borders(bodies.as_made(bodies.index_of(edging.body)?));
+    Some((edging, borders))
 }
 
 /// Where the dot is to round or bevel edges by.
 fn dot_of(edging: &Edging, bodies: &Bodies<GpuMesh>) -> Option<DVec3> {
     let index = bodies.index_of(edging.body)?;
-    edging.dot(&bodies.as_made(index).borders)
+    edging.dot(edging.borders(bodies.as_made(index)))
 }
 
 /// Shows a body without anything that was only being tried on it.

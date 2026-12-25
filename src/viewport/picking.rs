@@ -22,8 +22,11 @@ const TOUCHING: f64 = 1e-3;
 pub enum Part {
     Whole,
     Face(u32),
-    /// The faces from this number on, which are those that came last.
-    NewFaces(u32),
+    /// The faces from one number to just before another.
+    Faces {
+        from: u32,
+        to: u32,
+    },
     Edge(u32),
 }
 

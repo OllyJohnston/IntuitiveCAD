@@ -7,7 +7,7 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{DMat3, DVec3, Vec3};
 
-use super::blends::Border;
+use super::blends::{Blended, Border};
 use super::box_edges::Edge;
 use super::changes::rounding;
 use super::finish::{Coat, Finish};
@@ -103,6 +103,8 @@ pub struct Mesh {
     pub outline: Vec<OutlineVertex>,
     /// What goes round each flat face, for a body from the kernel.
     pub borders: Vec<Border>,
+    /// All of the edges that were rounded or bevelled, in the order that they were.
+    pub blends: Vec<Blended>,
     /// What it was before any of its edges were rounded or bevelled, if some are. Its sizes are
     /// those of that.
     pub sharp: Option<Arc<Sharp>>,
@@ -240,7 +242,8 @@ impl Mesh {
         for edge in self.edges.iter_mut().chain(&mut self.hollows) {
             edge.faces = edge.faces.map(&looks);
         }
-        for border in &mut self.borders {
+        let before = self.blends.iter_mut().flat_map(Blended::borders);
+        for border in self.borders.iter_mut().chain(before) {
             border.look = looks(border.look);
         }
     }
@@ -302,8 +305,9 @@ impl Mesh {
         let edges = mesh.edges.iter_mut().chain(&mut mesh.hollows);
         let edges = edges.flat_map(|edge| &mut edge.ends);
         let rounds = mesh.rounds.iter_mut().flat_map(|round| &mut round.ends);
-        let borders = mesh.borders.iter_mut();
-        let borders = borders.flat_map(|border| &mut border.points);
+        let before = mesh.blends.iter_mut().flat_map(Blended::borders);
+        let borders = mesh.borders.iter_mut().chain(before);
+        let borders = borders.flat_map(Border::places);
         let undersides = mesh.undersides.iter_mut().flatten();
         let others = mesh.reach.iter_mut().flatten().chain(&mut mesh.middle);
         let others = others.chain(undersides);
@@ -327,7 +331,7 @@ impl Mesh {
             .filter(move |(edge, _)| match part {
                 Part::Whole => true,
                 Part::Edge(chosen) => *edge == chosen,
-                Part::Face(_) | Part::NewFaces(_) => false,
+                Part::Face(_) | Part::Faces { .. } => false,
             })
             .map(|(_, ends)| ends)
     }
@@ -336,7 +340,10 @@ impl Mesh {
         match part {
             Part::Whole => true,
             Part::Face(face) => self.vertices.iter().any(|vertex| vertex.face == face),
-            Part::NewFaces(first) => self.vertices.iter().any(|vertex| vertex.face >= first),
+            Part::Faces { from, to } => {
+                let faces = self.vertices.iter().map(|vertex| vertex.face);
+                faces.into_iter().any(|face| (from..to).contains(&face))
+            }
             Part::Edge(edge) => self.outline.iter().any(|end| end.edge == edge),
         }
     }

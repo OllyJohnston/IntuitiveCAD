@@ -202,15 +202,15 @@ pub struct Scene<'a> {
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 struct Look {
     lit_face: u32,
-    /// The tint is only for the faces from this number on.
-    first_tinted: u32,
+    /// The tint is only for the faces from the first of these numbers to just before the last.
+    tinted: [u32; 2],
     tint: f32,
     opacity: f32,
 }
 
 impl Look {
     const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![4 => Uint32x2, 5 => Float32x2];
+        wgpu::vertex_attr_array![4 => Uint32x3, 5 => Float32x2];
 
     const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Self>() as wgpu::BufferAddress,
@@ -220,7 +220,7 @@ impl Look {
 
     const PLAIN: Self = Self {
         lit_face: u32::MAX,
-        first_tinted: 0,
+        tinted: [0, u32::MAX],
         tint: 0.0,
         opacity: 1.0,
     };
@@ -240,8 +240,8 @@ impl Look {
                 lit_face,
                 ..Self::PLAIN
             },
-            Part::NewFaces(first_tinted) => Self {
-                first_tinted,
+            Part::Faces { from, to } => Self {
+                tinted: [from, to],
                 tint: BODY_TINT,
                 ..Self::PLAIN
             },
@@ -527,7 +527,7 @@ pub mod test_support {
         preview: Option<&Mesh>,
         guides: &Guides,
     ) -> Image {
-        let gpu = Gpu::headless();
+        let gpu = &*Gpu::headless();
         let size =
             TargetSize::new(viewport.x as u32, viewport.y as u32, 8192).expect("non-zero size");
         let color = resolve_texture(gpu, size);
@@ -603,7 +603,7 @@ mod tests {
     }
 
     fn render(meshes: &[Mesh], overlay: Option<egui::Color32>) -> Vec<[u8; 4]> {
-        let gpu = Gpu::headless();
+        let gpu = &*Gpu::headless();
         let size = TargetSize::new(SIZE, SIZE, 8192).expect("non-zero size");
         let color = resolve_texture(gpu, size);
         let scene_view = color.create_view(&wgpu::TextureViewDescriptor {
@@ -803,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_faces_that_came_last_are_tinted_when_those_are_shown() {
+    fn only_the_faces_that_are_asked_for_are_tinted() {
         let camera = front_right(70.0);
         let faces = [[10.0, 0.0, 10.0], [20.0, 10.0, 10.0], [10.0, 10.0, 20.0]];
         let block = block();
@@ -811,11 +811,13 @@ mod tests {
             let ray = camera.ray(pixel_at(&camera, at), VIEWPORT);
             block.face_under(ray).expect("in view").1
         };
-        let first = faces.map(number)[1];
-        let image = shot(&camera, Some(Part::NewFaces(first)), None);
-        for face in faces {
-            let is_tinted = is_orange(image.at(pixel_at(&camera, face)));
-            assert_eq!(is_tinted, number(face) >= first, "{face:?}");
+        for some in faces.map(number).map(|from| from..from + 2) {
+            let (from, to) = (some.start, some.end);
+            let image = shot(&camera, Some(Part::Faces { from, to }), None);
+            for face in faces {
+                let is_tinted = is_orange(image.at(pixel_at(&camera, face)));
+                assert_eq!(is_tinted, some.contains(&number(face)), "{face:?}");
+            }
         }
     }
 

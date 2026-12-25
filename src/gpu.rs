@@ -140,19 +140,21 @@ impl WindowSurface {
 
 #[cfg(test)]
 pub mod test_support {
-    use std::sync::LazyLock;
+    use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
     use super::*;
 
     const BYTES_PER_PIXEL: u32 = 4;
 
     impl Gpu {
-        /// The one that all tests draw with, as it takes long to get ready.
-        pub fn headless() -> &'static Self {
-            static SHARED: LazyLock<Gpu> = LazyLock::new(|| {
-                Gpu::request(create_instance(), None).expect("tests need a DirectX 12 adapter")
+        /// The one that all tests draw with, as it takes long to get ready. They take turns, for the app
+        /// never draws from more than one thread either.
+        pub fn headless() -> MutexGuard<'static, Self> {
+            static SHARED: LazyLock<Mutex<Gpu>> = LazyLock::new(|| {
+                let gpu = Gpu::request(create_instance(), None);
+                Mutex::new(gpu.expect("tests need a DirectX 12 adapter"))
             });
-            &SHARED
+            SHARED.lock().unwrap_or_else(PoisonError::into_inner)
         }
     }
 

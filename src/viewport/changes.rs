@@ -196,6 +196,9 @@ impl Change {
         match self {
             Self::Scale(factor) => {
                 changed.carry_finishes(|finish| finish.scaled(position, factor));
+                for blended in &mut changed.blends {
+                    blended.blending.size *= factor;
+                }
             }
             Self::Resize {
                 size: size @ Size::Diameter(axis),

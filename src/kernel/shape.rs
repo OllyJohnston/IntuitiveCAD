@@ -1,12 +1,13 @@
 //! One exact solid, and the operations that make a new one out of it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::slice;
+use std::ops::{Range, RangeInclusive};
+use std::{mem, slice};
 
 use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind};
-use glam::{DVec3, Vec3};
+use glam::{DMat3, DVec3, Vec3};
 
-use super::blending::Blended;
+use super::blending::Blends;
 use super::distance::smallest_gap;
 use super::protocol::{Boolean, Fit};
 use crate::viewport::axes::Axis;
@@ -18,7 +19,7 @@ use crate::viewport::stretch::Stretch;
 use crate::viewport::timber::{Reseat, TOO_SHORT, Timber};
 
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
-const LENGTHS: std::ops::RangeInclusive<f64> = 1e-3..=1e7;
+const LENGTHS: RangeInclusive<f64> = 1e-3..=1e7;
 
 /// Lengths closer together than this many millimetres are the same.
 const PRECISION: f64 = 1e-6;
@@ -37,7 +38,7 @@ pub struct Shape {
     /// What each face is made of, by its number. Those that are missing are plain.
     pub finishes: BTreeMap<u32, Finish>,
     /// What it was before any of its edges were rounded or bevelled, if some are.
-    pub blended: Option<Blended>,
+    pub blended: Option<Blends>,
 }
 
 impl Shape {
@@ -219,6 +220,25 @@ impl Shape {
         beside
     }
 
+    /// Gives faces that are numbered in a row other numbers, and makes theirs free again.
+    pub fn renumber(&mut self, faces: &Range<u32>, first: u32) {
+        let renumbered = |face: u32| {
+            if faces.contains(&face) {
+                face - faces.start + first
+            } else {
+                face
+            }
+        };
+        for face in self.names.faces.values_mut() {
+            *face = renumbered(*face);
+        }
+        let finishes = mem::take(&mut self.finishes).into_iter();
+        self.finishes = finishes
+            .map(|(face, finish)| (renumbered(face), finish))
+            .collect();
+        self.names.next_face = faces.start;
+    }
+
     /// Merges the faces and edges that carry straight on into one another.
     fn seamless(&self) -> Outcome<Self> {
         Ok(self.becomes(self.solid.clean().map_err(explain)?))
@@ -307,9 +327,10 @@ impl Shape {
         let edges = solid.iter_edge().zip(self.solid.iter_edge());
         let edges = edges.map(|(new, old)| (new.id(), self.names.edges[&old.id()]));
         let names = self.names.on(faces.collect(), edges.collect());
-        let sharp = |blended: &Blended| {
+        let sharp = |blended: &Blends| {
             let sharp = blended.sharp.scaled(bounds, about, factor)?;
-            Outcome::Ok(blended.on(sharp, factor))
+            let goes_to = |point| about + (point - about) * factor;
+            Outcome::Ok(blended.on(sharp, goes_to, DMat3::IDENTITY, factor))
         };
         Ok(Self {
             blended: self.blended.as_ref().map(sharp).transpose()?,
@@ -335,7 +356,10 @@ impl Shape {
         let solid = self.solid.shallow();
         let solid = solid.rotate(pivot, axis.direction(), degrees.to_radians());
         let turn = rotation.matrix();
-        let sharp = |blended: &Blended| blended.on(blended.sharp.turned(rotation, pivot), 1.0);
+        let sharp = |blended: &Blends| {
+            let sharp = blended.sharp.turned(rotation, pivot);
+            blended.on(sharp, |point| pivot + turn * (point - pivot), turn, 1.0)
+        };
         Self {
             frame: self.frame.tipped(turn),
             blended: self.blended.as_ref().map(sharp),
@@ -350,7 +374,10 @@ impl Shape {
 
     fn shifted(&self, by: DVec3) -> Self {
         let solid = self.solid.shallow().translate(by);
-        let sharp = |blended: &Blended| blended.on(blended.sharp.shifted(by), 1.0);
+        let sharp = |blended: &Blends| {
+            let sharp = blended.sharp.shifted(by);
+            blended.on(sharp, |point| point + by, DMat3::IDENTITY, 1.0)
+        };
         Self {
             blended: self.blended.as_ref().map(sharp),
             ..self.placed(solid, |finish| finish.moved(by))
@@ -362,9 +389,9 @@ impl Shape {
     pub fn duplicate(&self, by: DVec3) -> Outcome<Self> {
         check_point(by)?;
         let solid = self.solid.clone();
-        let sharp = |blended: &Blended| {
+        let sharp = |blended: &Blends| {
             let sharp = blended.sharp.duplicate(by)?;
-            Outcome::Ok(blended.on(sharp, 1.0))
+            Outcome::Ok(blended.on(sharp, |point| point + by, DMat3::IDENTITY, 1.0))
         };
         Ok(Self {
             blended: self.blended.as_ref().map(sharp).transpose()?,
@@ -457,6 +484,16 @@ impl Names {
             edges,
             ..*self
         }
+    }
+
+    /// The first number that no face has had yet.
+    pub fn next_face(&self) -> u32 {
+        self.next_face
+    }
+
+    /// Leaves out the numbers of faces before this one, which are taken.
+    pub fn skip_faces(&mut self, to: u32) {
+        self.next_face = self.next_face.max(to);
     }
 
     /// The names for what a solid has become, while the solid named so far still exists.
@@ -574,7 +611,7 @@ fn is_same(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-5_f64.max(1e-9 * b.abs())
 }
 
-fn is_along(direction: DVec3, other: DVec3) -> bool {
+pub fn is_along(direction: DVec3, other: DVec3) -> bool {
     direction.cross(other).length() < 1e-9
 }
 

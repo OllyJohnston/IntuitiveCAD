@@ -6,6 +6,8 @@ use egui::{
 
 use super::length_box::pad_rows;
 use super::merge_strip;
+use glam::DVec3;
+
 use crate::kernel::protocol::Fit;
 use crate::merger::Verdict;
 use crate::units::LengthUnit;
@@ -32,6 +34,12 @@ pub enum Choice {
     Mitre(u32),
     /// Do that to the edge that was right-clicked, by its number, or else to those chosen next.
     BlendEdge(Blend, Option<u32>),
+    /// Round all the edges of a face.
+    BlendAround(u32),
+    /// Give edges that were rounded or bevelled another shape or size, by a face that came of that.
+    ChangeBlend(u32),
+    /// Make them sharp again.
+    SharpenBlend(u32),
     /// Make another one like it.
     Duplicate,
     /// Choose what it is made of.
@@ -61,6 +69,8 @@ pub struct BodyMenu {
 /// What was right-clicked.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Spot {
+    /// Where that is.
+    pub near: DVec3,
     pub face: Option<u32>,
     /// Whether that is an end that can be mitred.
     pub is_end: bool,
@@ -69,6 +79,10 @@ pub struct Spot {
     pub edge: Option<u32>,
     /// Whether there is any such edge on the body.
     pub has_edges: bool,
+    /// How many there are round the face.
+    pub around: usize,
+    /// What the face came about by, if that was rounding or bevelling edges, and how many of them.
+    pub blended: Option<(Blend, usize)>,
     /// What all that is selected is made of, in a word.
     pub material: &'static str,
 }
@@ -83,6 +97,11 @@ impl BodyMenu {
         self.at = at;
         self.on = on;
         Popup::open_id(ctx, Self::id());
+    }
+
+    /// Where it was opened.
+    pub fn near(&self) -> DVec3 {
+        self.on.near
     }
 
     pub fn close(&self, ctx: &egui::Context) {
@@ -125,7 +144,10 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
         corner,
         edge,
         has_edges,
+        around,
+        blended,
         material,
+        near: _,
     } = on;
     pad_rows(ui);
     // Rather a wider menu than a row on two lines.
@@ -145,11 +167,34 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
         row(about, "Rotate about this corner", "");
     }
     if !matches!(target, Target::Several(..)) {
-        let aside = if has_edges { "" } else { "Straight edges only" };
+        let aside = if has_edges { "" } else { "No edges for this" };
         for blend in Blend::ALL {
             let choice = has_edges.then_some(Choice::BlendEdge(blend, edge));
             row(choice, &format!("{} edge", blend.name()), aside);
         }
+        let all = face.filter(|_| around > 0).map(Choice::BlendAround);
+        let aside = match (face, around) {
+            (None, _) => "Not on a face".to_owned(),
+            (_, 0) => "No edges for this".to_owned(),
+            (_, count) => counted(count),
+        };
+        row(all, "Round edges of face", &aside);
+        let (name, count) = match blended {
+            Some((Blend::Round, count)) => ("rounding", counted(count)),
+            Some((Blend::Bevel, count)) => ("bevel", counted(count)),
+            None => ("rounding", "Not a rounding".into()),
+        };
+        let made = face.filter(|_| blended.is_some());
+        row(
+            made.map(Choice::ChangeBlend),
+            &format!("Change {name}"),
+            &count,
+        );
+        row(
+            made.map(Choice::SharpenBlend),
+            &format!("Remove {name}"),
+            &count,
+        );
     }
     match target {
         Target::Part => row(Some(Choice::SelectWhole), "Select whole object", ""),
@@ -188,6 +233,13 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
     chosen
 }
 
+fn counted(edges: usize) -> String {
+    match edges {
+        1 => "1 edge".to_owned(),
+        count => format!("{count} edges"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use egui::{Key, pos2, vec2};
@@ -200,11 +252,14 @@ mod tests {
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const AT: Pos2 = pos2(300.0, 200.0);
     const ON_FACE: Spot = Spot {
+        near: DVec3::ZERO,
         face: Some(3),
         is_end: false,
         corner: None,
         edge: None,
         has_edges: true,
+        around: 4,
+        blended: None,
         material: "Oak",
     };
 
@@ -392,18 +447,54 @@ mod tests {
     }
 
     #[test]
-    fn a_body_without_straight_edges_says_why_there_is_nothing_to_round() {
+    fn a_body_without_such_edges_says_why_there_is_nothing_to_round() {
+        for words in ["Round edge", "Bevel edge", "Round edges of face"] {
+            let mut rig = Rig::opened_at(AT);
+            assert!(!rig.screen.shows("No edges for this"));
+            let on = Spot {
+                has_edges: false,
+                around: 0,
+                ..ON_FACE
+            };
+            rig.menu.open(&rig.screen.ctx, AT, on);
+            rig.settle();
+            assert!(rig.screen.shows("No edges for this"));
+            rig.with(|screen, ui| screen.click(words, 0, ui));
+            assert_eq!(rig.chosen, [], "{words}");
+        }
+    }
+
+    #[test]
+    fn all_edges_of_the_face_can_be_rounded_at_once() {
         let mut rig = Rig::opened_at(AT);
-        assert!(!rig.screen.shows("Straight edges only"));
-        let on = Spot {
-            has_edges: false,
-            ..ON_FACE
-        };
-        rig.menu.open(&rig.screen.ctx, AT, on);
-        rig.settle();
-        assert!(rig.screen.shows("Straight edges only"));
-        rig.with(|screen, ui| screen.click("Round edge", 0, ui));
-        assert_eq!(rig.chosen, []);
+        assert!(rig.screen.shows("4 edges"));
+        rig.with(|screen, ui| screen.click("Round edges of face", 0, ui));
+        assert_eq!(rig.chosen, [Choice::BlendAround(3)]);
+    }
+
+    #[test]
+    fn a_rounding_or_bevel_that_is_right_clicked_can_be_changed_or_removed() {
+        for (blend, name) in [(Blend::Round, "rounding"), (Blend::Bevel, "bevel")] {
+            for (what, choice) in [
+                ("Change", Choice::ChangeBlend(3)),
+                ("Remove", Choice::SharpenBlend(3)),
+            ] {
+                let mut rig = Rig::opened_at(AT);
+                // Both are there for all to see, but there is nothing to change.
+                assert!(rig.screen.shows("Not a rounding"));
+                rig.with(|screen, ui| screen.click(&format!("{what} rounding"), 0, ui));
+                assert_eq!(rig.chosen, []);
+                let on = Spot {
+                    blended: Some((blend, 1)),
+                    ..ON_FACE
+                };
+                rig.menu.open(&rig.screen.ctx, AT, on);
+                rig.settle();
+                assert!(rig.screen.shows("1 edge"));
+                rig.with(|screen, ui| screen.click(&format!("{what} {name}"), 0, ui));
+                assert_eq!(rig.chosen, [choice]);
+            }
+        }
     }
 
     #[test]

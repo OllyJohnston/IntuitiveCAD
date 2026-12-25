@@ -7,7 +7,8 @@ use crate::mover::nearest_on_line;
 use crate::shape_maker::SIZE_LIMITS;
 use crate::snap::Snap;
 use crate::units::LengthUnit;
-use crate::viewport::blends::{self, Blend, Blending, Border, EdgeRef, FlatEdge};
+use crate::viewport::blends::{self, Blend, BlendRef, Blending, Border, EdgeRef, SharpEdge, Spot};
+use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::Ray;
 
 /// How large to start, as a share of the shortest way across the body.
@@ -18,12 +19,16 @@ const END_ON: f64 = 0.9;
 /// How finely the most that fits is told, in millimetres. Less is said rather than more.
 const FINENESS: [f64; 3] = [0.1, 0.01, 0.001];
 
-/// Edges of a body, as they are going to be. What goes round its faces comes as `borders`, each time
-/// those of the body as it still is.
+/// Edges of a body, as they are going to be. What goes round its faces comes as `borders`, which are
+/// those that [`Edging::borders`] finds.
 #[derive(Clone, Debug)]
 pub struct Edging {
     pub body: BodyId,
+    /// What they were rounded or bevelled as, if that is to be changed.
+    was: Option<(BlendRef, Blend, f64)>,
     edges: Vec<EdgeRef>,
+    /// Where the last of those was chosen, for the dot to be near there.
+    near: DVec3,
     blend: Blend,
     /// In millimetres.
     size: f64,
@@ -43,27 +48,66 @@ struct Held {
 }
 
 impl Edging {
-    /// Starts on one edge, if it can be rounded or bevelled, or with none chosen yet. `across` is the shortest way across the
-    /// body.
+    /// Starts on edges, if they can be rounded or bevelled, or with none chosen yet. `near` is where
+    /// they were chosen, and `across` is the shortest way across the body.
     pub fn start(
         body: BodyId,
         borders: &[Border],
-        edge: Option<EdgeRef>,
+        edges: Vec<EdgeRef>,
+        near: DVec3,
         blend: Blend,
         across: f64,
     ) -> Option<Self> {
-        if let Some(edge) = edge {
-            blends::edge_at(borders, edge)?;
+        let is_there = |edge: &EdgeRef| blends::edge_at(borders, *edge).is_some();
+        if !edges.iter().all(is_there) {
+            return None;
         }
         let mut edging = Self {
             body,
-            edges: edge.into_iter().collect(),
+            was: None,
+            edges,
+            near,
             blend,
             size: tidy(across * USUAL),
             held: None,
         };
         edging.make_fit(borders);
         Some(edging)
+    }
+
+    /// Starts on edges that were rounded or bevelled already, to change that. `near` is where that was
+    /// clicked.
+    pub fn change(body: BodyId, which: BlendRef, mesh: &Mesh, near: DVec3) -> Option<Self> {
+        let blended = &mesh.blends[blends::blend_at(&mesh.blends, &which)?];
+        let Blending { blend, size, .. } = blended.blending;
+        Some(Self {
+            body,
+            was: Some((which, blend, size)),
+            edges: blended.run.clone(),
+            near,
+            blend,
+            size,
+            held: None,
+        })
+    }
+
+    /// What was rounded or bevelled before, if that is being changed.
+    pub fn changes(&self) -> Option<&BlendRef> {
+        self.was.as_ref().map(|(which, ..)| which)
+    }
+
+    /// Whether something that was rounded or bevelled before is still just the same.
+    pub fn is_as_it_was(&self) -> bool {
+        matches!(self.was, Some((_, blend, size)) if (blend, size) == (self.blend, self.size))
+    }
+
+    /// What goes round the faces of its body as they are without this.
+    pub fn borders<'a>(&self, mesh: &'a Mesh) -> &'a [Border] {
+        let Some(which) = self.changes() else {
+            return &mesh.borders;
+        };
+        let index = blends::blend_at(&mesh.blends, which);
+        index.map_or(&[], |index| &mesh.blends[index].before)
     }
 
     pub fn blend(&self) -> Blend {
@@ -74,23 +118,28 @@ impl Edging {
         self.size
     }
 
-    /// The edges chosen that are there, in the order that they were.
-    pub fn edges(&self, borders: &[Border]) -> Vec<FlatEdge> {
+    /// The edges chosen that are there, with those that they run on into.
+    pub fn edges<'a>(&self, borders: &'a [Border]) -> Vec<SharpEdge<'a>> {
         let edges = self.edges.iter();
-        edges
-            .filter_map(|&edge| blends::edge_at(borders, edge))
-            .collect()
+        let edges = edges.filter_map(|&edge| blends::edge_at(borders, edge));
+        blends::with_runs(borders, edges.collect())
     }
 
-    /// Adds an edge, or leaves out one that was chosen already.
-    pub fn toggle(&mut self, borders: &[Border], edge: u32) {
-        let Some(edge) = blends::ref_to(borders, edge) else {
+    /// Adds an edge, or leaves out one that was chosen already, along with all that it runs on into.
+    pub fn toggle(&mut self, borders: &[Border], edge: EdgeRef, near: DVec3) {
+        let Some(at) = blends::edge_at(borders, edge) else {
             return;
         };
+        let run = blends::with_runs(borders, vec![at]);
+        let run = run
+            .iter()
+            .filter_map(|edge| blends::ref_to(borders, edge.number));
+        let run: Vec<_> = run.collect();
         let before = self.edges.len();
-        self.edges.retain(|other| *other != edge);
+        self.edges.retain(|other| !run.contains(other));
         if self.edges.len() == before {
             self.edges.push(edge);
+            self.near = near;
         }
         self.make_fit(borders);
     }
@@ -136,35 +185,41 @@ impl Edging {
         let is_possible = !edges.is_empty()
             && self.size >= SIZE_LIMITS.0
             && self.size <= blends::most(borders, &edges, self.blend);
+        let edges = edges.iter();
+        let edges = edges.filter_map(|edge| blends::ref_to(borders, edge.number));
         is_possible.then(|| Blending {
-            edges: self.edges.clone(),
+            edges: edges.collect(),
             blend: self.blend,
             size: self.size,
         })
     }
 
-    /// Where the new surface is halfway along the edge chosen last, to drag it by.
-    pub fn dot(&self, borders: &[Border]) -> Option<DVec3> {
+    /// The point of the edge chosen last that the dot belongs to.
+    fn spot(&self, borders: &[Border]) -> Option<Spot> {
         let edge = blends::edge_at(borders, *self.edges.last()?)?;
+        Some(edge.spot(self.near))
+    }
+
+    /// Where the new surface is at the edge chosen last, to drag it by.
+    pub fn dot(&self, borders: &[Border]) -> Option<DVec3> {
+        let spot = self.spot(borders)?;
         // Where there is no room for the size, it waits on what does fit.
         let size = self.size.min(self.most(borders));
-        let deep = size * edge.depth(self.blend);
-        Some(edge.middle() + edge.towards() * deep)
+        let deep = size * spot.depth(self.blend);
+        Some(spot.at + spot.towards() * deep)
     }
 
     /// Takes hold of the dot.
     pub fn grab(&mut self, borders: &[Border], ray: Ray) {
         // That is where the dot is, whatever was typed.
         self.make_fit(borders);
-        let edge = self.edges.last();
-        let edge = edge.and_then(|&edge| blends::edge_at(borders, edge));
-        let Some((edge, dot)) = edge.zip(self.dot(borders)) else {
+        let Some((spot, dot)) = self.spot(borders).zip(self.dot(borders)) else {
             return;
         };
         // Along the way in, the pointer stays on the dot. Seen end-on that says nothing, and then one
         // of the faces beside the edge does better.
         let slant = |way: DVec3| way.dot(ray.direction).abs();
-        let [inwards, first, second] = edge.ways(self.blend);
+        let [inwards, first, second] = spot.ways(self.blend);
         let (along, pace) = if slant(inwards.0) < END_ON {
             inwards
         } else if slant(first.0) < slant(second.0) {
@@ -215,10 +270,13 @@ fn tidy(size: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use glam::DVec2;
 
     use super::*;
     use crate::snap::Step;
+    use crate::viewport::blends::Blended;
     use crate::viewport::camera::Camera;
 
     const BODY: BodyId = BodyId(4);
@@ -236,20 +294,21 @@ mod tests {
     }
 
     /// The edge whose middle is there, by number.
-    fn edge(middle: [f64; 3]) -> u32 {
+    fn edge(middle: [f64; 3]) -> EdgeRef {
         let borders = borders();
-        let mut edges = blends::flat_edges(&borders);
-        let edge = edges.find(|edge| edge.middle() == DVec3::from(middle));
-        edge.expect("such an edge").number
+        let mut edges = blends::sharp_edges(&borders);
+        let edge = edges.find(|edge| edge.middle().at == DVec3::from(middle));
+        let number = edge.expect("such an edge").number;
+        blends::ref_to(&borders, number).expect("a name")
     }
 
-    fn front() -> u32 {
+    fn front() -> EdgeRef {
         edge([50.0, 0.0, 20.0])
     }
 
     fn started(blend: Blend) -> Edging {
-        let edge = blends::ref_to(&borders(), front()).expect("a name");
-        Edging::start(BODY, &borders(), Some(edge), blend, 20.0).expect("can be done")
+        let near = DVec3::ZERO;
+        Edging::start(BODY, &borders(), vec![front()], near, blend, 20.0).expect("can be done")
     }
 
     #[test]
@@ -264,18 +323,17 @@ mod tests {
         for (across, size) in [(1.0, 0.1), (40.0, 2.0), (99.0, 5.0), (1000.0, 100.0)] {
             assert!((tidy(across * USUAL) - size).abs() < 1e-12, "{across}");
         }
-        let edge = blends::ref_to(&borders(), front()).expect("a name");
-        assert!(Edging::start(BODY, &[], Some(edge), Blend::Round, 20.0).is_none());
+        assert!(Edging::start(BODY, &[], vec![front()], DVec3::ZERO, Blend::Round, 20.0).is_none());
     }
 
     #[test]
     fn it_can_start_before_any_edge_is_chosen() {
         let borders = borders();
-        let edging = Edging::start(BODY, &borders, None, Blend::Bevel, 20.0);
+        let edging = Edging::start(BODY, &borders, Vec::new(), DVec3::ZERO, Blend::Bevel, 20.0);
         let mut edging = edging.expect("can be done");
         assert!(edging.blending(&borders).is_none());
         assert!(edging.dot(&borders).is_none());
-        edging.toggle(&borders, front());
+        edging.toggle(&borders, front(), DVec3::ZERO);
         let blending = edging.blending(&borders).expect("possible");
         assert_eq!((blending.edges.len(), blending.size), (1, 2.0));
     }
@@ -286,16 +344,16 @@ mod tests {
         let mut edging = started(Blend::Round);
         edging.set_size(15.0);
         let back = edge([50.0, 40.0, 20.0]);
-        edging.toggle(&borders, back);
+        edging.toggle(&borders, back, DVec3::ZERO);
         assert_eq!(edging.edges(&borders).len(), 2);
         assert_eq!(edging.size(), 15.0, "there is room for both");
         // The two along the bottom have to share the front and the back with those.
-        edging.toggle(&borders, edge([50.0, 0.0, 0.0]));
+        edging.toggle(&borders, edge([50.0, 0.0, 0.0]), DVec3::ZERO);
         assert!((edging.size() - 9.9).abs() < 1e-9, "{}", edging.size());
-        edging.toggle(&borders, front());
+        edging.toggle(&borders, front(), DVec3::ZERO);
         assert_eq!(edging.edges(&borders).len(), 2);
-        edging.toggle(&borders, back);
-        edging.toggle(&borders, edge([50.0, 0.0, 0.0]));
+        edging.toggle(&borders, back, DVec3::ZERO);
+        edging.toggle(&borders, edge([50.0, 0.0, 0.0]), DVec3::ZERO);
         assert!(edging.blending(&borders).is_none(), "nothing is chosen");
         assert!(edging.dot(&borders).is_none());
         assert_eq!(edging.objection(&borders, UNIT), None);
@@ -356,6 +414,56 @@ mod tests {
                 assert!(!edging.is_held());
             }
         }
+    }
+
+    #[test]
+    fn the_dot_of_a_rim_is_where_that_was_clicked() {
+        let rod = blends::test_support::rod_borders(10.0, 20.0);
+        let rims: Vec<_> = blends::around(&rod, 1).collect();
+        assert_eq!(rims.len(), 2, "both ends of the round side");
+        let top = blends::ref_to(&rod, 7).expect("a name");
+        let near = DVec3::new(0.0, -30.0, 25.0);
+        let edging = Edging::start(BODY, &rod, vec![top], near, Blend::Bevel, 20.0);
+        let mut edging = edging.expect("can be done");
+        let dot = edging.dot(&rod).expect("a dot");
+        assert!(dot.abs_diff_eq(DVec3::new(0.0, -9.0, 19.0), 1e-9), "{dot}");
+        assert_eq!(edging.most(&rod), 9.9);
+        let bottom = blends::ref_to(&rod, 6).expect("a name");
+        edging.toggle(&rod, bottom, DVec3::X * 40.0);
+        let dot = edging.dot(&rod).expect("a dot");
+        assert!(dot.abs_diff_eq(DVec3::new(9.0, 0.0, 1.0), 1e-9), "{dot}");
+        assert_eq!(edging.edges(&rod).len(), 2);
+    }
+
+    #[test]
+    fn what_was_rounded_before_starts_out_as_it_is() {
+        let edges = vec![front()];
+        let mut mesh = Mesh::default();
+        mesh.blends.push(Blended {
+            blending: Blending {
+                edges: edges.clone(),
+                blend: Blend::Bevel,
+                size: 3.0,
+            },
+            run: edges,
+            faces: 6..7,
+            before: Arc::new(borders()),
+        });
+        let which = blends::blend_ref(&mesh.blends, 0);
+        let edging = Edging::change(BODY, which.clone(), &mesh, DVec3::ZERO);
+        let mut edging = edging.expect("it is there");
+        let borders = edging.borders(&mesh);
+        assert_eq!(
+            borders.len(),
+            24,
+            "from before, when the edge was still there"
+        );
+        assert_eq!((edging.blend(), edging.size()), (Blend::Bevel, 3.0));
+        assert!(edging.is_as_it_was() && edging.dot(borders).is_some());
+        edging.set_size(8.0);
+        assert!(!edging.is_as_it_was());
+        assert_eq!(edging.blending(borders).expect("room").size, 8.0);
+        assert!(Edging::change(BODY, which, &Mesh::default(), DVec3::ZERO).is_none());
     }
 
     #[test]

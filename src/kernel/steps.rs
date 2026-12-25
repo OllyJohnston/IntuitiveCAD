@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use super::protocol::{BodyId, KernelCommand};
 use super::shape::{Outcome, Shape, explain};
-use super::tessellator::mesh_of;
+use super::tessellator::{draft_of, mesh_of};
 use super::timeline::Trouble;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::frame::OwnBox;
@@ -29,6 +29,10 @@ impl Body {
     /// Keeps a shape once it has proved that it can be drawn.
     fn new(shape: Shape) -> Outcome<Rc<Self>> {
         let mesh = mesh_of(&shape).map_err(explain)?;
+        Self::drawn(shape, mesh)
+    }
+
+    fn drawn(shape: Shape, mesh: Mesh) -> Outcome<Rc<Self>> {
         shape.check_blends(&mesh)?;
         let contact = FloorContact::of(&mesh).ok_or("Nothing would be left of the body.")?;
         Ok(Rc::new(Self {
@@ -52,6 +56,22 @@ pub fn inputs(command: &KernelCommand, bodies: &Bodies) -> Vec<Option<Rc<Body>>>
 
 /// Works out what an edit makes, which depends on nothing but its [`inputs`].
 pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
+    let shape = shape_after(command, bodies)?;
+    let body = shape.map(Body::new).transpose();
+    body.map_err(Trouble::Failed)
+}
+
+/// Works out what an edit would make, only to be shown until the next one is tried.
+pub fn try_out(command: &KernelCommand, bodies: &Bodies) -> Made {
+    let shape = shape_after(command, bodies)?;
+    let body = shape.map(|shape| {
+        let mesh = draft_of(&shape).map_err(explain)?;
+        Body::drawn(shape, mesh)
+    });
+    body.transpose().map_err(Trouble::Failed)
+}
+
+fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>, Trouble> {
     let there = |body: &BodyId| bodies.get(body).ok_or(Trouble::Resting);
     let shape = |body: &BodyId| there(body).map(|body| &body.shape);
     let shape = match command {
@@ -117,6 +137,13 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
             radius,
         } => shape(body)?.fillet(edges, *radius),
         KernelCommand::BlendEdges { body, blending } => shape(body)?.blend(blending),
+        KernelCommand::ReblendEdges {
+            body,
+            which,
+            blend,
+            size,
+        } => shape(body)?.reblend(which, *blend, *size),
+        KernelCommand::SharpenEdges { body, which } => shape(body)?.sharpen(which),
         KernelCommand::BooleanOp {
             body,
             tools,
@@ -142,7 +169,7 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => unreachable!("not an edit"),
     };
-    shape.and_then(Body::new).map(Some).map_err(Trouble::Failed)
+    shape.map(Some).map_err(Trouble::Failed)
 }
 
 /// Turns a body, and puts it back on the floor if it has to stay there.
@@ -1092,7 +1119,7 @@ mod tests {
     fn blended(example: &[KernelCommand], blend: Blend, count: usize) -> Rc<Body> {
         let body = made(example);
         let borders = &body.mesh.borders;
-        let edges = blends::flat_edges(borders).take(count);
+        let edges = blends::sharp_edges(borders).take(count);
         let edges = edges.map(|edge| blends::ref_to(borders, edge.number).expect("a name"));
         let edges = edges.collect();
         let size = 2.0;
@@ -1154,7 +1181,54 @@ mod tests {
                 for (one, other) in near {
                     assert!(one.abs_diff_eq(other, 0.05), "{what}: {one} {other}");
                 }
+                assert_same_borders(&mesh, &exact.mesh, &what);
             }
+        }
+    }
+
+    /// Checks that everything needed to round more edges, or the same ones anew, is in its place.
+    fn assert_same_borders(shown: &Mesh, made: &Mesh, what: &str) {
+        let [shown, made] = [shown, made].map(|mesh| {
+            let before = mesh.blends.iter().flat_map(|blended| blended.before.iter());
+            let borders = mesh.borders.iter().chain(before);
+            let places = borders.flat_map(|border| {
+                let look = border.look;
+                let places: Vec<_> = border.clone().places().map(|place| *place).collect();
+                places.into_iter().chain([look])
+            });
+            let sizes = mesh.blends.iter().map(|blended| blended.blending.size);
+            (places.collect::<Vec<_>>(), sizes.collect::<Vec<_>>())
+        });
+        assert_eq!(shown.0.len(), made.0.len(), "{what}");
+        for (one, other) in shown.0.iter().zip(&made.0) {
+            assert!(one.abs_diff_eq(*other, 0.05), "{what}: {one} {other}");
+        }
+        for (one, other) in shown.1.iter().zip(&made.1) {
+            assert!((one - other).abs() < 1e-9, "{what}: {one} {other}");
+        }
+    }
+
+    #[test]
+    fn a_body_with_a_rounded_rim_is_shown_as_the_kernel_then_makes_it() {
+        let rod = blended(&examples()[3], Blend::Bevel, 1);
+        assert_eq!(rod.mesh.blends.len(), 1);
+        let round = rod
+            .mesh
+            .borders
+            .iter()
+            .filter(|border| border.round.is_some());
+        assert_eq!(round.count(), 1, "the other end is as it was");
+        let by = Change::Move(DVec3::new(-70.0, 9.0, 5.0));
+        let mut changes = vec![by, turn(Axis::X, 30.0), turn(Axis::Z, 70.0)];
+        changes.extend(
+            changes_to(&rod)
+                .into_iter()
+                .filter(|change| !change.is_uneven()),
+        );
+        for change in changes {
+            let what = format!("{change:?}");
+            let (mesh, _) = change.apply(&rod.mesh, &rod.contact).expect("left");
+            assert_same_borders(&mesh, &after(&rod, &[change]).mesh, &what);
         }
     }
 
@@ -1169,7 +1243,7 @@ mod tests {
     fn a_body_with_blended_edges_has_the_sizes_and_sides_that_it_had() {
         for example in examples().iter().chain(&timbers()) {
             let plain = made(example);
-            if blends::flat_edges(&plain.mesh.borders).next().is_none() {
+            if blends::sharp_edges(&plain.mesh.borders).next().is_none() {
                 continue;
             }
             let body = blended(example, Blend::Round, 1);

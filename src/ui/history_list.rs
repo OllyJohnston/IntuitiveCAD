@@ -319,12 +319,24 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         }
         KernelCommand::BlendEdges { blending, .. } => {
             let what = blending.blend.name();
+            let edges = edges(blending.edges.len());
             let size = unit.describe(blending.size);
-            let edges = match blending.edges.len() {
-                1 => "edge".to_owned(),
-                count => format!("{count} edges"),
-            };
             [format!("{what} {edges} of {name}"), size]
+        }
+        KernelCommand::ReblendEdges {
+            which, blend, size, ..
+        } => {
+            let edges = edges(which.count());
+            let what = blend.name().to_lowercase();
+            let size = unit.describe(*size);
+            [
+                format!("Change {edges} of {name}"),
+                format!("{what}, {size}"),
+            ]
+        }
+        KernelCommand::SharpenEdges { which, .. } => {
+            let edges = edges(which.count());
+            [format!("Make {edges} of {name} sharp"), nothing()]
         }
         KernelCommand::BooleanOp { operation, .. } => {
             let what = match operation {
@@ -347,6 +359,13 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
+    }
+}
+
+fn edges(count: usize) -> String {
+    match count {
+        1 => "edge".to_owned(),
+        count => format!("{count} edges"),
     }
 }
 
@@ -384,6 +403,7 @@ mod tests {
 
     use super::*;
     use crate::ui::test_support::Screen;
+    use crate::viewport::blends::{Blend, BlendRef};
     use crate::viewport::changes::{End, Size};
     use crate::viewport::finish::{Coat, Material};
     use crate::viewport::rotation::Rotation;
@@ -440,6 +460,45 @@ mod tests {
             let row = row(0, command, RowState::InEffect);
             assert_eq!(describe(&row, UNIT), expected);
         }
+    }
+
+    #[test]
+    fn edges_say_what_has_become_of_them() {
+        let edge = r#"{"between":[0,7],"nth":1}"#;
+        let body = BodyId(6);
+        let told = |count: usize| {
+            let edges = vec![edge; count].join(",");
+            let blending = format!(r#"{{"edges":[{edges}],"blend":"Round","size":5.0}}"#);
+            let which = format!(r#"{{"edges":[{edges}],"nth":0}}"#);
+            let which: BlendRef = serde_json::from_str(&which).expect("a name");
+            let commands = [
+                KernelCommand::BlendEdges {
+                    body,
+                    blending: serde_json::from_str(&blending).expect("edges"),
+                },
+                KernelCommand::ReblendEdges {
+                    body,
+                    which: which.clone(),
+                    blend: Blend::Bevel,
+                    size: 8.0,
+                },
+                KernelCommand::SharpenEdges { body, which },
+            ];
+            commands.map(|command| describe(&row(0, command, RowState::InEffect), UNIT))
+        };
+        let one = [
+            ["Round edge of box 1", "5 mm"],
+            ["Change edge of box 1", "bevel, 8 mm"],
+            ["Make edge of box 1 sharp", ""],
+        ];
+        assert_eq!(told(1), one);
+        let several = told(3).map(|[what, _]| what);
+        let expected = [
+            "Round 3 edges of box 1",
+            "Change 3 edges of box 1",
+            "Make 3 edges of box 1 sharp",
+        ];
+        assert_eq!(several, expected);
     }
 
     #[test]

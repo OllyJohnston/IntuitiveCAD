@@ -5,10 +5,10 @@ use std::sync::Arc;
 use cadrum::{Edge, Error, Face, Solid, Surface, SurfaceKind, Tessellation};
 use glam::{DVec3, Vec3};
 
-use super::blending::Blended;
-use super::shape::Shape;
+use super::blending::Blends;
+use super::shape::{Shape, is_along};
 use crate::viewport::axes::Axis;
-use crate::viewport::blends::Border;
+use crate::viewport::blends::{Border, RoundSide};
 use crate::viewport::box_edges;
 use crate::viewport::mesh::{Mesh, OutlineVertex, Sharp, Vertex, bounds_of};
 use crate::viewport::round::Round;
@@ -21,19 +21,43 @@ pub const DETAIL: Tessellation = Tessellation {
     relative_linear: false,
 };
 
+/// Half as fine all the way round, which takes a quarter of the time where a face is round both ways.
+const DRAFT: Tessellation = Tessellation {
+    deflection_angular: 0.2,
+    ..DETAIL
+};
+
 /// The sine of the angle, about a tenth of a degree, below which two faces run smoothly together.
 const SMOOTH: f64 = 2e-3;
 
 /// How far from an edge, in millimetres, to look for the inside of the body.
 const CLEARANCE: f64 = 1e-4;
 
+/// The cosine of the angle from which two directions are too much alike to count round one from the
+/// other.
+const ALIKE: f64 = 0.8;
+
 /// How far, in millimetres, a line may stray and still be straight.
 const STRAIGHT: f64 = 1e-7;
 
 pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
+    mesh_in(shape, DETAIL)
+}
+
+/// Draws a shape that is still being dragged, in time for the next one.
+pub fn draft_of(shape: &Shape) -> Result<Mesh, Error> {
+    let mut faces = shape.solid.iter_face();
+    let is_slow = faces.any(|face| {
+        let surface = face.surface();
+        surface.is_some_and(|surface| matches!(surface.kind, SurfaceKind::Torus { .. }))
+    });
+    mesh_in(shape, if is_slow { DRAFT } else { DETAIL })
+}
+
+fn mesh_in(shape: &Shape, detail: Tessellation) -> Result<Mesh, Error> {
     let mut mesh = Mesh::default();
-    add_faces(&mut mesh, shape)?;
-    add_edges(&mut mesh, shape);
+    add_faces(&mut mesh, shape, detail)?;
+    add_edges(&mut mesh, shape, detail);
     mesh.rounds = shape.solid.iter_face().filter_map(round_of).collect();
     mesh.middle = Some(shape.solid.center());
     mesh.finishes.clone_from(&shape.finishes);
@@ -42,13 +66,16 @@ pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
     let is_level = |[from, to]: &[DVec3; 2]| (from.z - to.z).abs() < STRAIGHT;
     mesh.undersides = undersides.filter(is_level).collect();
     mesh.borders = borders_of(shape);
-    mesh.sharp = shape.blended.as_ref().map(sharp_of).transpose()?;
+    if let Some(blended) = &shape.blended {
+        mesh.sharp = Some(sharp_of(blended)?);
+        mesh.blends.clone_from(&blended.all);
+    }
     mesh.sort_triangles();
     Ok(mesh)
 }
 
 /// What a body with rounded or bevelled edges was before those.
-fn sharp_of(blended: &Blended) -> Result<Arc<Sharp>, Error> {
+fn sharp_of(blended: &Blends) -> Result<Arc<Sharp>, Error> {
     let mesh = mesh_of(&blended.sharp)?;
     let sharp = Sharp::new(mesh).ok_or(Error::NotOne(0))?;
     Ok(Arc::new(sharp))
@@ -60,29 +87,90 @@ pub fn borders_of(shape: &Shape) -> Vec<Border> {
         let surface = face.surface();
         surface.is_some_and(|surface| surface.kind == SurfaceKind::Plane)
     });
+    let beside = shape.faces_beside_edges();
     let borders = faces.flat_map(|face| {
         face.iter_edge().filter_map(|edge| {
             let points = edge.approximation_segments(DETAIL);
             let middle = middle_of(edge, &points);
             let points = straight_ends(&points).map_or(points, Vec::from);
             let look = face.project(middle).1;
+            let mut others = beside[&edge.id()].iter();
+            let other = others.find(|other| other.id() != face.id());
             let near = points.len() / 2;
             let along = (points[near] - points[near - 1]).try_normalize()?;
             let beside = middle + look.cross(along) * CLEARANCE;
             Some(Border {
+                beside: other.map(|other| shape.names.faces[&other.id()]),
                 face: shape.names.faces[&face.id()],
                 edge: shape.names.edges[&edge.id()],
                 points,
                 look,
-                is_left: face.project(beside).0.distance(beside) < CLEARANCE / 2.0,
+                is_left: is_on(face, beside),
+                round: other.and_then(|other| round_beside(shape, other, edge, middle, look)),
             })
         })
     });
     borders.collect()
 }
 
-fn add_faces(mesh: &mut Mesh, shape: &Shape) -> Result<(), Error> {
-    let source = Solid::mesh([&shape.solid], DETAIL)?;
+/// Whether a point is on a face or as good as.
+fn is_on(face: &Face, point: DVec3) -> bool {
+    face.project(point).0.distance(point) < CLEARANCE / 2.0
+}
+
+/// A round face as seen from an edge of it with this point halfway along, if a flat face that looks
+/// this way meets it square on there.
+fn round_beside(
+    shape: &Shape,
+    face: &Face,
+    edge: &Edge,
+    halfway: DVec3,
+    look: DVec3,
+) -> Option<RoundSide> {
+    let Surface {
+        origin,
+        axis_z: axis,
+        kind: SurfaceKind::Cylinder { radius },
+        ..
+    } = face.surface()?
+    else {
+        return None;
+    };
+    if !is_along(look, axis) {
+        return None;
+    }
+    let is_there = |way: &DVec3| is_on(face, halfway + *way * CLEARANCE);
+    let along = [axis, -axis].into_iter().find(is_there)?;
+    let middle = origin + axis * (halfway - origin).dot(axis);
+    let height = |point: &DVec3| (point - middle).dot(along);
+    let mut others = Vec::new();
+    let mut furthest: f64 = 0.0;
+    for other in face.iter_edge().filter(|other| other.id() != edge.id()) {
+        let points = other.approximation_segments(DETAIL);
+        let heights = points.iter().map(height);
+        let (low, high) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), at| {
+            (low.min(at), high.max(at))
+        });
+        if high < STRAIGHT {
+            continue;
+        }
+        furthest = furthest.max(high);
+        // One that starts from the same height goes along with the rim until it is over.
+        let nearest = if low < STRAIGHT { high } else { low };
+        others.push((shape.names.edges[&other.id()], middle + along * nearest));
+    }
+    let mut ways = shape.frame.directions().into_iter();
+    let aside = ways.find(|way| way.dot(along).abs() < ALIKE)?;
+    Some(RoundSide {
+        face: shape.names.faces[&face.id()],
+        axis: [middle, middle + along * furthest],
+        start: middle + aside.reject_from_normalized(along).normalize() * radius,
+        others,
+    })
+}
+
+fn add_faces(mesh: &mut Mesh, shape: &Shape, detail: Tessellation) -> Result<(), Error> {
+    let source = Solid::mesh([&shape.solid], detail)?;
     // Partly round sides reach a little beyond the flat triangles that stand in for them.
     let ways = Axis::ALL.map(Axis::direction);
     let ways = ways.into_iter().chain(shape.frame.directions());
@@ -121,7 +209,7 @@ fn add_faces(mesh: &mut Mesh, shape: &Shape) -> Result<(), Error> {
     Ok(())
 }
 
-fn add_edges(mesh: &mut Mesh, shape: &Shape) {
+fn add_edges(mesh: &mut Mesh, shape: &Shape, detail: Tessellation) {
     let Shape { solid, names, .. } = shape;
     let beside = shape.faces_beside_edges();
     for edge in solid.iter_edge() {
@@ -129,7 +217,7 @@ fn add_edges(mesh: &mut Mesh, shape: &Shape) {
         let Some(&[a, b]) = beside.get(&edge.id()).map(Vec::as_slice) else {
             continue;
         };
-        let points = edge.approximation_segments(DETAIL);
+        let points = edge.approximation_segments(detail);
         let middle = middle_of(edge, &points);
         let faces = [a, b].map(|face| face.project(middle).1);
         if faces[0].cross(faces[1]).length() < SMOOTH {
@@ -163,8 +251,8 @@ fn add_edges(mesh: &mut Mesh, shape: &Shape) {
     }
 }
 
-/// The line, or the point twice over, where a partly round face goes furthest in one direction, if
-/// that is not at one of its edges.
+/// The line, or the point twice over, where a round face goes furthest in one direction. There is none
+/// for a round side that goes all the way round, which is known exactly without this.
 fn furthest_on(face: &Face, way: DVec3) -> Option<[DVec3; 2]> {
     let Surface {
         origin,
@@ -191,6 +279,30 @@ fn furthest_on(face: &Face, way: DVec3) -> Option<[DVec3; 2]> {
             let ends = [low, high].map(|along| origin + axis * along + out);
             let is_whole = ends.iter().all(is_there) && is_outside(ends[0]);
             is_whole.then_some(ends)
+        }
+        SurfaceKind::Torus {
+            major_radius,
+            minor_radius,
+        } => {
+            let out = way.reject_from_normalized(axis).try_normalize()?;
+            let point = origin + out * major_radius + way * minor_radius;
+            (is_there(&point) && is_outside(point)).then_some([point; 2])
+        }
+        SurfaceKind::Cone { .. } => {
+            let out = way.reject_from_normalized(axis).try_normalize()?;
+            // A slope is straight, so it goes furthest where it ends.
+            let ends = face.iter_edge().filter_map(|edge| {
+                let along = height_along(&edge.approximation_segments(DETAIL), origin, axis)?;
+                let middle = origin + axis * along;
+                Some(middle + out * edge.start_point().distance(middle))
+            });
+            let ends: Vec<_> = ends
+                .filter(|end| is_there(end) && is_outside(*end))
+                .collect();
+            let far = ends.iter().map(|end| end.dot(way)).reduce(f64::max)?;
+            let mut furthest = ends.iter().filter(|end| far - end.dot(way) < STRAIGHT);
+            let first = *furthest.next()?;
+            Some([first, *furthest.next_back().unwrap_or(&first)])
         }
         _ => None,
     }
@@ -229,9 +341,16 @@ fn round_of(face: &Face) -> Option<Round> {
 fn rim_height(edge: &Edge, origin: DVec3, axis: DVec3) -> Option<f64> {
     let points = edge.approximation_segments(DETAIL);
     let (first, last) = points.first().zip(points.last())?;
+    let is_closed = first.distance(*last) < STRAIGHT;
+    is_closed.then(|| height_along(&points, origin, axis))?
+}
+
+/// How far along an axis these points are, if that is the same for them all.
+fn height_along(points: &[DVec3], origin: DVec3, axis: DVec3) -> Option<f64> {
     let height = |point: &DVec3| (point - origin).dot(axis);
-    let is_level = |point| (height(point) - height(first)).abs() < STRAIGHT;
-    (first.distance(*last) < STRAIGHT && points.iter().all(is_level)).then(|| height(first))
+    let first = height(points.first()?);
+    let is_level = |point| (height(point) - first).abs() < STRAIGHT;
+    points.iter().all(is_level).then_some(first)
 }
 
 /// A point on the edge itself, about halfway along.

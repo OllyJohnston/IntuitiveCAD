@@ -20,6 +20,7 @@ pub mod landing;
 pub mod landmarks;
 pub mod mesh;
 pub mod navigation;
+pub mod outline;
 pub mod picking;
 pub mod renderer;
 pub mod rings;

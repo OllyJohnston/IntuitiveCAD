@@ -106,7 +106,7 @@ mod tests {
 
     #[test]
     fn every_material_has_a_picture_of_its_own_that_fills_it() {
-        let gpu = Gpu::headless();
+        let gpu = &*Gpu::headless();
         let format = wgpu::TextureFormat::Bgra8Unorm;
         let lit = format.add_srgb_suffix();
         let mut scene = SceneRenderer::new(&gpu.device, lit);
