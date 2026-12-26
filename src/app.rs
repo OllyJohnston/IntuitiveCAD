@@ -1455,8 +1455,8 @@ impl Session {
                     let seen = Seen { camera, viewport };
                     let in_line = surroundings_of(&self.bodies, index, seen).in_line(&ways);
                     let name = |body: Option<BodyId>| {
-                        let name = body.and_then(|body| self.past.names.get(&body));
-                        name.map_or("another object", String::as_str).to_owned()
+                        let name = body.and_then(|body| self.past.names.of(body));
+                        name.unwrap_or("another object").to_owned()
                     };
                     let met;
                     (met, in_line_with) =
@@ -1512,7 +1512,7 @@ impl Session {
             if let Some(objects) = &objects {
                 listed = objects.pointed_at.or(listed);
                 part = objects.part;
-                on_object = objects.asked;
+                on_object = objects.asked.clone();
             }
             let focus = self.focus.and_then(|body| self.bodies.index_of(body));
             // They would be in the way of the rings, and turning changes none of them.
@@ -1983,6 +1983,7 @@ impl Session {
             }
             Ask::Change(change) => self.change_from_list(body, change),
             Ask::ChangePart(part, change) => self.change_part(body, part, change),
+            Ask::Rename(name) => self.kernel.send(KernelCommand::RenameBody { body, name }),
         }
         self.window.request_redraw();
     }
@@ -2148,6 +2149,10 @@ impl Session {
                         .send(KernelCommand::SharpenEdges { body, which });
                 }
             }
+            (Choice::Rename, Some(body)) => {
+                self.tools.show_objects = true;
+                object_list::start_naming(self.egui.egui_ctx(), body, &self.past.names);
+            }
             (Choice::Duplicate, Some(body)) => self.duplicate(body),
             (Choice::Delete, Some(body)) => self.delete(body),
         }
@@ -2188,7 +2193,7 @@ impl Session {
         });
         let first = materials.next()?;
         let name = match selected.as_slice() {
-            [(body, _)] => self.past.names.get(body).cloned(),
+            [(body, _)] => self.past.names.of(*body).map(str::to_owned),
             several => Some(format!("{} objects", several.len())),
         };
         Some(Subject {

@@ -56,6 +56,10 @@ pub fn inputs(command: &KernelCommand, bodies: &Bodies) -> Vec<Option<Rc<Body>>>
 
 /// Works out what an edit makes, which depends on nothing but its [`inputs`].
 pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
+    if let KernelCommand::RenameBody { body, .. } = command {
+        // The very same one, so that nothing after it has to be worked out again.
+        return bodies.get(body).cloned().map(Some).ok_or(Trouble::Resting);
+    }
     let shape = shape_after(command, bodies)?;
     let body = shape.map(Body::new).transpose();
     body.map_err(Trouble::Failed)
@@ -156,7 +160,8 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             there(body)?;
             return Ok(None);
         }
-        KernelCommand::NewProject
+        KernelCommand::RenameBody { .. }
+        | KernelCommand::NewProject
         | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
         | KernelCommand::SaveProject { .. }
@@ -168,7 +173,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }
-        | KernelCommand::ExportStl { .. } => unreachable!("not an edit"),
+        | KernelCommand::ExportStl { .. } => unreachable!("no change of shape"),
     };
     shape.map(Some).map_err(Trouble::Failed)
 }

@@ -40,6 +40,8 @@ pub enum Choice {
     ChangeBlend(u32),
     /// Make them sharp again.
     SharpenBlend(u32),
+    /// Call it something else.
+    Rename,
     /// Make another one like it.
     Duplicate,
     /// Choose what it is made of.
@@ -217,6 +219,7 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
             };
             row(merge, &format!("Merge {count} objects"), &reason);
             row(Some(Choice::Material), "Material", material);
+            row(None, "Rename", "One object at a time");
             row(Some(Choice::ClearSelection), "Clear selection", "Esc");
             return chosen;
         }
@@ -228,6 +231,7 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
         row(Some(Choice::Mitre(face)), "Mitre end", "");
     }
     row(Some(Choice::Material), "Material", material);
+    row(Some(Choice::Rename), "Rename", "");
     row(Some(Choice::Duplicate), "Duplicate", "Ctrl+D");
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
@@ -303,6 +307,7 @@ mod tests {
             ("Rotate", Choice::Rotate),
             ("Change size", Choice::ChangeSize),
             ("Material", Choice::Material),
+            ("Rename", Choice::Rename),
             ("Duplicate", Choice::Duplicate),
             ("Delete object", Choice::Delete),
         ] {

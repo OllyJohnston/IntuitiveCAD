@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::protocol::{BodyId, KernelCommand, Past, Row, RowState, StepId, Turn};
+use super::protocol::{BodyId, KernelCommand, Names, Past, Row, RowState, StepId, Turn};
 
 /// Why an edit that should be in effect is not.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,8 +153,7 @@ impl Timeline {
 
     /// The edits to carry out, in order.
     pub fn wanted(&self) -> impl Iterator<Item = &Step> {
-        let steps = self.steps.iter();
-        steps.filter(|step| step.is_on && !step.is_undone)
+        self.steps.iter().filter(|step| step.is_wanted())
     }
 
     /// Those of them that could be.
@@ -176,21 +175,38 @@ impl Timeline {
     /// What to show of all this.
     pub fn past(&self) -> Past {
         let names = self.names();
-        let name = |body: &BodyId| names.get(body).cloned().unwrap_or_default();
+        let mut until_then = Names {
+            automatic: names.automatic.clone(),
+            given: HashMap::new(),
+        };
+        let name = |names: &Names, body| names.of(body).unwrap_or_default().to_owned();
         let rows = self.steps.iter().map(|step| {
-            let body = step.command.body();
-            let used = step.command.tools().iter().copied();
-            let others = used.chain(step.command.copied());
+            let (called, others) =
+                if let KernelCommand::RenameBody { body, name: new } = &step.command {
+                    let called = name(&until_then, *body);
+                    if step.is_wanted() {
+                        until_then.give(*body, new);
+                    }
+                    let automatic = names.automatic.get(body).cloned();
+                    (called, automatic.into_iter().collect())
+                } else {
+                    let body = step.command.body();
+                    let used = step.command.tools().iter().copied();
+                    let others = used.chain(step.command.copied());
+                    let called = body.map(|body| name(&names, body)).unwrap_or_default();
+                    (called, others.map(|body| name(&names, body)).collect())
+                };
             Row {
                 step: step.id,
                 command: step.command.clone(),
-                name: body.as_ref().map(name).unwrap_or_default(),
-                others: others.map(|body| name(&body)).collect(),
+                name: called,
+                others,
                 state: step.state(),
             }
         });
+        let rows = rows.collect();
         Past {
-            rows: rows.collect(),
+            rows,
             undo: self.last_turn(),
             redo: self.next_turn(),
             names,
@@ -198,8 +214,21 @@ impl Timeline {
         }
     }
 
-    /// What to call each body, counting those of each kind in the order they were made.
-    fn names(&self) -> HashMap<BodyId, String> {
+    fn names(&self) -> Names {
+        let mut names = Names {
+            automatic: self.automatic_names(),
+            given: HashMap::new(),
+        };
+        for step in self.wanted() {
+            if let KernelCommand::RenameBody { body, name } = &step.command {
+                names.give(*body, name);
+            }
+        }
+        names
+    }
+
+    /// Names for all bodies, counting those of each kind in the order they were made.
+    fn automatic_names(&self) -> HashMap<BodyId, String> {
         let mut counts = HashMap::new();
         let mut kinds = HashMap::new();
         let made = self.steps.iter().filter_map(|step| {
@@ -217,6 +246,10 @@ impl Timeline {
 }
 
 impl Step {
+    fn is_wanted(&self) -> bool {
+        self.is_on && !self.is_undone
+    }
+
     fn state(&self) -> RowState {
         match &self.trouble {
             _ if self.is_undone => RowState::Undone,
@@ -462,5 +495,37 @@ mod tests {
         timeline.undo();
         timeline.undo();
         assert_eq!(names(&timeline), expected, "even once undone");
+    }
+
+    #[test]
+    fn a_name_of_its_own_goes_for_the_whole_history_until_it_is_taken_back() {
+        let mut timeline = Timeline::default();
+        timeline.add(block(BLOCK.0));
+        let mut rename = |name: &str| {
+            timeline.add(KernelCommand::RenameBody {
+                body: BLOCK,
+                name: name.into(),
+            })
+        };
+        let shelf = rename("top Shelf");
+        rename("Rack");
+        rename("");
+        let called = |timeline: &Timeline| {
+            let past = timeline.past();
+            past.names.of(BLOCK).expect("a name").to_owned()
+        };
+        // Each time it was renamed says what from.
+        let rows = timeline.past().rows.into_iter();
+        let before: Vec<_> = rows.map(|row| row.name).collect();
+        assert_eq!(before, ["box 1", "box 1", "top Shelf", "Rack"]);
+        assert_eq!(timeline.past().rows[3].others, ["box 1"]);
+        assert_eq!(called(&timeline), "box 1");
+        timeline.undo();
+        assert_eq!(called(&timeline), "Rack");
+        timeline.undo();
+        assert_eq!(called(&timeline), "top Shelf");
+        assert_eq!(timeline.past().rows[0].name, "top Shelf");
+        timeline.switch(shelf, false);
+        assert_eq!(called(&timeline), "box 1");
     }
 }

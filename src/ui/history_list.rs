@@ -347,6 +347,14 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             [what, format!("with {}", listed(&row.others))]
         }
         KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
+        KernelCommand::RenameBody { name: new, .. } => {
+            let to = if new.is_empty() {
+                format!("back to {}", listed(&row.others))
+            } else {
+                format!("to {new}")
+            };
+            [format!("Rename {name}"), to]
+        }
         KernelCommand::NewProject
         | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
@@ -440,6 +448,22 @@ mod tests {
             let command = KernelCommand::RotateBody { body, rotation };
             let row = row(0, command, RowState::InEffect);
             assert_eq!(describe(&row, UNIT), ["Rotate box 1", expected]);
+        }
+    }
+
+    #[test]
+    fn a_new_name_says_what_it_was_and_is_now() {
+        for (new, expected) in [("top Shelf", "to top Shelf"), ("", "back to box 1")] {
+            let command = KernelCommand::RenameBody {
+                body: BodyId(6),
+                name: new.into(),
+            };
+            let row = Row {
+                name: "Rack".into(),
+                others: vec!["box 1".into()],
+                ..row(0, command, RowState::InEffect)
+            };
+            assert_eq!(describe(&row, UNIT), ["Rename Rack", expected]);
         }
     }
 

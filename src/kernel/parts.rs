@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use glam::{DMat3, DVec3};
 
-use super::protocol::{BodyId, Boolean, KernelCommand, Merged, PartId, PartOf, StepId};
+use super::protocol::{BodyId, Boolean, KernelCommand, Merged, Names, PartId, PartOf, StepId};
 use super::steps::Body;
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::picking::Part;
@@ -43,6 +43,7 @@ impl Motion {
 #[derive(Clone)]
 struct Piece {
     id: PartId,
+    given: Option<String>,
     made: Rc<Body>,
     motion: Motion,
     /// What all of the merged body has been made of since.
@@ -58,6 +59,7 @@ impl Piece {
         let outline = mesh.pieces_of(Part::Whole);
         PartOf {
             id: self.id,
+            given: self.given.clone(),
             sizes: sizes.listed(),
             material: self.material.or(coat),
             color: mesh.vertices.first().map(|vertex| vertex.color),
@@ -78,6 +80,7 @@ struct Assembly {
 /// Every body that was merged, by going through all the edits in effect in order.
 pub fn merged<'a>(edits: impl Iterator<Item = Edit<'a>>) -> HashMap<BodyId, Merged> {
     let mut all: HashMap<BodyId, Assembly> = HashMap::new();
+    let mut names = Names::default();
     for Edit {
         step,
         command,
@@ -95,6 +98,7 @@ pub fn merged<'a>(edits: impl Iterator<Item = Edit<'a>>) -> HashMap<BodyId, Merg
                 let before = all.remove(&body).filter(|before| !before.is_resized);
                 let itself = made.iter().map(|made| Piece {
                     id: PartId { merge: step, body },
+                    given: names.given.get(&body).cloned(),
                     made: Rc::clone(made),
                     motion: Motion::NONE,
                     material: None,
@@ -107,6 +111,9 @@ pub fn merged<'a>(edits: impl Iterator<Item = Edit<'a>>) -> HashMap<BodyId, Merg
                 all.insert(*body, Assembly { pieces, is_resized });
             }
             continue;
+        }
+        if let KernelCommand::RenameBody { body, name } = command {
+            names.give(*body, name);
         }
         let assembly = command.body().and_then(|body| all.get_mut(&body));
         if let Some((assembly, Some(before))) = assembly.zip(from.first()) {

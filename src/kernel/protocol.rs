@@ -134,6 +134,11 @@ pub enum KernelCommand {
     DeleteBody {
         body: BodyId,
     },
+    /// Calls a body something else, or what it was called to begin with if `name` is empty.
+    RenameBody {
+        body: BodyId,
+        name: String,
+    },
     /// Leaves everything behind, for a project with nothing in it.
     NewProject,
     /// Leaves everything behind for a new project in which these edits were made already.
@@ -264,7 +269,8 @@ impl KernelCommand {
             | Self::ReblendEdges { body, .. }
             | Self::SharpenEdges { body, .. }
             | Self::BooleanOp { body, .. }
-            | Self::DeleteBody { body } => Some(*body),
+            | Self::DeleteBody { body }
+            | Self::RenameBody { body, .. } => Some(*body),
             Self::NewProject
             | Self::StartWith(_)
             | Self::OpenProject { .. }
@@ -343,6 +349,7 @@ impl KernelCommand {
             Self::SharpenEdges { .. } => "SharpenEdges",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::DeleteBody { .. } => "DeleteBody",
+            Self::RenameBody { .. } => "RenameBody",
             Self::NewProject => "NewProject",
             Self::StartWith(_) => "StartWith",
             Self::OpenProject { .. } => "OpenProject",
@@ -531,9 +538,35 @@ pub struct Past {
     pub undo: Option<Turn>,
     pub redo: Option<Turn>,
     /// What to call every body, those from before the history as well.
-    pub names: HashMap<BodyId, String>,
+    pub names: Names,
     /// What there is to say of the bodies that were merged.
     pub merged: Arc<HashMap<BodyId, Merged>>,
+}
+
+/// What bodies are called.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Names {
+    /// By kind and number, such as "box 2", for every body.
+    pub automatic: HashMap<BodyId, String>,
+    /// For those that the user has called something else, exactly as that was typed.
+    pub given: HashMap<BodyId, String>,
+}
+
+impl Names {
+    pub fn of(&self, body: BodyId) -> Option<&str> {
+        let name = self.given.get(&body);
+        name.or_else(|| self.automatic.get(&body))
+            .map(String::as_str)
+    }
+
+    /// Calls a body something else, or by its automatic name again if that is empty.
+    pub fn give(&mut self, body: BodyId, name: &str) {
+        if name.is_empty() {
+            self.given.remove(&body);
+        } else {
+            self.given.insert(body, name.to_owned());
+        }
+    }
 }
 
 /// A body that went into a merge, which may have had several.
@@ -555,6 +588,8 @@ pub struct Merged {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartOf {
     pub id: PartId,
+    /// What the user had called it by the time it was merged, if anything.
+    pub given: Option<String>,
     /// From before it was merged.
     pub sizes: [Option<Listed>; 3],
     pub material: Option<Material>,
@@ -568,9 +603,11 @@ pub struct PartOf {
 pub struct Row {
     pub step: StepId,
     pub command: KernelCommand,
-    /// What to call the body that it is about, such as "box 2".
+    /// What to call the body that it is about, such as "box 2". For one that was renamed, what it
+    /// was called until then.
     pub name: String,
-    /// What to call the others that it uses up or copies.
+    /// What to call the others that it uses up or copies. For one that was renamed, its automatic
+    /// name.
     pub others: Vec<String>,
     pub state: RowState,
 }

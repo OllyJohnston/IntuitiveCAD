@@ -6,16 +6,19 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use egui::{
-    Align, Align2, Area, Color32, FontId, Frame, Id, Label, Margin, Pos2, Rect, Response, RichText,
-    Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2, WidgetInfo, WidgetText,
-    pos2,
+    Align, Align2, Area, Color32, FontId, Frame, Id, Key, Label, Margin, Pos2, Rect, Response,
+    RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, Vec2,
+    WidgetInfo, WidgetText, pos2,
+    text::{CCursor, CCursorRange},
+    text_edit::TextEditState,
+    vec2,
 };
 use glam::Vec3;
 
 use super::history_list::capitalised;
 use super::swatches::Swatches;
 use super::{BACKDROP, MARGIN, PANEL_GAP, length_box, move_strip};
-use crate::kernel::protocol::{BodyId, Merged, PartId, PartOf};
+use crate::kernel::protocol::{BodyId, Merged, Names, PartId, PartOf};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{Change, Size};
@@ -35,6 +38,8 @@ const PART_HEADER: Vec2 = Vec2::new(WIDTH, 38.0);
 const PART_PICTURE: f32 = 20.0;
 const NAME_SIZE: f32 = 13.0;
 const DETAIL_SIZE: f32 = 12.0;
+/// In letters.
+const LONGEST_NAME: usize = 40;
 const SIZE_BOX: Vec2 = Vec2::new(110.0, 22.0);
 
 const BRIGHT: Color32 = Color32::from_rgb(235, 237, 242);
@@ -73,20 +78,29 @@ pub struct Details {
     pub color: Color32,
 }
 
+/// What to head an object with: the name that it was given exactly as that was typed, or else its
+/// automatic one.
+fn title_of(names: &Names, body: BodyId, given: Option<&String>) -> String {
+    given.cloned().unwrap_or_else(|| {
+        let automatic = names.automatic.get(&body);
+        capitalised(automatic.map_or("object", String::as_str))
+    })
+}
+
 /// The objects there are, and which of them are selected.
 #[derive(Clone, Copy, Debug)]
 pub struct Objects<'a> {
     /// In the order that they were made.
     pub bodies: &'a [BodyId],
     /// What to call them, and those that some of them were merged from.
-    pub names: &'a HashMap<BodyId, String>,
+    pub names: &'a Names,
     pub merged: &'a HashMap<BodyId, Merged>,
     pub selected: &'a [BodyId],
 }
 
 impl<'a> Objects<'a> {
-    fn name(&self, body: BodyId) -> &'a str {
-        self.names.get(&body).map_or("object", String::as_str)
+    fn title(&self, body: BodyId) -> String {
+        title_of(self.names, body, self.names.given.get(&body))
     }
 
     /// The one with its sizes laid open.
@@ -99,7 +113,7 @@ impl<'a> Objects<'a> {
 }
 
 /// What to do with an object. Places are in points.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Ask {
     Select,
     /// Select it along with the others, or let go of only this one.
@@ -109,6 +123,8 @@ pub enum Ask {
     Change(Change),
     /// Change only a part of it, as that was before it was merged.
     ChangePart(PartId, Change),
+    /// Call it this, or by its automatic name again if that is empty.
+    Rename(String),
 }
 
 /// What happened on the list.
@@ -170,10 +186,12 @@ pub fn show(
                 if is_new {
                     open_part(ui, None);
                 }
+                let naming = Naming::of(ui.ctx());
                 for &body in objects.bodies {
                     let is_open = open == Some(body);
+                    let naming = naming.as_ref().filter(|naming| naming.body == body);
                     let place = Rect::from_min_size(ui.cursor().min, HEADER);
-                    let details = if is_open || ui.is_rect_visible(place) {
+                    let details = if is_open || naming.is_some() || ui.is_rect_visible(place) {
                         details(body)
                     } else {
                         None
@@ -185,6 +203,7 @@ pub fn show(
                     let row = Row {
                         body,
                         objects,
+                        naming,
                         merged: objects.merged.get(&body),
                         details,
                         unit,
@@ -196,8 +215,11 @@ pub fn show(
                     if ui.rect_contains_pointer(space) {
                         pointed_at = Some(body);
                     }
-                    asked = asked.or(ask.map(|ask| (body, ask)));
-                    if is_open && is_new {
+                    if asked.is_none() {
+                        asked = ask.map(|ask| (body, ask));
+                    }
+                    let is_new_name = naming.is_some_and(Naming::is_new);
+                    if is_open && is_new || is_new_name {
                         ui.scroll_to_rect(space, None::<Align>);
                     }
                 }
@@ -219,6 +241,53 @@ fn opened_part(ui: &Ui) -> Option<PartId> {
 
 fn open_part(ui: &Ui, part: Option<PartId>) {
     ui.data_mut(|data| data.insert_temp(list_id().with("part"), part));
+}
+
+/// A name that is being typed.
+#[derive(Clone, Debug)]
+struct Naming {
+    body: BodyId,
+    typed: String,
+    /// The last pass that it was shown in, once it has been.
+    shown_in: Option<u64>,
+}
+
+impl Naming {
+    fn id() -> Id {
+        list_id().with("naming")
+    }
+
+    fn is_new(&self) -> bool {
+        self.shown_in.is_none()
+    }
+
+    fn of(ctx: &egui::Context) -> Option<Self> {
+        ctx.data(|data| data.get_temp(Self::id()))
+    }
+
+    fn keep(self, ctx: &egui::Context) {
+        ctx.data_mut(|data| data.insert_temp(Self::id(), self));
+    }
+
+    fn end(ctx: &egui::Context) {
+        ctx.data_mut(|data| data.remove::<Self>(Self::id()));
+    }
+}
+
+fn name_id(body: BodyId) -> Id {
+    Id::unique(("object name", body))
+}
+
+/// Lets a new name for an object be typed over the one that it has, on its row of the list.
+pub fn start_naming(ctx: &egui::Context, body: BodyId, names: &Names) {
+    let typed = title_of(names, body, names.given.get(&body));
+    let shown_in = None;
+    Naming {
+        body,
+        typed,
+        shown_in,
+    }
+    .keep(ctx);
 }
 
 fn title(ui: &mut Ui, count: usize) {
@@ -244,6 +313,8 @@ fn is_newly(ui: &Ui, open: Option<BodyId>) -> bool {
 struct Row<'a> {
     body: BodyId,
     objects: Objects<'a>,
+    /// The new name that is being typed for it, if there is one.
+    naming: Option<&'a Naming>,
     /// What it was put together from, if it was.
     merged: Option<&'a Merged>,
     details: Details,
@@ -299,13 +370,17 @@ impl Row<'_> {
     fn header(&self, ui: &mut Ui) -> Option<Ask> {
         let (_, space) = ui.allocate_space(HEADER);
         let row = ui.interact(space, row_id(self.body), Sense::click());
-        let name = capitalised(self.objects.name(self.body));
+        let name = self.objects.title(self.body);
         row.widget_info(|| {
             WidgetInfo::selected(Role::ListBoxOption, true, self.is_selected, &name)
         });
         let middle = pos2(space.left() + 7.0 + PICTURE / 2.0, space.center().y);
         let picture = Rect::from_center_size(middle, Vec2::splat(PICTURE));
         let picture = self.picture(ui, picture);
+        if let Some(naming) = self.naming {
+            let space = space.with_min_x(picture.rect.right() + 8.0);
+            return self.name_box(ui, space, naming);
+        }
         let below = match self.merged {
             Some(merged) => format!("Merged, {} parts", merged.parts.len()),
             None if self.is_open => String::new(),
@@ -320,6 +395,11 @@ impl Row<'_> {
         if picture.clicked() {
             return Some(Ask::ChooseMaterial(space.left_top()));
         }
+        let is_plain = ui.input(|input| input.modifiers.is_none());
+        if row.double_clicked() && is_plain {
+            start_naming(ui.ctx(), self.body, self.objects.names);
+            return None;
+        }
         let at = row.interact_pointer_pos().unwrap_or(space.center());
         if row.secondary_clicked() || picture.secondary_clicked() {
             Some(Ask::OpenMenu(at))
@@ -328,6 +408,53 @@ impl Row<'_> {
         } else {
             row.clicked().then_some(Ask::Select)
         }
+    }
+
+    /// A box to type a new name in, which Escape leaves as it was.
+    fn name_box(&self, ui: &mut Ui, space: Rect, naming: &Naming) -> Option<Ask> {
+        let mut typed = naming.typed.clone();
+        let space = Rect::from_center_size(space.center(), vec2(space.width() - 12.0, 24.0));
+        let edit = TextEdit::singleline(&mut typed)
+            .id(name_id(self.body))
+            .font(FontId::proportional(NAME_SIZE))
+            .char_limit(LONGEST_NAME)
+            .align(Align2::LEFT_CENTER);
+        let shown = ui.scope(|ui| {
+            length_box::outline_boxes(ui);
+            ui.put(space, edit)
+        });
+        let edit = shown.inner;
+        let pass = ui.ctx().cumulative_pass_nr();
+        if naming.is_new() {
+            // All of the old name is selected, to be typed over.
+            let end = CCursor::new(typed.chars().count());
+            let mut state = TextEditState::load(ui.ctx(), edit.id).unwrap_or_default();
+            let all = CCursorRange::two(CCursor::new(0), end);
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), edit.id);
+            edit.request_focus();
+        }
+        if naming.is_new() || edit.has_focus() {
+            Naming {
+                body: self.body,
+                typed,
+                shown_in: Some(pass),
+            }
+            .keep(ui.ctx());
+            return None;
+        }
+        Naming::end(ui.ctx());
+        let is_left = ui.input(|input| input.key_pressed(Key::Escape));
+        // Something clicked further down takes the focus once this has been drawn, which would never
+        // be told as losing it. What was typed before the list was closed is not wanted any more.
+        let was_typed_in = naming.shown_in.is_some_and(|last| last + 1 == pass);
+        if !was_typed_in || is_left {
+            return None;
+        }
+        let name = typed.trim();
+        let is_given = self.objects.names.given.contains_key(&self.body);
+        let is_same = name == self.objects.title(self.body) || name.is_empty() && !is_given;
+        (!is_same).then(|| Ask::Rename(name.to_owned()))
     }
 
     /// What it is made of, to click for something else.
@@ -373,7 +500,7 @@ impl Row<'_> {
         let shown = ui.vertical(|ui| {
             let (_, space) = ui.allocate_space(PART_HEADER);
             let row = ui.interact(space, part_id(part.id), Sense::click());
-            let name = capitalised(self.objects.name(part.id.body));
+            let name = title_of(self.objects.names, part.id.body, part.given.as_ref());
             row.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, is_open, &name));
             let middle = pos2(space.left() + 22.0, space.center().y);
             let picture = Rect::from_center_size(middle, Vec2::splat(PART_PICTURE));
@@ -578,7 +705,7 @@ mod tests {
     struct Rig {
         screen: Screen,
         bodies: Vec<BodyId>,
-        names: HashMap<BodyId, String>,
+        names: Names,
         merged: HashMap<BodyId, Merged>,
         part: Option<PartId>,
         selected: Vec<BodyId>,
@@ -598,7 +725,10 @@ mod tests {
             let mut rig = Self {
                 screen: Screen::new(vec2(640.0, 480.0)),
                 bodies: named.iter().map(|(body, _)| *body).collect(),
-                names: named.into_iter().collect(),
+                names: Names {
+                    automatic: named.into_iter().collect(),
+                    given: HashMap::new(),
+                },
                 merged: HashMap::new(),
                 part: None,
                 selected: Vec::new(),
@@ -784,6 +914,7 @@ mod tests {
                     merge: StepId(2),
                     body,
                 },
+                given: None,
                 sizes: [
                     along(Axis::X, 20.0),
                     along(Axis::Y, 80.0),
@@ -801,9 +932,74 @@ mod tests {
     }
 
     #[test]
+    fn a_double_click_lets_a_name_be_typed() {
+        let mut rig = Rig::new();
+        let start = |rig: &mut Rig, words: &str| {
+            // Any sooner after the last click it would be a third one.
+            rig.with(|screen, ui| (0..60).for_each(|_| screen.frame(vec![], ui)));
+            for _ in 0..2 {
+                rig.click(words);
+            }
+            rig.settle();
+            assert!(Naming::of(&rig.screen.ctx).is_some(), "{words}");
+            rig.asked.clear();
+        };
+        // All of the old one is selected, to be typed over.
+        start(&mut rig, "Box 1");
+        rig.type_and_press("  top Shelf ", Key::Enter);
+        let named = |name: &str| (BOX, Ask::Rename(name.into()));
+        assert_eq!(rig.asked, [named("top Shelf")]);
+        rig.names.give(BOX, "top Shelf");
+        rig.settle();
+        assert!(rig.screen.shows("top Shelf") && !rig.screen.shows("Box 1"));
+
+        start(&mut rig, "top Shelf");
+        rig.type_and_press("Rack", Key::Escape);
+        assert_eq!(rig.asked, [], "left as it was");
+        assert!(rig.screen.shows("top Shelf") && !rig.screen.shows("Rack"));
+
+        start(&mut rig, "top Shelf");
+        rig.type_and_press("top Shelf", Key::Enter);
+        assert_eq!(rig.asked, [], "the same again");
+
+        start(&mut rig, "top Shelf");
+        rig.type_and_press(" ", Key::Enter);
+        assert_eq!(rig.asked, [named("")], "back to the automatic one");
+        rig.names.give(BOX, "");
+        rig.settle();
+        start(&mut rig, "Box 1");
+        rig.type_and_press(" ", Key::Enter);
+        assert_eq!(rig.asked, [], "it has that already");
+
+        // Going on to something else keeps what was typed.
+        start(&mut rig, "Box 1");
+        rig.with(|screen, ui| screen.type_in("Rack", ui));
+        rig.click("Cylinder 1");
+        rig.settle();
+        assert!(rig.asked.contains(&named("Rack")), "{:?}", rig.asked);
+    }
+
+    #[test]
+    fn a_name_can_be_typed_for_an_object_that_was_out_of_sight() {
+        let named = (0..500).map(|body| (BodyId(body), format!("box {body}")));
+        let mut rig = Rig::with_named(named.collect());
+        let body = BodyId(400);
+        start_naming(&rig.screen.ctx, body, &rig.names);
+        rig.with(|screen, ui| {
+            for _ in 0..60 {
+                screen.frame(vec![], ui);
+            }
+        });
+        let space = rig.screen.widget(name_id(body));
+        assert!(ROOM.contains_rect(space), "{space:?}");
+        rig.type_and_press("Shelf", Key::Enter);
+        assert_eq!(rig.asked, [(body, Ask::Rename("Shelf".into()))]);
+    }
+
+    #[test]
     fn a_merged_object_lists_its_parts_to_change_one_of_them() {
         let mut rig = Rig::new();
-        rig.names.insert(OTHER, "box 2".into());
+        rig.names.automatic.insert(OTHER, "box 2".into());
         rig.merged.insert(BOX, merged(false));
         rig.settle();
         assert!(rig.screen.shows("Merged, 2 parts"));

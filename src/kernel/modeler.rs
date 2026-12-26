@@ -208,16 +208,22 @@ impl Modeler {
         let from = inputs(&edit, &self.bodies);
         let made = work_out(&edit, &self.bodies).map_err(in_words)?;
         apply(&edit, made.clone(), &mut self.bodies);
+        let is_renamed = matches!(edit, KernelCommand::RenameBody { .. });
         let step = self.timeline.add(edit);
-        let result = made.as_ref().map_or_else(
-            || KernelResult::BodyDeleted { body },
-            |made| KernelResult::MeshUpdate {
+        let result = match &made {
+            // There is nothing new to draw.
+            Some(_) if is_renamed => KernelResult::Rebuilt {
+                updated: Vec::new(),
+                removed: Vec::new(),
+            },
+            Some(made) => KernelResult::MeshUpdate {
                 body,
                 mesh: made.mesh.clone().into(),
                 contact: made.contact.clone(),
                 consumed,
             },
-        );
+            None => KernelResult::BodyDeleted { body },
+        };
         let made = Ok(made);
         self.done.insert(step, Done { from, made });
         self.find_merged();
@@ -579,6 +585,29 @@ mod tests {
         modeler.replace(None, true, Workspace::default(), kept);
         assert_eq!(model(&modeler), after);
         assert_eq!(sizes_of_parts(&modeler), expected);
+    }
+
+    #[test]
+    fn a_new_name_changes_no_body_and_parts_keep_the_ones_that_they_had() {
+        let mut modeler = row_of_blocks();
+        let rename = |body, name: &str| KernelCommand::RenameBody {
+            body,
+            name: name.into(),
+        };
+        let before = modeler.bodies.clone();
+        let nothing = (Vec::new(), Vec::new());
+        assert_eq!(rebuilt(modeler.execute(rename(NEXT, "Leg"))), nothing);
+        assert!(Rc::ptr_eq(&before[&NEXT], &modeler.bodies[&NEXT]));
+        updated(modeler.execute(merge(&[NEXT, LAST])));
+        rebuilt(modeler.execute(rename(BLOCK, "Table")));
+        assert_eq!(modeler.past().names.of(BLOCK), Some("Table"));
+        let parts = modeler.merged[&BLOCK].parts.iter();
+        let given: Vec<_> = parts.map(|part| part.given.as_deref()).collect();
+        assert_eq!(given, [None, Some("Leg"), None]);
+        // Taking a name back from before the merge leaves all the rest as it is.
+        assert_eq!(rebuilt(switch(&mut modeler, 3, false)), nothing);
+        let gone = modeler.execute(rename(NEXT, "Foot"));
+        assert!(matches!(gone, KernelResult::KernelError { .. }), "{gone:?}");
     }
 
     #[test]
