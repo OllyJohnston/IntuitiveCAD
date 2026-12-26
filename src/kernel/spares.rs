@@ -9,7 +9,7 @@ use super::project_file::{self, Copied, trouble};
 use super::protocol::Found;
 use super::shape::Outcome;
 use super::timeline::Timeline;
-use crate::workspace::Workspace;
+use crate::setup::Setup;
 
 const COPY: &str = "icad";
 const CLAIM: &str = "lock";
@@ -110,7 +110,7 @@ impl Spares {
     pub fn keep(
         &mut self,
         original: Option<PathBuf>,
-        sheet: &Workspace,
+        setup: &Setup,
         history: &Timeline,
     ) -> Outcome<()> {
         if self.own.is_none() {
@@ -122,7 +122,7 @@ impl Spares {
             self.own = Some(free);
         }
         let own = self.own.as_ref().ok_or(NOWHERE)?;
-        project_file::write_copy(&own.copy, original.as_deref(), sheet, history)
+        project_file::write_copy(&own.copy, original.as_deref(), setup, history)
     }
 
     /// Deletes the copy of this app.
@@ -206,7 +206,7 @@ mod tests {
 
     fn keep(app: &mut Spares, original: Option<&Path>, length: usize) {
         let original = original.map(Path::to_owned);
-        app.keep(original, &Workspace::default(), &history(length))
+        app.keep(original, &Setup::default(), &history(length))
             .expect("kept");
     }
 
@@ -334,20 +334,12 @@ mod tests {
     fn a_copy_that_cannot_be_made_says_why() {
         let mut nowhere = Spares::default();
         assert_eq!(nowhere.find(), None);
-        assert!(
-            nowhere
-                .keep(None, &Workspace::default(), &history(1))
-                .is_err()
-        );
+        assert!(nowhere.keep(None, &Setup::default(), &history(1)).is_err());
         nowhere.discard().expect("nothing to delete");
         // A file where the folder should be.
         let folder = folder();
         fs::write(folder.path().join("Recovery"), "").expect("written");
         let mut blocked = app(&folder);
-        assert!(
-            blocked
-                .keep(None, &Workspace::default(), &history(1))
-                .is_err()
-        );
+        assert!(blocked.keep(None, &Setup::default(), &history(1)).is_err());
     }
 }

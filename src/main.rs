@@ -5,6 +5,7 @@
 mod app;
 mod bodies;
 mod copying;
+mod cut_list;
 mod edging;
 mod frame_stats;
 mod gpu;
@@ -19,8 +20,10 @@ mod recent;
 mod redraw;
 mod sample_scene;
 mod selection;
+mod setup;
 mod shape_maker;
 mod snap;
+mod support;
 mod trials;
 mod ui;
 mod units;

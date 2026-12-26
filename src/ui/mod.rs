@@ -3,6 +3,7 @@
 pub mod angle_marks;
 pub mod body_menu;
 pub mod compass;
+pub mod cut_list;
 mod cut_marks;
 pub mod drag_label;
 pub mod edge_marks;
@@ -43,7 +44,7 @@ use egui::{Event, Key, Modifiers};
 use glam::DVec2;
 
 /// In points. The toolbar needs most of the width.
-pub const SMALLEST_WINDOW: egui::Vec2 = egui::vec2(800.0, 400.0);
+pub const SMALLEST_WINDOW: egui::Vec2 = egui::vec2(840.0, 400.0);
 /// Between the panels and the sides of the window, in points.
 const MARGIN: f32 = 12.0;
 /// Between one panel and the next.
@@ -353,7 +354,13 @@ mod tests {
                 edge_numbers::show(ctx, &camera, viewport, sheet, &contacts, room, &taken);
                 let space = floor_tags::Space { room, taken };
                 floor_tags::show(
-                    ctx, &camera, viewport, &bodies, &contacts, &workspace, space,
+                    ctx,
+                    &camera,
+                    viewport,
+                    &bodies,
+                    (&contacts, &vec![false; bodies.len()]),
+                    &workspace,
+                    space,
                 );
                 let space = floor_tags::Space::all_of(room);
                 let of_rod =

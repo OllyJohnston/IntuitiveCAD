@@ -21,6 +21,7 @@ use crate::viewport::axes::WorkPlane;
 const SELECT_KEY: Key = Key::V;
 const HISTORY_KEY: Key = Key::H;
 const OBJECTS_KEY: Key = Key::O;
+const CUT_LIST_KEY: Key = Key::K;
 const BOX_KEY: Key = Key::B;
 const CYLINDER_KEY: Key = Key::C;
 const LOCK_KEY: Key = Key::L;
@@ -41,7 +42,9 @@ pub struct Tools {
     /// being added.
     pub select: bool,
     pub show_history: bool,
+    /// Never at the same time as the cut list.
     pub show_objects: bool,
+    pub show_cut_list: bool,
     /// The shape being added, if one is.
     pub shape: Option<ShapeKind>,
     /// The plane to stay on however the view turns. Without one, the plane follows the view.
@@ -57,6 +60,7 @@ impl Default for Tools {
             select: false,
             show_history: false,
             show_objects: false,
+            show_cut_list: false,
             shape: None,
             locked_plane: None,
             snap: Snap::default(),
@@ -78,6 +82,17 @@ impl Tools {
 
     fn toggle_shape(&mut self, kind: ShapeKind) {
         self.shape = (self.shape != Some(kind)).then_some(kind);
+    }
+
+    /// The list and the cut list take each other's place, as there is room for only one.
+    fn toggle_objects(&mut self) {
+        self.show_objects = !self.show_objects;
+        self.show_cut_list = false;
+    }
+
+    fn toggle_cut_list(&mut self) {
+        self.show_cut_list = !self.show_cut_list;
+        self.show_objects = false;
     }
 
     fn toggle_lock(&mut self, followed: WorkPlane) {
@@ -122,7 +137,10 @@ pub fn show(
         tools.show_history = !tools.show_history;
     }
     if is_pressed(ctx, OBJECTS_KEY) {
-        tools.show_objects = !tools.show_objects;
+        tools.toggle_objects();
+    }
+    if is_pressed(ctx, CUT_LIST_KEY) {
+        tools.toggle_cut_list();
     }
     if is_pressed(ctx, SELECT_KEY) {
         tools.toggle_select();
@@ -299,7 +317,16 @@ fn history_tools(
     };
     let is_on = tools.show_objects;
     if switch(ui, Tool::Objects, Icon::List, is_on, &hint).clicked() {
-        tools.show_objects = !is_on;
+        tools.toggle_objects();
+    }
+    let hint = Hint {
+        name: "Cut list",
+        key: Some("K"),
+        purpose: "Shows how to cut every part from sheets with the least waste.",
+    };
+    let is_on = tools.show_cut_list;
+    if switch(ui, Tool::CutList, Icon::CutSheet, is_on, &hint).clicked() {
+        tools.toggle_cut_list();
     }
     asked
 }
@@ -667,6 +694,20 @@ mod tests {
         let open = key_event(Key::O, true, Modifiers::COMMAND);
         rig.with(|screen, ui| screen.frame(vec![open], ui));
         assert!(!rig.tools.show_objects, "that opens a project");
+    }
+
+    #[test]
+    fn the_cut_list_is_switched_by_its_button_or_its_key_and_replaces_the_object_list() {
+        let mut rig = Rig::new();
+        rig.tap(Tool::Objects);
+        rig.tap(Tool::CutList);
+        assert!(rig.tools.show_cut_list && !rig.tools.show_objects);
+        rig.press(OBJECTS_KEY);
+        assert!(!rig.tools.show_cut_list && rig.tools.show_objects);
+        for is_shown in [true, false] {
+            rig.press(CUT_LIST_KEY);
+            assert_eq!(rig.tools.show_cut_list, is_shown);
+        }
     }
 
     #[test]

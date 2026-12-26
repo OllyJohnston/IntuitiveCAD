@@ -80,7 +80,7 @@ pub struct Details {
 
 /// What to head an object with: the name that it was given exactly as that was typed, or else its
 /// automatic one.
-fn title_of(names: &Names, body: BodyId, given: Option<&String>) -> String {
+pub fn title_of(names: &Names, body: BodyId, given: Option<&String>) -> String {
     given.cloned().unwrap_or_else(|| {
         let automatic = names.automatic.get(&body);
         capitalised(automatic.map_or("object", String::as_str))
@@ -101,6 +101,12 @@ pub struct Objects<'a> {
 impl<'a> Objects<'a> {
     fn title(&self, body: BodyId) -> String {
         title_of(self.names, body, self.names.given.get(&body))
+    }
+
+    /// What it was put together from, if that can be changed.
+    fn merged_from(&self, body: BodyId) -> Option<&'a Merged> {
+        let merged = self.merged.get(&body);
+        merged.filter(|merged| !merged.parts.is_empty())
     }
 
     /// The one with its sizes laid open.
@@ -141,6 +147,16 @@ pub struct Shown {
 /// Where on the screen the list may go: below the compass, or beside it in a low window, and above
 /// whichever of the bars along the bottom reach that far across.
 pub fn room(screen: Rect, compass: Rect, bars: [Rect; 2]) -> Rect {
+    room_across(screen, compass, bars, |right| right - FULL_WIDTH..right)
+}
+
+/// The same for something that goes as far `across` as that says, given where its right side is.
+pub fn room_across(
+    screen: Rect,
+    compass: Rect,
+    bars: [Rect; 2],
+    across: impl Fn(f32) -> Range<f32>,
+) -> Rect {
     let above_bars = |across: Range<f32>, top: f32| {
         let reaching = bars.iter().filter(|bar| bar.right() > across.start);
         let bottom = reaching.fold(screen.bottom() - MARGIN, |bottom, bar| {
@@ -149,12 +165,12 @@ pub fn room(screen: Rect, compass: Rect, bars: [Rect; 2]) -> Rect {
         Rect::from_min_max(pos2(across.start, top), pos2(across.end, bottom))
     };
     let right = screen.right() - MARGIN;
-    let below = above_bars(right - FULL_WIDTH..right, compass.bottom() + PANEL_GAP);
+    let below = above_bars(across(right), compass.bottom() + PANEL_GAP);
     if below.height() >= LEAST_HEIGHT {
         return below;
     }
     let right = compass.left() - PANEL_GAP;
-    above_bars(right - FULL_WIDTH..right, screen.top() + MARGIN)
+    above_bars(across(right), screen.top() + MARGIN)
 }
 
 /// Draws the list in as much of `room` as it needs. Only what is in sight is asked for its
@@ -204,7 +220,7 @@ pub fn show(
                         body,
                         objects,
                         naming,
-                        merged: objects.merged.get(&body),
+                        merged: objects.merged_from(body),
                         details,
                         unit,
                         swatches,
@@ -928,6 +944,7 @@ mod tests {
         Merged {
             parts: vec![part(BOX, 25.0), part(OTHER, 41.0)],
             is_resized,
+            boards: Vec::new(),
         }
     }
 

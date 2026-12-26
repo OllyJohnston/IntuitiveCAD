@@ -69,6 +69,22 @@ pub fn corner(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
     typed(ui, shown, -MOST_DEGREES..=MOST_DEGREES, &Corner)
 }
 
+/// A length that nobody has typed yet, with its `name` in its place. It takes effect once it is
+/// finished, and is returned in millimetres.
+pub fn unknown(ui: &mut Ui, name: &str, most: f64, unit: LengthUnit) -> (Response, Option<f64>) {
+    let kind = Unknown {
+        name,
+        unit: In(unit),
+    };
+    typed(ui, 0.0, 0.0..=most, &kind)
+}
+
+/// How many there are of something, up to `most`. It takes effect once it is finished.
+pub fn count(ui: &mut Ui, shown: u32, most: u32) -> (Response, Option<u32>) {
+    let (number, typed) = typed(ui, shown.into(), 0.0..=most.into(), &Count);
+    (number, typed.map(|count| count.round() as u32))
+}
+
 /// An angle in degrees that takes effect as it is typed.
 pub fn live_degrees(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
     let range = -MOST_DEGREES..=MOST_DEGREES;
@@ -148,6 +164,45 @@ impl Kind for In {
 
     fn suffix(&self) -> String {
         format!(" {}", self.0.symbol())
+    }
+}
+
+struct Unknown<'a> {
+    name: &'a str,
+    unit: In,
+}
+
+impl Kind for Unknown<'_> {
+    fn one(&self) -> f64 {
+        self.unit.one()
+    }
+
+    fn figure(&self, length: f64) -> String {
+        if length == 0.0 {
+            self.name.to_owned()
+        } else {
+            self.unit.figure(length)
+        }
+    }
+
+    fn suffix(&self) -> String {
+        String::new()
+    }
+}
+
+struct Count;
+
+impl Kind for Count {
+    fn one(&self) -> f64 {
+        1.0
+    }
+
+    fn figure(&self, count: f64) -> String {
+        format!("{count:.0}")
+    }
+
+    fn suffix(&self) -> String {
+        String::new()
     }
 }
 

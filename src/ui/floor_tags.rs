@@ -18,6 +18,8 @@ const PADDING: Vec2 = Vec2::new(6.0, 3.0);
 /// Between a body's base and its tag, and between tags that would otherwise overlap.
 const GAP: f32 = 8.0;
 const STACK_GAP: f32 = 2.0;
+/// Any further from its body than this, a tag would seem to have nothing to do with it.
+const FURTHEST: f32 = 200.0;
 /// In how many places along each edge of a base to look for the spot nearest to its tag.
 const SAMPLES: usize = 16;
 /// How far above the floor, in pixels, that spot is checked, so that a body standing in front with
@@ -40,15 +42,16 @@ impl Space {
     }
 }
 
-/// Draws a tag for every body in view, except where it would seem to belong to another one.
-/// `contacts` has one for each of the `bodies`, in the same order, and `viewport` is in pixels.
+/// Draws a tag for every body in view, except those that are `quiet` and where it would seem to
+/// belong to another one. `contacts` and `quiet` have one for each of the `bodies`, in the same
+/// order, and `viewport` is in pixels.
 /// Returns the space taken so far.
 pub fn show(
     ctx: &egui::Context,
     camera: &Camera,
     viewport: DVec2,
     bodies: &[Mesh],
-    contacts: &[FloorContact],
+    (contacts, quiet): (&[FloorContact], &[bool]),
     workspace: &Workspace,
     Space { room, mut taken }: Space,
 ) -> Vec<Rect> {
@@ -56,6 +59,9 @@ pub fn show(
     let painter = ctx.layer_painter(LayerId::background());
     let joins: Vec<_> = contacts.iter().map(|_| painter.add(Shape::Noop)).collect();
     for (index, (contact, join)) in contacts.iter().zip(joins).enumerate() {
+        if quiet[index] {
+            continue;
+        }
         let Some(base) = foot(ctx, camera, viewport, contact) else {
             continue;
         };
@@ -71,11 +77,14 @@ pub fn show(
         let size = text.size() + 2.0 * PADDING;
         let wanted = Align2::CENTER_TOP.anchor_size(base + Vec2::new(0.0, GAP), size);
         let nearest = wanted.translate(shift_into(room, wanted));
-        let tag = clear_of(&taken, nearest, room);
-        let beneath = body_under(camera.ray(to_pixel(tag.center()), viewport), bodies);
-        if beneath.is_some_and(|body| body != index) {
+        let is_on_another = |tag: &Rect| {
+            let beneath = body_under(camera.ray(to_pixel(tag.center()), viewport), bodies);
+            beneath.is_some_and(|body| body != index)
+        };
+        let clear = clear_places(&taken, nearest, room).find(|tag| !is_on_another(tag));
+        let Some(tag) = clear else {
             continue;
-        }
+        };
         taken.push(tag);
         if tag != nearest {
             // Beneath every tag, whichever order they come in.
@@ -207,21 +216,40 @@ fn is_covered(
         .all(|others| is_in_sight(ray, spot, others, pixel))
 }
 
-/// Moves a tag down past any it would cover, or up if that would leave no room.
-fn clear_of(taken: &[Rect], tag: Rect, room: Rect) -> Rect {
-    let covered = |tag: Rect| taken.iter().find(|other| other.intersects(tag));
-    let mut lower = tag;
-    while let Some(other) = covered(lower) {
-        lower = lower.translate(Vec2::new(0.0, other.bottom() + STACK_GAP - lower.top()));
-    }
-    if lower.bottom() <= room.bottom() {
-        return lower;
-    }
-    let mut higher = tag;
-    while let Some(other) = covered(higher) {
-        higher = higher.translate(Vec2::new(0.0, other.top() - STACK_GAP - higher.bottom()));
-    }
-    higher
+/// The places for a tag, not too far away, that cover none of those `taken`, nearest first.
+fn clear_places(taken: &[Rect], tag: Rect, room: Rect) -> impl Iterator<Item = Rect> {
+    let beside = |other: &Rect| {
+        let left = other.left() - STACK_GAP - tag.right();
+        [left, other.right() + STACK_GAP - tag.left()]
+    };
+    let past = |other: &Rect| {
+        let up = other.top() - STACK_GAP - tag.bottom();
+        [up, other.bottom() + STACK_GAP - tag.top()]
+    };
+    let reach = tag.expand(FURTHEST);
+    let taken: Vec<_> = taken
+        .iter()
+        .filter(|other| other.intersects(reach))
+        .collect();
+    let across: Vec<_> = taken
+        .iter()
+        .copied()
+        .flat_map(beside)
+        .chain([0.0])
+        .collect();
+    let down = taken.iter().copied().flat_map(past).chain([0.0]);
+    let mut moves: Vec<_> = down
+        .flat_map(|down| across.iter().map(move |&across| Vec2::new(across, down)))
+        .filter(|by| by.length() <= FURTHEST && room.contains_rect(tag.translate(*by)))
+        .collect();
+    // Of two that are as near, the lower one.
+    let nearness = |by: &Vec2| (by.length(), -by.y);
+    moves.sort_unstable_by(|a, b| {
+        let [(a, a_down), (b, b_down)] = [a, b].map(nearness);
+        a.total_cmp(&b).then(a_down.total_cmp(&b_down))
+    });
+    let places = moves.into_iter().map(move |by| tag.translate(by));
+    places.filter(move |place| !taken.iter().any(|other| other.intersects(*place)))
 }
 
 /// Says how a body stands, never calling the smallest gap nothing.
@@ -279,7 +307,7 @@ mod tests {
                     camera,
                     VIEWPORT,
                     bodies,
-                    &contacts_of(bodies),
+                    (&contacts_of(bodies), &vec![false; bodies.len()]),
                     &Workspace::default(),
                     space(ctx),
                 );
@@ -418,7 +446,15 @@ mod tests {
                     let sheet = Workspace::default();
                     let taken = taken.clone();
                     let space = Space { room, taken };
-                    show(ctx, &camera, VIEWPORT, &bodies, &contacts, &sheet, space);
+                    show(
+                        ctx,
+                        &camera,
+                        VIEWPORT,
+                        &bodies,
+                        (&contacts, &[false; 9][..contacts.len()]),
+                        &sheet,
+                        space,
+                    );
                 });
                 output.textures_delta.clear();
                 tags = output
@@ -471,7 +507,7 @@ mod tests {
                     &above(),
                     VIEWPORT,
                     bodies,
-                    &contacts_of(bodies),
+                    (&contacts_of(bodies), &vec![false; bodies.len()]),
                     &Workspace::default(),
                     space(ctx),
                 );
@@ -486,6 +522,22 @@ mod tests {
         };
         assert_eq!(joined(&[block(-60.0, 0.0, 0.0), block(40.0, 0.0, 6.0)]), 0);
         assert_eq!(joined(&[block(0.0, 0.0, 0.0), block(1.0, 0.0, 0.0)]), 1);
+    }
+
+    #[test]
+    fn a_tag_with_no_room_below_goes_beside_what_is_in_its_way() {
+        let room = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 760.0));
+        let label = |x: f32, y: f32| Rect::from_center_size(Pos2::new(x, y), vec2(70.0, 22.0));
+        // Along the whole height of a side, as its size is.
+        let line = Rect::from_x_y_ranges(358.0..=362.0, 80.0..=755.0);
+        let taken = [line, label(360.0, 400.0), label(415.0, 700.0)];
+        let wanted = Rect::from_center_size(Pos2::new(360.0, 745.0), vec2(120.0, 22.0));
+        let tag = clear_places(&taken, wanted, room).next().unwrap();
+        assert!(!taken.iter().any(|other| other.intersects(tag)), "{tag}");
+        assert!(
+            room.contains_rect(tag) && tag.center().distance(wanted.center()) < 80.0,
+            "{tag}"
+        );
     }
 
     #[test]

@@ -580,8 +580,10 @@ pub(super) fn line_along(
         .collect();
     let distance = (middle - camera.eye()).dot(sight);
     let fineness = distance * FINENESS;
-    // Clear of the faces beside the edge, which may be seen exactly edge-on.
-    let clear = (edge.faces[0] + edge.faces[1]) * fineness;
+    // Clear of the faces beside the edge, which may be seen exactly edge-on. One that looks away is
+    // not in front of it, but may be against another body, which that way would lead into.
+    let faces = edge.faces.into_iter();
+    let clear = faces.filter(|face| sight.dot(*face) <= 1e-9).sum::<DVec3>() * fineness;
     let is_visible = |share: f64| {
         let point = at(share) + clear;
         camera.pixel_of(point, viewport).is_some_and(|pixel| {
@@ -1223,6 +1225,23 @@ mod tests {
                 let past = f64::from(end.x) - edge_of_wall.x;
                 assert!(past > -30.0, "{text} runs behind the wall to {end}");
             }
+        }
+    }
+
+    #[test]
+    fn a_shelf_shows_all_of_its_sizes_between_the_sides_that_it_touches() {
+        let board = |min: [f32; 3], max: [f32; 3]| body([min.into(), max.into()]);
+        let bodies = [
+            board([-382.0, -140.0, 918.0], [382.0, 140.0, 936.0]),
+            board([-400.0, -150.0, 18.0], [-382.0, 150.0, 1818.0]),
+            board([382.0, -150.0, 18.0], [400.0, 150.0, 1818.0]),
+        ];
+        for bearing in [-110.0, -90.0, -70.0] {
+            let camera = around(DVec3::new(0.0, 0.0, 927.0), bearing, 30.0, 1500.0);
+            let shown = in_mm(&camera, &bodies);
+            let mut words = shown.words();
+            words.dedup();
+            assert_eq!(words, ["18 mm", "280 mm", "764 mm"], "from {bearing}°");
         }
     }
 

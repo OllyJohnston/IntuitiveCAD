@@ -34,5 +34,6 @@ pub mod targets;
 #[cfg(test)]
 pub mod test_scene;
 pub mod timber;
+pub mod touch;
 pub mod triangle_tree;
 pub mod wedge;

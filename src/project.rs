@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::kernel::protocol::{
     Found, KernelCommand, KernelResult, Past, RowState, SpareCommand, SpareNews, StepId,
 };
-use crate::workspace::Workspace;
+use crate::setup::Setup;
 
 const UNNAMED: &str = "Untitled";
 const NOT_THERE: &str =
@@ -73,14 +73,14 @@ pub enum Notice {
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Kept {
     steps: Vec<(StepId, bool)>,
-    sheet: Workspace,
+    setup: Setup,
 }
 
 /// How the project stands at the moment.
 #[derive(Clone, Copy, Debug)]
 pub struct Now<'a> {
     pub past: &'a Past,
-    pub sheet: Workspace,
+    pub setup: &'a Setup,
     /// Whether the kernel still has something to do, of which nothing is known yet.
     pub is_busy: bool,
 }
@@ -93,7 +93,7 @@ impl Now<'_> {
             steps: rows
                 .map(|row| (row.step, row.state != RowState::Off))
                 .collect(),
-            sheet: self.sheet,
+            setup: self.setup.clone(),
         }
     }
 }
@@ -193,7 +193,7 @@ impl Project {
         self.spare.is_being_made = true;
         Some(to_spare(SpareCommand::Keep {
             original: self.path.clone(),
-            sheet: now.sheet,
+            setup: now.setup.clone(),
         }))
     }
 
@@ -240,8 +240,8 @@ impl Project {
             return Errand::AskWhereToSave;
         };
         self.stage = Stage::Saving(path.clone(), then);
-        let sheet = now.sheet;
-        Errand::Send(KernelCommand::SaveProject { path, sheet })
+        let setup = now.setup.clone();
+        Errand::Send(KernelCommand::SaveProject { path, setup })
     }
 
     /// Goes on to something else, unless that would lose any changes.
@@ -319,14 +319,10 @@ impl Project {
     /// Takes note of what the kernel has done, after which the project stands as in `now`.
     pub fn hear(&mut self, result: &KernelResult, now: Now<'_>) -> Option<Errand> {
         match result {
-            KernelResult::ProjectSaved { path, sheet } => {
+            KernelResult::ProjectSaved { path, setup } => {
                 self.path = Some(path.clone());
                 self.is_recovered = false;
-                self.saved = Now {
-                    sheet: *sheet,
-                    ..now
-                }
-                .kept();
+                self.saved = Now { setup, ..now }.kept();
                 let Stage::Saving(_, then) = mem::take(&mut self.stage) else {
                     return None;
                 };
@@ -335,14 +331,10 @@ impl Project {
             KernelResult::ProjectOpened {
                 path,
                 is_saved,
-                sheet,
+                setup,
                 ..
             } => {
-                let kept = Now {
-                    sheet: *sheet,
-                    ..now
-                }
-                .kept();
+                let kept = Now { setup, ..now }.kept();
                 let mut spare = mem::take(&mut self.spare);
                 if !is_saved {
                     spare.of = Some((path.clone(), kept.clone()));
@@ -433,6 +425,7 @@ mod tests {
 
     use super::*;
     use crate::kernel::protocol::{BodyId, Row};
+    use crate::workspace::Workspace;
 
     const BENCH: &str = "C:/Work/Garden bench.icad";
     const CHAIR: &str = "C:/Work/Chair.icad";
@@ -442,7 +435,7 @@ mod tests {
     struct Rig {
         project: Project,
         past: Past,
-        sheet: Workspace,
+        setup: Setup,
         is_busy: bool,
     }
 
@@ -451,7 +444,7 @@ mod tests {
         ($rig:expr, $method:ident $(, $given:expr)*) => {{
             let now = Now {
                 past: &$rig.past,
-                sheet: $rig.sheet,
+                setup: &$rig.setup,
                 is_busy: $rig.is_busy,
             };
             $rig.project.$method($($given,)* now)
@@ -498,9 +491,9 @@ mod tests {
 
         /// The kernel has it in a file, as it is now.
         fn is_saved(&mut self, path: &str) -> Option<Errand> {
-            let sheet = self.sheet;
+            let setup = self.setup.clone();
             let path = path.into();
-            self.hear(&KernelResult::ProjectSaved { path, sheet })
+            self.hear(&KernelResult::ProjectSaved { path, setup })
         }
 
         fn is_opened(&mut self, path: Option<&str>) {
@@ -509,11 +502,11 @@ mod tests {
 
         fn opens(&mut self, path: Option<&str>, is_saved: bool) {
             self.past = Past::default();
-            self.sheet = Workspace::default().resized(0, 900.0);
+            self.setup.sheet = Workspace::default().resized(0, 900.0);
             let result = KernelResult::ProjectOpened {
                 path: path.map(PathBuf::from),
                 is_saved,
-                sheet: self.sheet,
+                setup: self.setup.clone(),
                 bodies: Vec::new(),
                 next: BodyId(0),
             };
@@ -548,7 +541,7 @@ mod tests {
     fn save(path: &str) -> Errand {
         Errand::Send(KernelCommand::SaveProject {
             path: path.into(),
-            sheet: Workspace::default(),
+            setup: Setup::default(),
         })
     }
 
@@ -561,9 +554,10 @@ mod tests {
         Errand::Send(KernelCommand::Spare(command))
     }
 
-    fn keep(path: Option<&str>, sheet: Workspace) -> Errand {
+    fn keep(path: Option<&str>, setup: &Setup) -> Errand {
         let original = path.map(PathBuf::from);
-        spare(SpareCommand::Keep { original, sheet })
+        let setup = setup.clone();
+        spare(SpareCommand::Keep { original, setup })
     }
 
     fn found(path: Option<&str>) -> Found {
@@ -624,7 +618,11 @@ mod tests {
         rig.past.rows[0].state = RowState::Undone;
         assert!(is_unsaved(&rig), "something saved is gone");
         rig.past.rows[0].state = RowState::InEffect;
-        rig.sheet = rig.sheet.resized(1, 500.0);
+        let blade = std::mem::replace(&mut rig.setup.cuts.blade, 2.0);
+        assert!(is_unsaved(&rig));
+        rig.setup.cuts.blade = blade;
+        assert!(!is_unsaved(&rig));
+        rig.setup.sheet = rig.setup.sheet.resized(1, 500.0);
         assert!(is_unsaved(&rig));
     }
 
@@ -632,13 +630,13 @@ mod tests {
     fn what_is_done_while_it_is_being_saved_is_not_in_the_file() {
         let mut rig = Rig::saved();
         rig.edit();
-        let sheet = rig.sheet;
+        let setup = rig.setup.clone();
         assert!(rig.wish(Wish::Save).is_some());
         assert_eq!(rig.wish(Wish::Save), None, "it is already on its way");
         assert_eq!(rig.wish(Wish::Close), None);
-        rig.sheet = sheet.resized(0, 700.0);
+        rig.setup.sheet = setup.sheet.resized(0, 700.0);
         let path = BENCH.into();
-        assert_eq!(rig.hear(&KernelResult::ProjectSaved { path, sheet }), None);
+        assert_eq!(rig.hear(&KernelResult::ProjectSaved { path, setup }), None);
         assert!(rig.is_asking(), "about the sheet");
     }
 
@@ -786,16 +784,16 @@ mod tests {
         let mut rig = Rig::saved();
         assert_eq!(rig.spare(), None);
         rig.edit();
-        let sheet = rig.sheet;
-        assert_eq!(rig.spare(), Some(keep(Some(BENCH), sheet)));
+        let setup = rig.setup.clone();
+        assert_eq!(rig.spare(), Some(keep(Some(BENCH), &setup)));
         assert_eq!(rig.spare(), None, "it is on its way");
         // Whatever comes meanwhile goes into the next, all at once.
         rig.edit();
-        rig.sheet = sheet.resized(0, 700.0);
+        rig.setup.sheet = setup.sheet.resized(0, 700.0);
         rig.edit();
         assert_eq!(rig.spare(), None);
         assert_eq!(rig.hears_of_spare(SpareNews::Kept), None);
-        assert_eq!(rig.spare(), Some(keep(Some(BENCH), rig.sheet)));
+        assert_eq!(rig.spare(), Some(keep(Some(BENCH), &rig.setup)));
         rig.hears_of_spare(SpareNews::Kept);
         assert_eq!(rig.spare(), None);
         // It does for the one before as well, until that is no longer wanted.
@@ -819,20 +817,20 @@ mod tests {
     fn a_spare_copy_knows_what_the_project_was_last_saved_as() {
         let mut rig = Rig::default();
         rig.edit();
-        assert_eq!(rig.spare(), Some(keep(None, rig.sheet)));
+        assert_eq!(rig.spare(), Some(keep(None, &rig.setup)));
         rig.hears_of_spare(SpareNews::Kept);
         rig.wish(Wish::Save);
         rig.chosen(Some(CHAIR));
-        let old = rig.sheet;
+        let old = rig.setup.clone();
         // Something else is changed before that is done.
-        rig.sheet = old.resized(0, 700.0);
-        assert_eq!(rig.spare(), Some(keep(None, rig.sheet)));
+        rig.setup.sheet = old.sheet.resized(0, 700.0);
+        assert_eq!(rig.spare(), Some(keep(None, &rig.setup)));
         rig.hears_of_spare(SpareNews::Kept);
         rig.hear(&KernelResult::ProjectSaved {
             path: CHAIR.into(),
-            sheet: old,
+            setup: old,
         });
-        assert_eq!(rig.spare(), Some(keep(Some(CHAIR), rig.sheet)));
+        assert_eq!(rig.spare(), Some(keep(Some(CHAIR), &rig.setup)));
     }
 
     #[test]
@@ -920,7 +918,7 @@ mod tests {
             rig.reply(Reply::Save),
             Some(Errand::Send(KernelCommand::SaveProject {
                 path: BENCH.into(),
-                sheet: rig.sheet,
+                setup: rig.setup.clone(),
             }))
         );
         rig.is_saved(BENCH);

@@ -19,6 +19,9 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::bodies::Bodies;
 use crate::copying;
+use crate::cut_list::parts::{Part as CutPart, Whereabouts};
+use crate::cut_list::planner::{CutList, Scope};
+use crate::cut_list::stock::Cuts;
 use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
@@ -34,8 +37,10 @@ use crate::project::{Errand, Now, Project, Reply, Wish};
 use crate::recent::Recent;
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::selection::{Edit, Selected, Selection};
+use crate::setup::Setup;
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
 use crate::snap::Snap;
+use crate::support::{Support, without_marks};
 use crate::trials::{Trial, Trials};
 use crate::ui;
 use crate::ui::angle_marks::{corners_shown, light_corner};
@@ -57,8 +62,8 @@ use crate::ui::swatches::Swatches;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    edge_marks, edge_numbers, floor_tags, history_list, merge_strip, mitre_marks, move_arrows,
-    move_strip, notices, shape_strip, size_handles, stats_readout, toolbar,
+    cut_list, edge_marks, edge_numbers, floor_tags, history_list, merge_strip, mitre_marks,
+    move_arrows, move_strip, notices, shape_strip, size_handles, stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -69,6 +74,7 @@ use crate::viewport::changes::Change;
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
+use crate::viewport::frame::OwnBox;
 use crate::viewport::guides::{Guides, visible_plane, visible_squares};
 use crate::viewport::handles::{
     self, EndHandle, Handle, SizeHandle, end_handle_under, handle_under, size_handle_under,
@@ -87,7 +93,6 @@ use crate::viewport::sizes::{Sizes, position_of};
 use crate::viewport::surroundings::{Share, Surroundings, share_on_screen};
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::viewport::timber::{Facing, Timber};
-use crate::workspace::Workspace;
 
 const INITIAL_SIZE: LogicalSize<u32> = LogicalSize::new(1280, 800);
 const MINIMUM_SIZE: LogicalSize<f32> =
@@ -116,6 +121,8 @@ const PROJECT_FILES: (&str, &[&str]) = ("IntuitiveCAD project", &["icad"]);
 pub enum AppEvent {
     /// The kernel has finished something.
     KernelReady,
+    /// A new cut list is worked out.
+    CutListReady,
     /// The window for choosing a file is closed again.
     FileChosen(Option<PathBuf>),
 }
@@ -213,6 +220,7 @@ impl ApplicationHandler<AppEvent> for App {
         };
         let needs_redraw = match event {
             AppEvent::KernelReady => session.take_kernel_results(),
+            AppEvent::CutListReady => session.cut_list.take(),
             AppEvent::FileChosen(path) => {
                 session.file_chosen(path);
                 true
@@ -340,18 +348,20 @@ struct Session {
     /// The edges of a body being rounded or bevelled.
     edging: Option<Edging>,
     trials: Trials,
+    support: Support,
     merger: Merger,
     /// What the kernel last said of the history.
     past: Past,
     menu: BodyMenu,
     materials: MaterialPanel,
     swatches: Swatches,
+    cut_list: CutList,
     /// Whether to start typing a new size as soon as the strip is there.
     enter_sizes: bool,
     marker: Marker,
     /// The body being looked at close up, whose sizes are shown.
     focus: Option<BodyId>,
-    workspace: Workspace,
+    setup: Setup,
     navigator: Navigator,
     pointer_locked: bool,
     /// Whether something was being typed on the last frame. Escape ends that before this one.
@@ -403,8 +413,13 @@ impl Session {
         let mut scene = SceneRenderer::new(&gpu.device, surface.scene_format());
         let mut painter = EguiPainter::new(&gpu.device, surface.overlay_format());
         let swatches = Swatches::new(&gpu, &mut scene, &mut painter, surface.overlay_format());
-        let workspace = Workspace::default();
-        let [min, max] = workspace.sheet(WorkPlane::XY);
+        let list_waker = waker.clone();
+        let cut_list = CutList::new(move || {
+            // This only fails once the app has closed, when there is nothing left to show.
+            let _ = list_waker.send_event(AppEvent::CutListReady);
+        });
+        let setup = Setup::default();
+        let [min, max] = setup.sheet.sheet(WorkPlane::XY);
         let mut session = Self {
             targets: RenderTargets::new(&gpu.device, size, surface.scene_format()),
             scene,
@@ -427,15 +442,17 @@ impl Session {
             mitring: None,
             edging: None,
             trials: Trials::default(),
+            support: Support::default(),
             merger: Merger::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
             materials: MaterialPanel::default(),
             swatches,
+            cut_list,
             enter_sizes: false,
             marker: Marker::default(),
             focus: None,
-            workspace,
+            setup,
             navigator: Navigator::new(Camera::framing(min, max), size.as_dvec2()),
             pointer_locked: false,
             was_typing: false,
@@ -462,6 +479,9 @@ impl Session {
     fn take_kernel_results(&mut self) -> bool {
         let answers: Vec<_> = self.kernel.results().collect();
         let any = !answers.is_empty();
+        if any {
+            self.cut_list.outdate();
+        }
         for Answer { result, past } in answers {
             if let Some(past) = past {
                 self.past = past;
@@ -474,7 +494,7 @@ impl Session {
                 result => result,
             };
             let opened = match &result {
-                KernelResult::ProjectOpened { sheet, next, .. } => Some((*sheet, *next)),
+                KernelResult::ProjectOpened { setup, next, .. } => Some((setup.clone(), *next)),
                 _ => None,
             };
             match &result {
@@ -487,12 +507,12 @@ impl Session {
                 KernelResult::ProjectGone { path } => self.recent.forget(path),
                 _ => {}
             }
-            if let Some((sheet, next)) = opened {
-                self.start_over(sheet, next);
+            if let Some((setup, next)) = &opened {
+                self.start_over(setup.clone(), *next);
             }
             let errand = self
                 .project
-                .hear(&result, now(&self.past, self.workspace, &self.kernel));
+                .hear(&result, now(&self.past, &self.setup, &self.kernel));
             if let Some(errand) = errand {
                 self.run_errand(errand);
             }
@@ -570,8 +590,8 @@ impl Session {
     }
 
     /// Lets go of all that there was to do with the project before.
-    fn start_over(&mut self, sheet: Workspace, next: BodyId) {
-        self.workspace = sheet;
+    fn start_over(&mut self, setup: Setup, next: BodyId) {
+        self.setup = setup;
         self.shapes = ShapeMaker::new(next);
         self.tools.shape = None;
         self.preview = None;
@@ -593,7 +613,7 @@ impl Session {
     /// Turns to the whole sheet, and whatever hangs over it.
     fn show_everything(&mut self) {
         let bodies = self.bodies.contacts().iter().map(|contact| contact.bounds);
-        let [min, max] = bodies.fold(self.workspace.sheet(WorkPlane::XY), |all, body| {
+        let [min, max] = bodies.fold(self.setup.sheet.sheet(WorkPlane::XY), |all, body| {
             [all[0].min(body[0]), all[1].max(body[1])]
         });
         self.navigator.frame(min, max);
@@ -609,7 +629,7 @@ impl Session {
         self.wish = None;
         self.keep_edit();
         egui::Popup::close_all(self.egui.egui_ctx());
-        let now = now(&self.past, self.workspace, &self.kernel);
+        let now = now(&self.past, &self.setup, &self.kernel);
         if let Some(errand) = self.project.wish(wish, now) {
             self.run_errand(errand);
         }
@@ -629,14 +649,14 @@ impl Session {
         if self.is_over {
             return;
         }
-        let now = now(&self.past, self.workspace, &self.kernel);
+        let now = now(&self.past, &self.setup, &self.kernel);
         if let Some(errand) = self.project.see_to_spare(now) {
             self.run_errand(errand);
         }
     }
 
     fn update_title(&mut self) {
-        let now = now(&self.past, self.workspace, &self.kernel);
+        let now = now(&self.past, &self.setup, &self.kernel);
         let title = self.project.title(now);
         if title != self.title {
             self.window.set_title(&title);
@@ -647,7 +667,7 @@ impl Session {
     /// Goes on from whatever the user had to be told or asked.
     fn reply(&mut self, reply: Reply) {
         self.project.dismiss();
-        let now = now(&self.past, self.workspace, &self.kernel);
+        let now = now(&self.past, &self.setup, &self.kernel);
         if let Some(errand) = self.project.reply(reply, now) {
             self.run_errand(errand);
         }
@@ -655,7 +675,7 @@ impl Session {
     }
 
     fn file_chosen(&mut self, path: Option<PathBuf>) {
-        let now = now(&self.past, self.workspace, &self.kernel);
+        let now = now(&self.past, &self.setup, &self.kernel);
         if let Some(errand) = self.project.chosen(path, now) {
             self.run_errand(errand);
         }
@@ -897,7 +917,7 @@ impl Session {
             ..self.aim(self.navigator.cursor(), self.viewport())
         };
         let mesh = &self.bodies.meshes()[index];
-        let unit = self.workspace.unit;
+        let unit = self.setup.sheet.unit;
         let place = landmarks::place_under(camera, aim, mesh, &marks, snap, unit);
         if let Some(place) = place {
             self.pivot.drag(place, middle_of(&self.bodies, index));
@@ -934,7 +954,7 @@ impl Session {
     fn drag_blend(&mut self) {
         let camera = self.navigator.camera();
         let ray = camera.ray(self.navigator.cursor(), self.viewport());
-        let (snap, unit) = (self.snap(), self.workspace.unit);
+        let (snap, unit) = (self.snap(), self.setup.sheet.unit);
         if let Some((edging, borders)) = edging_on(&mut self.edging, &self.bodies) {
             edging.drag(borders, ray, snap, unit);
         }
@@ -1078,7 +1098,7 @@ impl Session {
                 .as_ref()
                 .zip(share.as_ref().map(|share| share as Share<'_>)),
             onto,
-            ..Aids::steps(snap, self.workspace.unit)
+            ..Aids::steps(snap, self.setup.sheet.unit)
         };
         self.mover.carry(ray, aids);
         show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
@@ -1164,13 +1184,13 @@ impl Session {
         let summary = self.stats.summary();
         let camera = self.navigator.camera();
         let followed = visible_plane(camera);
-        let workspace_before = self.workspace;
+        let workspace_before = self.setup.sheet;
         let mid_edit = self.panel.is_editing();
         let was_locked = camera.is_floor_locked();
         self.tools.stay_above_floor = was_locked;
         let cursor = (!self.navigator.is_dragging()).then(|| self.navigator.cursor());
         let mut sheet = Sheet {
-            workspace: self.workspace,
+            workspace: self.setup.sheet,
             plane: followed,
         };
         let mut pointing = Pointing::Elsewhere;
@@ -1189,6 +1209,13 @@ impl Session {
         let notice = self.project.notice();
         let recent = self.recent.others(self.project.path());
         let is_carrying = self.navigator.is_carrying();
+        let mut cut_from = Vec::new();
+        self.support.follow(&self.bodies);
+        let selected: Vec<_> = self.selection.all().iter().map(|own| own.body).collect();
+        let mut quiet = self
+            .support
+            .quiet(&self.bodies, &self.setup.sheet, &selected);
+        let pointed_out = cursor.and_then(|cursor| self.body_pointed_at(&ctx, cursor));
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
             .and_then(|cursor| self.handle_at(cursor));
@@ -1232,8 +1259,8 @@ impl Session {
             }
             // First, so that everything else shows the unit and size just chosen.
             self.panel
-                .show(ctx, &mut self.workspace, self.bodies.contacts());
-            let unit = self.workspace.unit;
+                .show(ctx, &mut self.setup.sheet, self.bodies.contacts());
+            let unit = self.setup.sheet.unit;
             let bar = toolbar::show(ctx, &mut self.tools, &self.past, &recent, followed, unit);
             asked = bar.asked;
             wish = bar.wish;
@@ -1243,12 +1270,12 @@ impl Session {
             let stats = is_measuring.then(|| stats_readout::show(ctx, summary));
             let viewport = size.as_dvec2();
             sheet = Sheet {
-                workspace: self.workspace,
+                workspace: self.setup.sheet,
                 plane: self.tools.locked_plane.unwrap_or(followed),
             };
             let mut strip = bar;
             if let Some(kind) = self.tools.shape {
-                let before = self.shapes.sizes(&self.workspace);
+                let before = self.shapes.sizes(&self.setup.sheet);
                 let mut sizes = before;
                 let failure = self.shapes.failure();
                 strip = shape_strip::show(ctx, bar, kind, &mut sizes, sheet.plane, unit, failure);
@@ -1436,7 +1463,7 @@ impl Session {
                 self.tools.snap,
             );
             let placed = self.tools.shape.zip(pointing.point()).map(|(kind, point)| {
-                let sizes = self.shapes.sizes(&self.workspace);
+                let sizes = self.shapes.sizes(&self.setup.sheet);
                 Placed::new(kind, sizes, sheet.plane, point, camera.eye())
             });
             let placed = placed.or(self.shapes.awaited());
@@ -1480,8 +1507,8 @@ impl Session {
                 pointing,
                 unit,
             };
-            chosen_view = compass::show(ctx, status, &mut self.workspace.grid);
-            sheet.workspace = self.workspace;
+            chosen_view = compass::show(ctx, status, &mut self.setup.sheet.grid);
+            sheet.workspace = self.setup.sheet;
             let screen = ctx.content_rect();
             covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
             let room = screen.with_max_y(strip.top());
@@ -1509,6 +1536,18 @@ impl Session {
                 let details = |body| details_of(&self.bodies, body);
                 object_list::show(ctx, objects, details, &self.swatches, unit, room)
             });
+            let compass = ctx.memory(|memory| memory.area_rect(compass::compass_id()));
+            let compass = compass.filter(|_| self.tools.show_cut_list);
+            let cutting = compass.map(|compass| {
+                let left = list.as_ref().map(|list| list.area);
+                let room = cut_list::room(screen, compass, [bar, strip], left);
+                let (list, cuts) = (&mut self.cut_list, &mut self.setup.cuts);
+                follow_with(list, cuts, &self.bodies, &self.selection, &self.past);
+                cut_list::show(ctx, list, cuts, pointed_out, unit, room)
+            });
+            if let Some(cutting) = &cutting {
+                cut_from.clone_from(&cutting.pointed_at);
+            }
             if let Some(objects) = &objects {
                 listed = objects.pointed_at.or(listed);
                 part = objects.part;
@@ -1609,6 +1648,7 @@ impl Session {
             marks.draw(ctx);
             sizes.taken.extend(list.map(|list| list.area));
             sizes.taken.extend(objects.map(|objects| objects.area));
+            sizes.taken.extend(cutting.map(|cutting| cutting.area));
             edge_numbers::show(
                 ctx,
                 camera,
@@ -1681,14 +1721,19 @@ impl Session {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
+            // One that is pointed at says how high it is, even where that is nothing to warn of.
+            let pointed_at = [pointed_out, listed].into_iter().flatten();
+            for index in pointed_at.filter_map(|body| self.bodies.index_of(body)) {
+                quiet[index] = false;
+            }
             if let Some(preview) = &self.preview {
                 taken = floor_tags::show(
                     ctx,
                     camera,
                     viewport,
                     slice::from_ref(&preview.mesh),
-                    slice::from_ref(&preview.contact),
-                    &self.workspace,
+                    (slice::from_ref(&preview.contact), &[false]),
+                    &self.setup.sheet,
                     Space { room, taken },
                 );
             }
@@ -1697,8 +1742,8 @@ impl Session {
                 camera,
                 viewport,
                 self.bodies.meshes(),
-                self.bodies.contacts(),
-                &self.workspace,
+                (self.bodies.contacts(), &quiet),
+                &self.setup.sheet,
                 Space { room, taken },
             );
             // Last, as the lines to the tags on the floor can cross it.
@@ -1764,7 +1809,7 @@ impl Session {
         );
         let locked_sheet = self.tools.locked_plane.map(|_| sheet);
         self.navigator.set_locked_sheet(locked_sheet);
-        self.navigator.set_workspace(self.workspace);
+        self.navigator.set_workspace(self.setup.sheet);
         if let Some(view) = chosen_view {
             self.navigator.show(view, self.bodies.meshes());
         }
@@ -1796,12 +1841,18 @@ impl Session {
         let mut guides = Guides::new(
             camera,
             size.as_dvec2(),
-            self.workspace,
+            self.setup.sheet,
             self.tools.locked_plane,
-            &with_preview(self.bodies.contacts(), self.preview.as_ref()),
+            &with_preview(
+                &without_marks(self.bodies.contacts(), &quiet),
+                self.preview.as_ref(),
+            ),
         );
         // The colour of what is selected would hide what it is made of. Its edges still stand out.
-        let part = part.and_then(|part| self.outline_of(part));
+        let part = part
+            .and_then(|part| self.outline_of(part))
+            .map(<[_]>::to_vec);
+        let part = part.or_else(|| (!cut_from.is_empty()).then(|| self.outlines_of(&cut_from)));
         // One part of it could not be told from the rest either.
         let is_tinted = !MaterialPanel::is_open(&ctx) && part.is_none();
         let selected = if let Some(edging) = &self.edging {
@@ -1813,7 +1864,7 @@ impl Session {
         };
         let cursor = cursor.filter(|&cursor| ui::is_over_viewport(&ctx, cursor));
         if let Some(outline) = part {
-            guides.light(camera, size.as_dvec2(), outline.iter().copied());
+            guides.light(camera, size.as_dvec2(), outline.into_iter());
         } else {
             self.light_edges(&mut guides, cursor, listed, size.as_dvec2());
         }
@@ -1878,7 +1929,7 @@ impl Session {
         let pointing = sheet.pointed_at(camera, viewport, cursor, &[], self.tools.snap);
         // Off the sheet there is nowhere to put it.
         if let Some(point) = pointing.point() {
-            let sizes = self.shapes.sizes(&self.workspace);
+            let sizes = self.shapes.sizes(&self.setup.sheet);
             let placed = Placed::new(kind, sizes, sheet.plane, point, camera.eye());
             self.kernel.send(self.shapes.make(kind, sizes, placed));
             self.tools.shape = None;
@@ -2013,7 +2064,7 @@ impl Session {
     fn change_part(&mut self, whole: BodyId, part: PartId, change: Change) {
         self.prepare_for_list(whole);
         let objection = match change {
-            Change::Resize { length, .. } => length_objection(length, self.workspace.unit),
+            Change::Resize { length, .. } => length_objection(length, self.setup.sheet.unit),
             _ => None,
         };
         if let Some(reason) = objection {
@@ -2029,7 +2080,7 @@ impl Session {
     /// Makes a change that was typed on the list of objects.
     fn change_from_list(&mut self, body: BodyId, change: Change) {
         self.prepare_for_list(body);
-        let unit = self.workspace.unit;
+        let unit = self.setup.sheet.unit;
         let command = self
             .sizes(body)
             .and_then(|sizes| self.mover.ask(body, change, &sizes, unit));
@@ -2311,7 +2362,7 @@ impl Session {
         };
         let contacts = self.bodies.contacts();
         let all: Vec<_> = contacts.iter().map(|contact| contact.bounds).collect();
-        let sheet = self.workspace.sheet(WorkPlane::XY);
+        let sheet = self.setup.sheet.sheet(WorkPlane::XY);
         let by = copying::beside(all[index], &all, sheet);
         if let Some(copy) = self.shapes.copy(body, by) {
             self.kernel.send(copy);
@@ -2467,6 +2518,31 @@ impl Session {
         Some(&part.outline)
     }
 
+    /// The edges of parts on the cut list.
+    fn outlines_of(&self, parts: &[Whereabouts]) -> Vec<[DVec3; 2]> {
+        let mut edges = Vec::new();
+        for part in parts {
+            let merged = self.past.merged.get(&part.body);
+            let board = part.board.and_then(|board| merged?.boards.get(board));
+            if let Some(board) = board {
+                edges.extend(&board.outline);
+            } else if let Some(index) = self.bodies.index_of(part.body) {
+                edges.extend(self.bodies.meshes()[index].pieces_of(Part::Whole));
+            }
+        }
+        edges
+    }
+
+    /// The body that the pointer is on in the view, unless a shape is about to go there.
+    fn body_pointed_at(&self, ctx: &egui::Context, cursor: DVec2) -> Option<BodyId> {
+        if self.tools.shape.is_some() || !ui::is_over_viewport(ctx, cursor) {
+            return None;
+        }
+        let aim = self.aim(cursor, self.viewport());
+        let under = part_under(self.navigator.camera(), aim, self.bodies.meshes());
+        self.bodies.id(under?.0)
+    }
+
     /// Lights up the edges that are selected, about to be, or of a shape not yet in place, and those
     /// of a body pointed at in the history.
     fn light_edges(
@@ -2525,7 +2601,11 @@ impl Session {
         let camera = self.navigator.camera();
         let ahead = self.navigator.straight_ahead(self.bodies.meshes());
         let current = self.focus.and_then(|body| self.bodies.index_of(body));
-        let focus = body_in_focus(camera, viewport, &bounds, pointed_at, current, ahead);
+        let selected = self.selection.get();
+        let selected = selected.and_then(|on| self.bodies.index_of(on.body));
+        let focus = body_in_focus(
+            camera, viewport, &bounds, pointed_at, selected, current, ahead,
+        );
         self.focus = focus.and_then(|index| self.bodies.id(index));
     }
 
@@ -2639,6 +2719,58 @@ fn details_of(bodies: &Bodies<GpuMesh>, body: BodyId) -> Option<Details> {
         material: Coat::on(mesh, &sizes.own).map(|coat| coat.material),
         color: object_list::to_shown(color),
     })
+}
+
+/// Keeps the cut list up to date with the objects that it is for.
+fn follow_with(
+    list: &mut CutList,
+    cuts: &Cuts,
+    shown: &Bodies<GpuMesh>,
+    selection: &Selection,
+    past: &Past,
+) {
+    let bodies: Vec<_> = match list.scope {
+        Scope::All => shown.in_order_made().collect(),
+        Scope::Selected => {
+            let is_selected = |body: &BodyId| selection.all().iter().any(|own| own.body == *body);
+            shown.in_order_made().filter(is_selected).collect()
+        }
+    };
+    list.follow(&bodies, cuts, |bodies| {
+        let parts = bodies
+            .iter()
+            .flat_map(|&body| cut_parts_of(shown, past, body));
+        parts.collect()
+    });
+}
+
+/// What a body has to be cut in, which for a merged one is each part of it.
+fn cut_parts_of(bodies: &Bodies<GpuMesh>, past: &Past, body: BodyId) -> Vec<CutPart> {
+    let merged = past.merged.get(&body);
+    if let Some(merged) = merged.filter(|merged| !merged.is_resized) {
+        let boards = merged.boards.iter().enumerate();
+        let boards = boards.map(|(index, board)| CutPart {
+            at: Whereabouts {
+                body,
+                board: Some(index),
+            },
+            name: object_list::title_of(&past.names, board.body, board.given.as_ref()),
+            size: board.size,
+            made_of: board.made_of,
+        });
+        return boards.collect();
+    }
+    let Some(index) = bodies.index_of(body) else {
+        return Vec::new();
+    };
+    let (mesh, contact) = bodies.standing_as_made(index);
+    let own = OwnBox::of(mesh, contact);
+    vec![CutPart {
+        at: Whereabouts { body, board: None },
+        name: object_list::title_of(&past.names, body, past.names.given.get(&body)),
+        size: own.reach[1] - own.reach[0],
+        made_of: Coat::on(mesh, &own).map(|coat| (coat.material, coat.along)),
+    }]
 }
 
 /// Where any of these bodies meet each other.
@@ -2922,11 +3054,11 @@ fn show_rings(
 }
 
 /// How the project stands at the moment.
-fn now<'a>(past: &'a Past, sheet: Workspace, kernel: &Kernel) -> Now<'a> {
+fn now<'a>(past: &'a Past, setup: &'a Setup, kernel: &Kernel) -> Now<'a> {
     let is_busy = kernel.is_busy();
     Now {
         past,
-        sheet,
+        setup,
         is_busy,
     }
 }

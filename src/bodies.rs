@@ -16,6 +16,10 @@ pub struct Bodies<G> {
     uploads: Vec<G>,
     /// What the kernel has, for a body that is shown some other way.
     settled: Vec<Option<Settled>>,
+    /// Which of all the looks so far each body has, to tell when it has changed.
+    looks: Vec<u64>,
+    /// How many there have been.
+    look_count: u64,
 }
 
 #[derive(Debug)]
@@ -47,6 +51,8 @@ impl<G> Default for Bodies<G> {
             contacts: Vec::new(),
             uploads: Vec::new(),
             settled: Vec::new(),
+            looks: Vec::new(),
+            look_count: 0,
         }
     }
 }
@@ -74,6 +80,12 @@ impl<G> Bodies<G> {
         self.settled[index].as_ref().map(|settled| &settled.mesh)
     }
 
+    /// A body as the kernel last said it was, and how it stood then.
+    pub fn standing_as_made(&self, index: usize) -> (&Mesh, &FloorContact) {
+        let settled = self.settled[index].as_ref();
+        settled.map_or_else(|| self.shown(index), |own| (&own.mesh, &own.contact))
+    }
+
     /// A body as the kernel last said it was.
     pub fn as_made(&self, index: usize) -> &Mesh {
         self.settled(index).unwrap_or(&self.meshes[index])
@@ -81,6 +93,16 @@ impl<G> Bodies<G> {
 
     pub fn id(&self, index: usize) -> Option<BodyId> {
         self.ids.get(index).copied()
+    }
+
+    /// Every body, and a number that is never the same for two different meshes of it.
+    pub fn looks(&self) -> impl Iterator<Item = (BodyId, u64)> {
+        self.ids.iter().copied().zip(self.looks.iter().copied())
+    }
+
+    fn new_look(&mut self) -> u64 {
+        self.look_count += 1;
+        self.look_count
     }
 
     pub fn index_of(&self, body: BodyId) -> Option<usize> {
@@ -120,6 +142,7 @@ impl<G> Bodies<G> {
         self.uploads[index] = upload(&mesh);
         self.contacts[index] = contact;
         self.meshes[index] = mesh;
+        self.looks[index] = self.new_look();
     }
 
     /// Shows a body as the kernel has worked out that an edit would make it, which is what these
@@ -143,6 +166,7 @@ impl<G> Bodies<G> {
             changes: Vec::new(),
         });
         settled.changes = changes;
+        self.looks[index] = self.new_look();
     }
 
     /// Counts a body as being the way it is shown, as the kernel is about to say that it is.
@@ -160,6 +184,7 @@ impl<G> Bodies<G> {
             self.uploads[index] = upload(&settled.mesh);
             self.meshes[index] = settled.mesh;
             self.contacts[index] = settled.contact;
+            self.looks[index] = self.new_look();
         }
     }
 
@@ -187,7 +212,10 @@ impl<G> Bodies<G> {
                 }
             }
             KernelResult::ProjectOpened { bodies, .. } => {
-                *self = Self::default();
+                *self = Self {
+                    look_count: self.look_count,
+                    ..Self::default()
+                };
                 for body in bodies {
                     self.insert(body.body, body.mesh, body.contact, &upload);
                 }
@@ -216,17 +244,20 @@ impl<G> Bodies<G> {
         upload: impl FnOnce(&Mesh) -> G,
     ) {
         let uploaded = upload(&mesh);
+        let look = self.new_look();
         if let Some(index) = self.index_of(body) {
             self.meshes[index] = mesh;
             self.contacts[index] = contact;
             self.uploads[index] = uploaded;
             self.settled[index] = None;
+            self.looks[index] = look;
         } else {
             self.ids.push(body);
             self.meshes.push(mesh);
             self.contacts.push(contact);
             self.uploads.push(uploaded);
             self.settled.push(None);
+            self.looks.push(look);
         }
     }
 
@@ -237,6 +268,7 @@ impl<G> Bodies<G> {
             self.contacts.remove(index);
             self.uploads.remove(index);
             self.settled.remove(index);
+            self.looks.remove(index);
         }
     }
 }
@@ -377,6 +409,8 @@ mod tests {
         bodies.show_changed(BodyId(1), vec![], |_| unreachable!("nothing changed"));
         assert_eq!(listed(&bodies), [(1, 30.0)]);
         assert_eq!(height(bodies.as_made(0)), 10.0);
+        let (made, contact) = bodies.standing_as_made(0);
+        assert_eq!((height(made), contact.bounds[1].z), (10.0, 10.0));
         bodies.restore(BodyId(1), height);
         assert_eq!(listed(&bodies), [(1, 10.0)]);
 

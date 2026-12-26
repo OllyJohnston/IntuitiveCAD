@@ -169,7 +169,7 @@ mod tests {
 
     use super::super::protocol::BodyId;
     use super::*;
-    use crate::workspace::Workspace;
+    use crate::setup::Setup;
 
     const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -320,14 +320,14 @@ mod tests {
         let keep = || {
             KernelCommand::Spare(SpareCommand::Keep {
                 original: None,
-                sheet: Workspace::default(),
+                setup: Setup::default(),
             })
         };
         let discard = || KernelCommand::Spare(SpareCommand::Discard);
         let reject = || KernelCommand::Spare(SpareCommand::Reject);
         let save = || KernelCommand::SaveProject {
             path: "part.icad".into(),
-            sheet: Workspace::default(),
+            setup: Setup::default(),
         };
         let edit = || block(0, 20.0);
         for (commands, expected) in [

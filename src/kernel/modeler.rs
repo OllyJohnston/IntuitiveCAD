@@ -11,7 +11,7 @@ use std::sync::Arc;
 use cadrum::{Solid, Tessellation};
 
 use super::parts::{self, Edit};
-use super::project_file::{self, Copied};
+use super::project_file;
 use super::protocol::{
     BodyId, Found, KernelCommand, KernelResult, Merged, PartId, Past, SpareCommand, SpareNews,
     StepId, Tried, Updated,
@@ -20,7 +20,7 @@ use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
 use super::steps::{Bodies, Body, Made, apply, inputs, try_out, work_out};
 use super::timeline::{Step, Timeline, Trouble};
-use crate::workspace::Workspace;
+use crate::setup::Setup;
 
 const GONE: &str = "That body is no longer there.";
 
@@ -119,25 +119,25 @@ impl Modeler {
                 Ok(KernelResult::FitChecked { bodies, fit })
             }
             KernelCommand::NewProject => {
-                Ok(self.replace(None, true, Workspace::default(), Timeline::default()))
+                Ok(self.replace(None, true, Setup::default(), Timeline::default()))
             }
             KernelCommand::StartWith(edits) => {
                 let mut timeline = Timeline::default();
                 for edit in edits {
                     timeline.add(edit);
                 }
-                Ok(self.replace(None, true, Workspace::default(), timeline))
+                Ok(self.replace(None, true, Setup::default(), timeline))
             }
             KernelCommand::OpenProject { path } if project_file::is_gone(&path) => {
                 Ok(KernelResult::ProjectGone { path })
             }
             KernelCommand::OpenProject { path } => {
-                let (sheet, timeline) = project_file::read(&path)?;
-                Ok(self.replace(Some(path), true, sheet, timeline))
+                let (setup, timeline) = project_file::read(&path)?;
+                Ok(self.replace(Some(path), true, setup, timeline))
             }
-            KernelCommand::SaveProject { path, sheet } => {
-                project_file::write(&path, &sheet, &self.timeline)?;
-                Ok(KernelResult::ProjectSaved { path, sheet })
+            KernelCommand::SaveProject { path, setup } => {
+                project_file::write(&path, &setup, &self.timeline)?;
+                Ok(KernelResult::ProjectSaved { path, setup })
             }
             KernelCommand::Spare(command) => self.see_to_spares(command),
             KernelCommand::Undo => Ok(self.rebuild(Timeline::undo)),
@@ -166,8 +166,8 @@ impl Modeler {
         let told_of = |found: Option<Found>| found.map_or(SpareNews::NoneFound, SpareNews::Found);
         let news = match command {
             SpareCommand::Find => told_of(self.spares.find()),
-            SpareCommand::Keep { original, sheet } => {
-                self.spares.keep(original, &sheet, &self.timeline)?;
+            SpareCommand::Keep { original, setup } => {
+                self.spares.keep(original, &setup, &self.timeline)?;
                 SpareNews::Kept
             }
             SpareCommand::Discard => {
@@ -175,12 +175,9 @@ impl Modeler {
                 SpareNews::Discarded
             }
             SpareCommand::Recover => {
-                let Copied {
-                    original,
-                    sheet,
-                    history,
-                } = self.spares.open()?;
-                let opened = self.replace(original, false, sheet, history);
+                let copied = self.spares.open()?;
+                let setup = copied.setup();
+                let opened = self.replace(copied.original, false, setup, copied.history);
                 self.spares.adopt();
                 return Ok(opened);
             }
@@ -296,7 +293,7 @@ impl Modeler {
         &mut self,
         path: Option<PathBuf>,
         is_saved: bool,
-        sheet: Workspace,
+        setup: Setup,
         timeline: Timeline,
     ) -> KernelResult {
         // Steps of different projects can have the same numbers, so nothing done is kept either.
@@ -312,7 +309,7 @@ impl Modeler {
         KernelResult::ProjectOpened {
             path,
             is_saved,
-            sheet,
+            setup,
             bodies,
             next,
         }
@@ -391,12 +388,13 @@ mod tests {
 
     use glam::{DVec3, Vec3};
 
-    use super::super::protocol::{Boolean, Fit, RowState};
+    use super::super::protocol::{Board, Boolean, Fit, RowState};
     use super::*;
     use crate::mover::Anchor;
     use crate::viewport::axes::Axis;
     use crate::viewport::blends::{self, Blend, Blending, EdgeRef};
     use crate::viewport::changes::{End, Size};
+    use crate::viewport::finish::{Coat, Material};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::frame::OwnBox;
     use crate::viewport::landmarks::{Kind, landmarks};
@@ -406,6 +404,7 @@ mod tests {
     use crate::viewport::sizes::{Listed, position_of};
     use crate::viewport::timber::{Mitre, Timber};
     use crate::viewport::wedge::Slope;
+    use crate::workspace::Workspace;
 
     const BLOCK: BodyId = BodyId(1);
     const DRILL: BodyId = BodyId(2);
@@ -582,7 +581,7 @@ mod tests {
         let kept: Timeline = serde_json::from_str(&kept).expect("a history");
         let after = model(&modeler);
         let kept = kept.revived().expect("a sound one");
-        modeler.replace(None, true, Workspace::default(), kept);
+        modeler.replace(None, true, Setup::default(), kept);
         assert_eq!(model(&modeler), after);
         assert_eq!(sizes_of_parts(&modeler), expected);
     }
@@ -657,6 +656,56 @@ mod tests {
         assert!(!modeler.merged[&BLOCK].is_resized);
         updated(modeler.execute(scale));
         assert!(modeler.merged[&BLOCK].is_resized);
+    }
+
+    #[test]
+    fn a_copy_of_a_merged_body_takes_the_same_boards_and_grain_goes_along_with_a_board() {
+        let mut modeler = row_of_blocks();
+        let turn = |body| KernelCommand::RotateBody {
+            body,
+            rotation: Rotation::new(Axis::Z, 90.0, None).expect("a turn"),
+        };
+        let boards = |modeler: &Modeler, body| {
+            let boards = modeler.merged[&body].boards.iter();
+            let board = |board: &Board| (board.body, board.made_of.map(|(_, along)| along));
+            boards.map(board).collect::<Vec<_>>()
+        };
+        updated(modeler.execute(turn(NEXT)));
+        updated(modeler.execute(merge(&[NEXT])));
+        let expected = [(BLOCK, Some(Axis::X)), (NEXT, Some(Axis::X))];
+        assert_eq!(boards(&modeler, BLOCK), expected);
+        updated(modeler.execute(turn(BLOCK)));
+        updated(modeler.execute(KernelCommand::SetMaterial {
+            body: BLOCK,
+            coat: Coat {
+                material: Material::Oak,
+                along: Axis::X,
+                called: Axis::Y,
+            },
+        }));
+        let expected = [(BLOCK, Some(Axis::X)), (NEXT, Some(Axis::Y))];
+        assert_eq!(boards(&modeler, BLOCK), expected);
+
+        let copy = BodyId(9);
+        updated(modeler.execute(duplicate(BLOCK, copy, 60.0)));
+        assert_eq!(boards(&modeler, copy), expected);
+        assert!(modeler.merged[&copy].parts.is_empty(), "nothing to change");
+        let ends = modeler.merged[&copy].boards.iter();
+        let ends = ends.flat_map(|board| &board.outline).flatten();
+        let reach = bounds_of(ends.copied()).expect("edges");
+        let bounds = modeler.bodies[&copy].contact.bounds;
+        assert!(reach[0].abs_diff_eq(bounds[0], 1e-4) && reach[1].abs_diff_eq(bounds[1], 1e-4));
+        // It is a single part of whatever it is merged into, but still as many boards.
+        updated(modeler.execute(KernelCommand::MoveBody {
+            body: copy,
+            by: modeler.bodies[&BLOCK].contact.bounds[1].with_z(0.0) * DVec3::X
+                - bounds[0] * DVec3::X,
+        }));
+        updated(modeler.execute(merge(&[copy])));
+        assert_eq!(boards(&modeler, BLOCK), [expected, expected].concat());
+        let parts = modeler.merged[&BLOCK].parts.iter();
+        let parts: Vec<_> = parts.map(|part| part.id.body).collect();
+        assert_eq!(parts, [BLOCK, NEXT, copy]);
     }
 
     #[test]
@@ -1439,17 +1488,17 @@ mod tests {
         assert!(Rc::ptr_eq(&last, &modeler.bodies[&BLOCK]) && !Rc::ptr_eq(&last, &block));
     }
 
-    fn opened(result: KernelResult) -> (Option<PathBuf>, Workspace, Vec<BodyId>, BodyId) {
+    fn opened(result: KernelResult) -> (Option<PathBuf>, Setup, Vec<BodyId>, BodyId) {
         match result {
             KernelResult::ProjectOpened {
                 path,
                 is_saved: true,
-                sheet,
+                setup,
                 bodies,
                 next,
             } => {
                 let bodies = bodies.into_iter().map(|updated| updated.body);
-                (path, sheet, bodies.collect(), next)
+                (path, setup, bodies.collect(), next)
             }
             other => panic!("not opened: {other:?}"),
         }
@@ -1459,16 +1508,19 @@ mod tests {
     fn a_project_is_opened_as_it_was_saved_whatever_was_there_before() {
         let folder = tempfile::tempdir().expect("a folder");
         let path = folder.path().join("Bench.icad");
-        let sheet = Workspace::default().resized(0, 1200.0);
+        let setup = Setup {
+            sheet: Workspace::default().resized(0, 1200.0),
+            ..Setup::default()
+        };
         let mut first = edited();
         switch(&mut first, 3, false);
         updated(first.execute(duplicate(BLOCK, LAST, 90.0)));
         first.execute(KernelCommand::Undo);
         let saved = first.execute(KernelCommand::SaveProject {
             path: path.clone(),
-            sheet,
+            setup: setup.clone(),
         });
-        assert!(matches!(saved, KernelResult::ProjectSaved { sheet: own, .. } if own == sheet));
+        assert!(matches!(saved, KernelResult::ProjectSaved { setup: own, .. } if own == setup));
 
         // Its first step has the same number as that of the project it replaces, and the same body.
         let mut second = Modeler::default();
@@ -1481,7 +1533,7 @@ mod tests {
         let open = || KernelCommand::OpenProject { path: path.clone() };
         // What was undone keeps its number, as it can be done again.
         let next = BodyId(LAST.0 + 1);
-        let expected = (Some(path.clone()), sheet, vec![BLOCK, DRILL], next);
+        let expected = (Some(path.clone()), setup, vec![BLOCK, DRILL], next);
         assert_eq!(opened(second.execute(open())), expected);
         for change in [
             KernelCommand::CheckFit { bodies: vec![] },
@@ -1497,7 +1549,7 @@ mod tests {
         }
 
         let empty = opened(second.execute(KernelCommand::NewProject));
-        assert_eq!(empty, (None, Workspace::default(), vec![], BodyId(0)));
+        assert_eq!(empty, (None, Setup::default(), vec![], BodyId(0)));
         assert!(second.bodies.is_empty() && second.past() == Past::default());
         assert!(
             updated(second.execute(block())).0 == BLOCK,
@@ -1534,7 +1586,10 @@ mod tests {
     fn a_project_comes_back_from_the_copy_that_a_crash_left() {
         let folder = tempfile::tempdir().expect("a folder");
         let spare = |command| KernelCommand::Spare(command);
-        let sheet = Workspace::default().resized(0, 1200.0);
+        let setup = Setup {
+            sheet: Workspace::default().resized(0, 1200.0),
+            ..Setup::default()
+        };
         let original = Some(folder.path().join("Bench.icad"));
         let mut crashed = Modeler::new(Some(folder.path().to_owned()));
         for edit in [block(), duplicate(BLOCK, DRILL, 90.0)] {
@@ -1542,7 +1597,7 @@ mod tests {
         }
         let kept = crashed.execute(spare(SpareCommand::Keep {
             original: original.clone(),
-            sheet,
+            setup: setup.clone(),
         }));
         assert!(matches!(kept, KernelResult::Spare(SpareNews::Kept)));
         let (before, past) = (model(&crashed), crashed.past());
@@ -1556,9 +1611,9 @@ mod tests {
             KernelResult::ProjectOpened {
                 path,
                 is_saved: false,
-                sheet: own,
+                setup: own,
                 ..
-            } => assert_eq!((path, own), (original, sheet)),
+            } => assert_eq!((path, own), (original, setup)),
             other => panic!("not recovered: {other:?}"),
         }
         assert_eq!((model(&next), next.past()), (before, past));

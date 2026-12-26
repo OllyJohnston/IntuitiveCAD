@@ -28,6 +28,8 @@ pub enum Icon {
     Clock,
     /// Lines of writing, each with a dot in front.
     List,
+    /// A board with the cuts to saw it up.
+    CutSheet,
     Box,
     Cylinder,
     /// A sheet as it stands, in its own colour.
@@ -59,6 +61,7 @@ impl Icon {
             Self::Redo => pen.turning_arrow(|x| GRID - x),
             Self::Clock => pen.clock(),
             Self::List => pen.list(),
+            Self::CutSheet => pen.cut_sheet(),
             Self::Box => pen.cuboid(),
             Self::Cylinder => pen.cylinder(),
             Self::Plane(plane) => pen.plane(plane),
@@ -236,6 +239,21 @@ impl Pen<'_> {
         }
     }
 
+    fn cut_sheet(self) {
+        let [left, right, top, bottom] = [2.5, 21.5, 5.0, 19.0];
+        let around = [
+            (left, top),
+            (right, top),
+            (right, bottom),
+            (left, bottom),
+            (left, top),
+        ];
+        self.line(&around, LINE_WIDTH);
+        self.line(&[(14.0, top), (14.0, bottom)], THIN_LINE_WIDTH);
+        self.line(&[(left, 12.0), (14.0, 12.0)], THIN_LINE_WIDTH);
+        self.line(&[(14.0, 14.5), (right, 14.5)], THIN_LINE_WIDTH);
+    }
+
     fn cuboid(self) {
         let [top, middle, bottom] = [2.5, 12.0, 21.5];
         let [left, right] = [3.5, 20.5];
@@ -328,7 +346,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Icon; 19] = [
+    const ALL: [Icon; 20] = [
         Icon::Paper,
         Icon::Folder,
         Icon::Disk,
@@ -337,6 +355,7 @@ mod tests {
         Icon::Redo,
         Icon::Clock,
         Icon::List,
+        Icon::CutSheet,
         Icon::Box,
         Icon::Cylinder,
         Icon::Plane(WorkPlane::XY),

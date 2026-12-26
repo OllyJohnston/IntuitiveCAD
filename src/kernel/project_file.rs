@@ -1,4 +1,4 @@
-//! Keeps a project in a file: every edit in its history, and the sheet it is laid out on.
+//! Keeps a project in a file: every edit in its history, and whatever else is kept with it.
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 
 use super::shape::Outcome;
 use super::timeline::Timeline;
+use crate::cut_list::stock::Cuts;
+use crate::setup::Setup;
 use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever files from before could no longer be read as they are.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
 const NEWER: &str = "It was made with a newer version of IntuitiveCAD.";
 const UNWRITABLE: &str = "Something in the project cannot be put in a file.";
@@ -34,6 +36,7 @@ struct Contents<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     original: Option<&'a Path>,
     sheet: &'a Workspace,
+    cuts: &'a Cuts,
     history: &'a Timeline,
 }
 
@@ -42,20 +45,32 @@ struct Contents<'a> {
 pub struct Copied {
     /// Where the project itself is, for a copy of one that was ever saved.
     pub original: Option<PathBuf>,
-    pub sheet: Workspace,
+    sheet: Workspace,
+    /// Which files from before the seventh version do not have.
+    #[serde(default)]
+    cuts: Cuts,
     pub history: Timeline,
 }
 
+impl Copied {
+    pub fn setup(&self) -> Setup {
+        Setup {
+            sheet: self.sheet,
+            cuts: self.cuts.clone(),
+        }
+    }
+}
+
 /// Puts a project in a file. Whatever was there before stays as it was unless all goes well.
-pub fn write(path: &Path, sheet: &Workspace, history: &Timeline) -> Outcome<()> {
-    write_copy(path, None, sheet, history)
+pub fn write(path: &Path, setup: &Setup, history: &Timeline) -> Outcome<()> {
+    write_copy(path, None, setup, history)
 }
 
 /// Does the same for a copy, which knows where the `original` is.
 pub fn write_copy(
     path: &Path,
     original: Option<&Path>,
-    sheet: &Workspace,
+    setup: &Setup,
     history: &Timeline,
 ) -> Outcome<()> {
     let contents = Contents {
@@ -63,7 +78,8 @@ pub fn write_copy(
         version: VERSION,
         // A name that is no proper text cannot go in. Better a copy without it than none.
         original: original.filter(|path| path.to_str().is_some()),
-        sheet,
+        sheet: &setup.sheet,
+        cuts: &setup.cuts,
         history,
     };
     let file = serde_json::to_vec(&contents).map_err(|error| {
@@ -114,9 +130,9 @@ pub fn trouble(error: &io::Error, gone: &str) -> String {
 }
 
 /// Reads a project back, or says in words for the user why it cannot be.
-pub fn read(path: &Path) -> Outcome<(Workspace, Timeline)> {
-    let Copied { sheet, history, .. } = read_copy(path)?;
-    Ok((sheet, history))
+pub fn read(path: &Path) -> Outcome<(Setup, Timeline)> {
+    let copied = read_copy(path)?;
+    Ok((copied.setup(), copied.history))
 }
 
 /// Whether there is no such file, although the drive that it would be on is there.
@@ -156,7 +172,7 @@ fn parse(file: &[u8]) -> Outcome<Copied> {
     }
     let copied: Copied = serde_json::from_slice(file).map_err(damaged)?;
     let history = copied.history.revived();
-    let history = history.filter(|_| copied.sheet.is_usable());
+    let history = history.filter(|_| copied.sheet.is_usable() && copied.cuts.is_usable());
     let history = history.ok_or(UNREADABLE)?;
     Ok(Copied { history, ..copied })
 }
@@ -167,6 +183,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::cut_list::stock::Pile;
     use crate::grid::Grid;
     use crate::kernel::protocol::{BodyId, Boolean, KernelCommand};
     use crate::units::LengthUnit;
@@ -185,6 +202,30 @@ mod tests {
         grid: Grid::Own(12.7),
         keep_proportions: true,
     };
+
+    /// With a blade and sheets that nobody has by default.
+    fn cuts() -> Cuts {
+        let mut cuts = Cuts::default();
+        cuts.blade = 3.2;
+        for (material, count) in [(Some(Material::Oak), 3), (None, 1)] {
+            let mut sheets = cuts.sheets_for(material, 0.1 + 0.2);
+            sheets.own.push(Pile {
+                size: DVec2::new(1250.5, 100.0 / 3.0),
+                count,
+                to_buy: material.is_none(),
+            });
+            sheets.keep_grain = material.is_some();
+            cuts.change(sheets);
+        }
+        cuts
+    }
+
+    fn setup() -> Setup {
+        Setup {
+            sheet: SHEET,
+            cuts: cuts(),
+        }
+    }
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
@@ -375,9 +416,9 @@ mod tests {
     fn a_project_comes_back_exactly_as_it_was() {
         let (folder, path) = folder();
         let mut history = history();
-        write(&path, &SHEET, &history).expect("written");
+        write(&path, &setup(), &history).expect("written");
         let (sheet, mut read) = read(&path).expect("read");
-        assert_eq!(sheet, SHEET);
+        assert_eq!(sheet, setup());
         assert_eq!(read.past(), history.past());
         assert_eq!(files_in(&folder), 1, "nothing is left beside it");
         // Everything done since the start can still be undone, and redone.
@@ -401,13 +442,13 @@ mod tests {
     fn a_copy_knows_what_it_is_of_and_a_project_does_not() {
         let (_folder, path) = folder();
         let original = Path::new("C:/Work/Chair.icad");
-        write_copy(&path, Some(original), &SHEET, &history()).expect("written");
+        write_copy(&path, Some(original), &setup(), &history()).expect("written");
         let copied = read_copy(&path).expect("read");
         assert_eq!(copied.original.as_deref(), Some(original));
         assert_eq!(copied.history.past(), history().past());
         // It can stand in for the project itself.
-        assert_eq!(read(&path).expect("read").0, SHEET);
-        write(&path, &SHEET, &history()).expect("written");
+        assert_eq!(read(&path).expect("read").0, setup());
+        write(&path, &setup(), &history()).expect("written");
         assert_eq!(read_copy(&path).expect("read").original, None);
         let text = fs::read_to_string(&path).expect("text");
         assert!(!text.contains("original"), "nothing says where it was");
@@ -417,19 +458,23 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 6] = [
+        let versions: [(&[u8], _); 7] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
             (include_bytes!("testdata/version_4.icad"), fourth_edits()),
             (include_bytes!("testdata/version_5.icad"), fifth_edits()),
             (include_bytes!("testdata/version_6.icad"), every_edit()),
+            (include_bytes!("testdata/version_7.icad"), every_edit()),
         ];
-        for (file, edits) in versions {
+        for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();
             fs::write(&path, file).expect("written");
-            let (sheet, read) = read(&path).expect("read");
-            assert_eq!(sheet, SHEET);
+            let (setup, read) = read(&path).expect("read");
+            assert_eq!(setup.sheet, SHEET);
+            let has_cuts = index + 1 >= 7;
+            let cuts = if has_cuts { cuts() } else { Cuts::default() };
+            assert_eq!(setup.cuts, cuts);
             assert_eq!(read.past(), history_of(edits).past());
         }
     }
@@ -437,8 +482,8 @@ mod tests {
     #[test]
     fn saving_again_replaces_the_file_and_failing_to_leaves_it_alone() {
         let (folder, path) = folder();
-        write(&path, &SHEET, &history()).expect("written");
-        write(&path, &SHEET, &Timeline::default()).expect("written over");
+        write(&path, &setup(), &history()).expect("written");
+        write(&path, &setup(), &Timeline::default()).expect("written over");
         let (_, empty) = read(&path).expect("read");
         assert_eq!(empty.past(), Timeline::default().past());
 
@@ -449,7 +494,7 @@ mod tests {
             body: BODY,
             factor: f64::NAN,
         });
-        assert!(write(&path, &SHEET, &history).is_err());
+        assert!(write(&path, &setup(), &history).is_err());
         // A file that may not be changed.
         let set_read_only = |is_read_only| {
             let mut permissions = fs::metadata(&path).expect("there").permissions();
@@ -457,14 +502,14 @@ mod tests {
             fs::set_permissions(&path, permissions).expect("allowed");
         };
         set_read_only(true);
-        let refused = write(&path, &SHEET, &self::history()).expect_err("refused");
+        let refused = write(&path, &setup(), &self::history()).expect_err("refused");
         set_read_only(false);
         assert!(refused.contains("read-only"), "{refused}");
         assert_eq!(fs::read(&path).expect("there"), before);
         assert_eq!(files_in(&folder), 1, "nothing is left beside it");
 
         let gone = folder.path().join("nowhere").join("Bench.icad");
-        let reason = write(&gone, &SHEET, &self::history()).expect_err("no such folder");
+        let reason = write(&gone, &setup(), &self::history()).expect_err("no such folder");
         assert_eq!(reason, "The folder is no longer there.");
         let reason = self::read(&gone).expect_err("no such file");
         assert_eq!(reason, "The file is no longer there.");
@@ -473,7 +518,7 @@ mod tests {
     #[test]
     fn a_file_that_is_damaged_or_too_new_says_so() {
         let (_folder, path) = folder();
-        write(&path, &SHEET, &history()).expect("written");
+        write(&path, &setup(), &history()).expect("written");
         let whole = fs::read_to_string(&path).expect("text");
         let refusal = |text: &str| {
             fs::write(&path, text).expect("written");
@@ -503,12 +548,14 @@ mod tests {
             // Sheets that could not be drawn.
             changed("1219.2", "0.0"),
             changed("1219.2", "1e9"),
+            changed("1250.5", "-1.0"),
+            changed(r#""blade":3.2"#, r#""blade":-1.0"#),
             changed(r#"{"Own":12.7}"#, r#"{"Own":0.0}"#),
             changed(r#"{"Own":12.7}"#, r#"{"Preset":8}"#),
         ] {
             assert_eq!(damaged.as_deref(), Some(UNREADABLE));
         }
-        let newer = changed(r#""version":6"#, r#""extra":[],"version":7"#);
+        let newer = changed(r#""version":7"#, r#""extra":[],"version":8"#);
         assert_eq!(newer.as_deref(), Some(NEWER));
     }
 }

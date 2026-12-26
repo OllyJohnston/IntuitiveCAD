@@ -5,9 +5,13 @@ use std::rc::Rc;
 
 use glam::{DMat3, DVec3};
 
-use super::protocol::{BodyId, Boolean, KernelCommand, Merged, Names, PartId, PartOf, StepId};
+use super::protocol::{
+    Board, BodyId, Boolean, KernelCommand, Merged, Names, PartId, PartOf, StepId,
+};
 use super::steps::Body;
+use crate::viewport::axes::Axis;
 use crate::viewport::finish::{Coat, Material};
+use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::Part;
 use crate::viewport::sizes::Sizes;
 
@@ -46,8 +50,9 @@ struct Piece {
     given: Option<String>,
     made: Rc<Body>,
     motion: Motion,
-    /// What all of the merged body has been made of since.
-    material: Option<Material>,
+    /// What all of the merged body has been made of since, and which way the grain went when this
+    /// was made.
+    coat: Option<(Material, DVec3)>,
 }
 
 impl Piece {
@@ -55,24 +60,49 @@ impl Piece {
         let Body { mesh, contact, .. } = &*self.made;
         let sizes = Sizes::of(mesh, contact);
         let coat = Coat::on(mesh, &sizes.own).map(|coat| coat.material);
-        let Motion { turn, by } = self.motion;
-        let outline = mesh.pieces_of(Part::Whole);
         PartOf {
             id: self.id,
             given: self.given.clone(),
             sizes: sizes.listed(),
-            material: self.material.or(coat),
+            material: self.coat.map(|(material, _)| material).or(coat),
             color: mesh.vertices.first().map(|vertex| vertex.color),
-            outline: outline
-                .map(|ends| ends.map(|end| turn * end + by))
-                .collect(),
+            outline: self.outline(),
         }
+    }
+
+    fn as_board(&self) -> Board {
+        let Body { mesh, contact, .. } = &*self.made;
+        let own = OwnBox::of(mesh, contact);
+        let nearest = |grain: DVec3| {
+            let lean = |axis: Axis| own.frame.direction(axis).dot(grain).abs();
+            let axes = Axis::ALL.into_iter();
+            let nearest = axes.max_by(|a, b| lean(*a).total_cmp(&lean(*b)));
+            nearest.unwrap_or(Axis::X)
+        };
+        let since = self
+            .coat
+            .map(|(material, grain)| (material, nearest(grain)));
+        Board {
+            body: self.id.body,
+            given: self.given.clone(),
+            size: own.reach[1] - own.reach[0],
+            made_of: since.or_else(|| Coat::on(mesh, &own).map(|coat| (coat.material, coat.along))),
+            outline: self.outline(),
+        }
+    }
+
+    fn outline(&self) -> Vec<[DVec3; 2]> {
+        let Motion { turn, by } = self.motion;
+        let edges = self.made.mesh.pieces_of(Part::Whole);
+        edges.map(|ends| ends.map(|end| turn * end + by)).collect()
     }
 }
 
 #[derive(Default)]
 struct Assembly {
-    pieces: Vec<Piece>,
+    /// Those with an edit of their own, which none in a copy has.
+    parts: Vec<Piece>,
+    boards: Vec<Piece>,
     /// Whether all of it was made another size, so that its parts are no longer as big as they were.
     is_resized: bool,
 }
@@ -93,23 +123,40 @@ pub fn merged<'a>(edits: impl Iterator<Item = Edit<'a>>) -> HashMap<BodyId, Merg
             operation,
         } = command
         {
-            let joined = [body].into_iter().chain(tools).zip(from);
-            let pieces = joined.flat_map(|(&body, made)| {
+            let mut joined = Assembly::default();
+            for (&body, made) in [body].into_iter().chain(tools).zip(from) {
                 let before = all.remove(&body).filter(|before| !before.is_resized);
+                let mut before = before.unwrap_or_default();
                 let itself = made.iter().map(|made| Piece {
                     id: PartId { merge: step, body },
                     given: names.given.get(&body).cloned(),
                     made: Rc::clone(made),
                     motion: Motion::NONE,
-                    material: None,
+                    coat: None,
                 });
-                before.map_or_else(|| itself.collect(), |before| before.pieces)
-            });
-            let pieces: Vec<_> = pieces.collect();
-            if *operation == Boolean::Union {
-                let is_resized = false;
-                all.insert(*body, Assembly { pieces, is_resized });
+                for pieces in [&mut before.parts, &mut before.boards] {
+                    if pieces.is_empty() {
+                        pieces.extend(itself.clone());
+                    }
+                }
+                joined.parts.append(&mut before.parts);
+                joined.boards.append(&mut before.boards);
             }
+            if *operation == Boolean::Union {
+                all.insert(*body, joined);
+            }
+            continue;
+        }
+        if let KernelCommand::DuplicateBody { body, of, by } = command
+            && let Some(original) = all.get(of)
+        {
+            let mut copy = Assembly {
+                parts: Vec::new(),
+                boards: original.boards.clone(),
+                is_resized: original.is_resized,
+            };
+            copy.shift(*by);
+            all.insert(*body, copy);
             continue;
         }
         if let KernelCommand::RenameBody { body, name } = command {
@@ -125,8 +172,9 @@ pub fn merged<'a>(edits: impl Iterator<Item = Edit<'a>>) -> HashMap<BodyId, Merg
     }
     let described = all.into_iter().map(|(body, assembly)| {
         let merged = Merged {
-            parts: assembly.pieces.iter().map(Piece::described).collect(),
+            parts: assembly.parts.iter().map(Piece::described).collect(),
             is_resized: assembly.is_resized,
+            boards: assembly.boards.iter().map(Piece::as_board).collect(),
         };
         (body, merged)
     });
@@ -134,26 +182,34 @@ pub fn merged<'a>(edits: impl Iterator<Item = Edit<'a>>) -> HashMap<BodyId, Merg
 }
 
 impl Assembly {
+    fn pieces(&mut self) -> impl Iterator<Item = &mut Piece> {
+        self.parts.iter_mut().chain(&mut self.boards)
+    }
+
+    fn shift(&mut self, by: DVec3) {
+        for piece in self.pieces() {
+            piece.motion.by += by;
+        }
+    }
+
     /// Goes along with an edit of the merged body, which was like `before` until then.
     fn follow(&mut self, command: &KernelCommand, before: &Body) {
-        let mut shift = |by| {
-            for piece in &mut self.pieces {
-                piece.motion.by += by;
-            }
-        };
         match command {
-            KernelCommand::MoveBody { by, .. } => shift(*by),
-            KernelCommand::SnapToFloor { .. } => shift(before.contact.to_floor()),
+            KernelCommand::MoveBody { by, .. } => self.shift(*by),
+            KernelCommand::SnapToFloor { .. } => self.shift(before.contact.to_floor()),
             KernelCommand::RotateBody { rotation, .. } => {
                 if let Some((turn, by)) = rotation.motion(&before.mesh, &before.contact) {
-                    for piece in &mut self.pieces {
+                    for piece in self.pieces() {
                         piece.motion = piece.motion.then(Motion { turn, by });
                     }
                 }
             }
             KernelCommand::SetMaterial { coat, .. } => {
-                for piece in &mut self.pieces {
-                    piece.material = Some(coat.material);
+                let own = OwnBox::of(&before.mesh, &before.contact);
+                let grain = own.frame.direction(coat.along);
+                for piece in self.pieces() {
+                    let grain = piece.motion.turn.transpose() * grain;
+                    piece.coat = Some((coat.material, grain));
                 }
             }
             KernelCommand::ResizeBody { .. }

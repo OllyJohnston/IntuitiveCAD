@@ -8,6 +8,7 @@ use std::time::SystemTime;
 use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
+use crate::setup::Setup;
 use crate::viewport::axes::Axis;
 use crate::viewport::blends::{Blend, BlendRef, Blending};
 use crate::viewport::changes::{Change, Size};
@@ -18,7 +19,6 @@ use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::Listed;
 use crate::viewport::timber::Mitre;
 use crate::viewport::wedge::Slope;
-use crate::workspace::Workspace;
 
 /// Names a body. The app chooses these, so it can refer to a body before that has been made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -147,10 +147,10 @@ pub enum KernelCommand {
     OpenProject {
         path: PathBuf,
     },
-    /// Puts the whole history in a file, along with the sheet that it is laid out on.
+    /// Puts the whole history in a file, along with whatever else is kept with it.
     SaveProject {
         path: PathBuf,
-        sheet: Workspace,
+        setup: Setup,
     },
     Spare(SpareCommand),
     Undo,
@@ -192,7 +192,7 @@ pub enum SpareCommand {
     Keep {
         /// The file that the project was last saved in.
         original: Option<PathBuf>,
-        sheet: Workspace,
+        setup: Setup,
     },
     /// Deletes the copy of this project.
     Discard,
@@ -433,7 +433,7 @@ pub enum KernelResult {
         path: Option<PathBuf>,
         /// Whether that file has all of it, which it may not for one from a spare copy.
         is_saved: bool,
-        sheet: Workspace,
+        setup: Setup,
         bodies: Vec<Updated>,
         /// The first number that no body in its history has.
         next: BodyId,
@@ -445,7 +445,7 @@ pub enum KernelResult {
     ProjectSaved {
         path: PathBuf,
         /// As it is in the file.
-        sheet: Workspace,
+        setup: Setup,
     },
     Spare(SpareNews),
     /// A part of a body could not be changed, for a reason in words for the user.
@@ -582,9 +582,26 @@ pub struct Merged {
     pub parts: Vec<PartOf>,
     /// Whether all of it was made another size, so that its parts are no longer as big as they were.
     pub is_resized: bool,
+    /// What it takes to make it, which unlike `parts` a copy of a merged body has as well.
+    pub boards: Vec<Board>,
 }
 
-/// A part of a merged body.
+/// Something that is one piece of material until it is joined to others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Board {
+    /// What it was made as, which a copy has in common with the original.
+    pub body: BodyId,
+    /// What the user had called it by the time it was merged, if anything.
+    pub given: Option<String>,
+    /// Along its own axes.
+    pub size: DVec3,
+    /// What it is made of and which of its own axes the grain goes along, unless that is mixed.
+    pub made_of: Option<(Material, Axis)>,
+    /// Its edges, where they are now.
+    pub outline: Vec<[DVec3; 2]>,
+}
+
+/// A part of a merged body, which can be changed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PartOf {
     pub id: PartId,
