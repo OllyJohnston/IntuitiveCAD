@@ -5,6 +5,7 @@
 mod blending;
 mod distance;
 pub mod modeler;
+mod parts;
 mod project_file;
 pub mod protocol;
 mod remake;

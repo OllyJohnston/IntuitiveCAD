@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use glam::{DVec3, Vec3};
@@ -10,10 +11,11 @@ use serde::{Deserialize, Serialize};
 use crate::viewport::axes::Axis;
 use crate::viewport::blends::{Blend, BlendRef, Blending};
 use crate::viewport::changes::{Change, Size};
-use crate::viewport::finish::Coat;
+use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::rotation::Rotation;
+use crate::viewport::sizes::Listed;
 use crate::viewport::timber::Mitre;
 use crate::viewport::wedge::Slope;
 use crate::workspace::Workspace;
@@ -153,6 +155,13 @@ pub enum KernelCommand {
         step: StepId,
         on: bool,
     },
+    /// Makes an edit of a part of the merged body `whole` from before it was merged, and merges it
+    /// again. That goes down in the history just ahead of the merge.
+    ChangePart {
+        whole: BodyId,
+        part: PartId,
+        edit: Box<KernelCommand>,
+    },
     /// Works out what an edit would make of its body, without changing anything.
     Try(Box<KernelCommand>),
     /// Finds out whether bodies could be joined, without changing anything.
@@ -264,6 +273,7 @@ impl KernelCommand {
             | Self::Undo
             | Self::Redo
             | Self::SwitchStep { .. }
+            | Self::ChangePart { .. }
             | Self::Try(_)
             | Self::CheckFit { .. }
             | Self::ExportStep { .. }
@@ -348,6 +358,7 @@ impl KernelCommand {
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::SwitchStep { .. } => "SwitchStep",
+            Self::ChangePart { .. } => "ChangePart",
             Self::Try(_) => "Try",
             Self::CheckFit { .. } => "CheckFit",
             Self::ExportStep { .. } => "ExportStep",
@@ -430,6 +441,11 @@ pub enum KernelResult {
         sheet: Workspace,
     },
     Spare(SpareNews),
+    /// A part of a body could not be changed, for a reason in words for the user.
+    PartRefused {
+        body: BodyId,
+        reason: String,
+    },
     /// The command changed nothing.
     KernelError {
         /// The body it was about.
@@ -474,6 +490,7 @@ impl KernelResult {
             | Self::ExportComplete { .. }
             | Self::ProjectGone { .. }
             | Self::ProjectSaved { .. }
+            | Self::PartRefused { .. }
             | Self::Spare(_) => Vec::new(),
             Self::ProjectOpened { bodies, .. } => {
                 bodies.iter().map(|updated| updated.body).collect()
@@ -515,6 +532,36 @@ pub struct Past {
     pub redo: Option<Turn>,
     /// What to call every body, those from before the history as well.
     pub names: HashMap<BodyId, String>,
+    /// What there is to say of the bodies that were merged.
+    pub merged: Arc<HashMap<BodyId, Merged>>,
+}
+
+/// A body that went into a merge, which may have had several.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PartId {
+    pub merge: StepId,
+    pub body: BodyId,
+}
+
+/// A body made by merging others.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Merged {
+    pub parts: Vec<PartOf>,
+    /// Whether all of it was made another size, so that its parts are no longer as big as they were.
+    pub is_resized: bool,
+}
+
+/// A part of a merged body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartOf {
+    pub id: PartId,
+    /// From before it was merged.
+    pub sizes: [Option<Listed>; 3],
+    pub material: Option<Material>,
+    /// In linear light, for one that is made of nothing in particular.
+    pub color: Option<Vec3>,
+    /// Its edges, where they are now.
+    pub outline: Vec<[DVec3; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

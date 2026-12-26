@@ -87,6 +87,13 @@ impl<G> Bodies<G> {
         self.ids.iter().position(|&id| id == body)
     }
 
+    /// All of them, oldest first, as undoing and redoing can shuffle them.
+    pub fn in_order_made(&self) -> impl Iterator<Item = BodyId> {
+        let mut ids = self.ids.clone();
+        ids.sort_unstable_by_key(|body| body.0);
+        ids.into_iter()
+    }
+
     /// Shows a body as it will be after these changes, until the kernel says something new.
     pub fn show_changed(
         &mut self,
@@ -189,6 +196,9 @@ impl<G> Bodies<G> {
             KernelResult::ProjectSaved { path, .. } => log::info!(path:?; "Project saved"),
             KernelResult::ExportComplete { path } => log::info!(path:?; "Export complete"),
             KernelResult::BodyDeleted { body } => self.remove(body),
+            KernelResult::PartRefused { reason, .. } => {
+                log::warn!(reason; "Part cannot be changed")
+            }
             KernelResult::Tried(_) | KernelResult::FitChecked { .. } | KernelResult::Spare(_) => {}
             KernelResult::KernelError {
                 command, message, ..

@@ -23,12 +23,12 @@ use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{
-    Answer, BodyId, KernelCommand, KernelResult, Past, SpareCommand, Tried,
+    Answer, BodyId, KernelCommand, KernelResult, PartId, Past, SpareCommand, Tried,
 };
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
 use crate::mitring::Mitring;
-use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover};
+use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover, length_objection};
 use crate::pivot::Pivot;
 use crate::project::{Errand, Now, Project, Reply, Wish};
 use crate::recent::Recent;
@@ -49,6 +49,7 @@ use crate::ui::marker::Marker;
 use crate::ui::material_panel::{self, MaterialPanel, Subject};
 use crate::ui::met;
 use crate::ui::move_strip::{Entry, Place, Turning};
+use crate::ui::object_list::{self, Ask, Details, Objects};
 use crate::ui::painter::EguiPainter;
 use crate::ui::point_dots;
 use crate::ui::size_labels::SizeLabels;
@@ -1177,7 +1178,7 @@ impl Session {
         let mut covered = 0.0;
         let mut delete = false;
         let mut asked = Vec::new();
-        let mut listed = None;
+        let (mut listed, mut part, mut on_object) = (None, None, None);
         let mut chosen = None;
         let mut is_edit_done = false;
         let (mut wish, mut reply) = (None, None);
@@ -1492,6 +1493,27 @@ impl Session {
                 listed = list.pointed_at;
                 asked.extend(list.asked.clone());
             }
+            let compass = ctx.memory(|memory| memory.area_rect(compass::compass_id()));
+            let compass = compass.filter(|_| self.tools.show_objects);
+            let objects = compass.map(|compass| {
+                let room = object_list::room(screen, compass, [bar, strip]);
+                let bodies: Vec<_> = self.bodies.in_order_made().collect();
+                let selected = self.selection.all().iter().map(|selected| selected.body);
+                let selected: Vec<_> = selected.collect();
+                let objects = Objects {
+                    bodies: &bodies,
+                    names: &self.past.names,
+                    merged: &self.past.merged,
+                    selected: &selected,
+                };
+                let details = |body| details_of(&self.bodies, body);
+                object_list::show(ctx, objects, details, &self.swatches, unit, room)
+            });
+            if let Some(objects) = &objects {
+                listed = objects.pointed_at.or(listed);
+                part = objects.part;
+                on_object = objects.asked;
+            }
             let focus = self.focus.and_then(|body| self.bodies.index_of(body));
             // They would be in the way of the rings, and turning changes none of them.
             let is_turning = edited.is_some_and(|edited| edited.edit == Edit::Rotate);
@@ -1586,6 +1608,7 @@ impl Session {
             }
             marks.draw(ctx);
             sizes.taken.extend(list.map(|list| list.area));
+            sizes.taken.extend(objects.map(|objects| objects.area));
             edge_numbers::show(
                 ctx,
                 camera,
@@ -1715,6 +1738,9 @@ impl Session {
             self.window.request_redraw();
         }
         self.see_to_materials(on_materials);
+        if let Some((body, ask)) = on_object.filter(|_| !self.navigator.is_gripping()) {
+            self.see_to_object(&ctx, body, ask);
+        }
         if let Some(choice) = chosen {
             self.choose(choice);
         }
@@ -1775,7 +1801,9 @@ impl Session {
             &with_preview(self.bodies.contacts(), self.preview.as_ref()),
         );
         // The colour of what is selected would hide what it is made of. Its edges still stand out.
-        let is_tinted = !MaterialPanel::is_open(&ctx);
+        let part = part.and_then(|part| self.outline_of(part));
+        // One part of it could not be told from the rest either.
+        let is_tinted = !MaterialPanel::is_open(&ctx) && part.is_none();
         let selected = if let Some(edging) = &self.edging {
             self.new_faces(edging).into_iter().collect()
         } else if is_tinted {
@@ -1784,7 +1812,11 @@ impl Session {
             Vec::new()
         };
         let cursor = cursor.filter(|&cursor| ui::is_over_viewport(&ctx, cursor));
-        self.light_edges(&mut guides, cursor, listed, size.as_dvec2());
+        if let Some(outline) = part {
+            guides.light(camera, size.as_dvec2(), outline.iter().copied());
+        } else {
+            self.light_edges(&mut guides, cursor, listed, size.as_dvec2());
+        }
         self.scene.draw(
             &self.gpu.queue,
             &mut encoder,
@@ -1868,14 +1900,7 @@ impl Session {
         let Some(on) = on.filter(|_| self.tools.shape.is_none()) else {
             return;
         };
-        let selected = self.selection.all();
-        let is_selected =
-            |selected: &Selected| selected.part == Part::Whole && selected.body == on.body;
-        if !selected.iter().any(is_selected) {
-            // Going on to another object is no reason to lose what was done to this one.
-            self.keep_blend();
-            self.selection.select(on);
-        }
+        self.select_for_menu(on);
         let [x, y] = click.cursor.as_vec2().to_array();
         let at = egui::pos2(x, y) / ctx.pixels_per_point();
         let ray = self.navigator.camera().ray(click.cursor, self.viewport());
@@ -1897,7 +1922,6 @@ impl Session {
         let edge = edge.filter(|(index, _)| self.bodies.id(*index) == Some(on.body));
         let made = self.bodies.index_of(on.body);
         let made = made.map(|index| &self.bodies.as_made(index).borders);
-        let has_edges = made.is_some_and(|borders| blends::sharp_edges(borders).next().is_some());
         let around = made
             .zip(face)
             .map_or(0, |(borders, face)| blends::around(borders, face).count());
@@ -1905,7 +1929,6 @@ impl Session {
             let mut blends = mesh.blends.iter();
             blends.find(|blended| blended.faces.contains(&face))
         });
-        let material = self.material_subject().and_then(|subject| subject.material);
         let near = self.bodies.index_of(on.body);
         let near = near.map(|index| self.point_at(click.cursor, index));
         let spot = Spot {
@@ -1914,12 +1937,105 @@ impl Session {
             is_end,
             corner,
             edge: edge.map(|(_, edge)| edge),
-            has_edges,
             around,
             blended: blended.map(|blended| (blended.blending.blend, blended.run.len())),
-            material: material.map_or("Mixed", Material::name),
+            ..self.spot_beside(on.body)
         };
         self.menu.open(ctx, at, spot);
+    }
+
+    /// Selects something that was right-clicked, unless it is already among what is selected.
+    fn select_for_menu(&mut self, on: Selected) {
+        let selected = self.selection.all();
+        let is_selected =
+            |selected: &Selected| selected.part == Part::Whole && selected.body == on.body;
+        if !selected.iter().any(is_selected) {
+            // Going on to another object is no reason to lose what was done to this one.
+            self.keep_blend();
+            self.selection.select(on);
+        }
+    }
+
+    /// Does what was asked for on the list of objects.
+    fn see_to_object(&mut self, ctx: &egui::Context, body: BodyId, ask: Ask) {
+        self.tools.shape = None;
+        let part = Part::Whole;
+        let whole = Selected { body, part };
+        match ask {
+            Ask::Select if self.selection.body() == Some(body) => {}
+            Ask::Select => {
+                self.keep_edit();
+                self.selection.select(whole);
+            }
+            Ask::Toggle => {
+                self.keep_edit();
+                self.selection.toggle(body);
+            }
+            Ask::OpenMenu(at) => {
+                self.select_for_menu(whole);
+                self.menu.open(ctx, at, self.spot_beside(body));
+            }
+            Ask::ChooseMaterial(at) => {
+                self.keep_edit();
+                self.select_for_menu(whole);
+                let space = self.space_of_selected(ctx.pixels_per_point());
+                self.materials.open(ctx, at, space);
+            }
+            Ask::Change(change) => self.change_from_list(body, change),
+            Ask::ChangePart(part, change) => self.change_part(body, part, change),
+        }
+        self.window.request_redraw();
+    }
+
+    /// What the menu is about if it is opened away from the body itself.
+    fn spot_beside(&self, body: BodyId) -> Spot {
+        let made = self.bodies.index_of(body);
+        let made = made.map(|index| &self.bodies.as_made(index).borders);
+        let material = self.material_subject().and_then(|subject| subject.material);
+        Spot {
+            has_edges: made.is_some_and(|borders| blends::sharp_edges(borders).next().is_some()),
+            material: material.map_or("Mixed", Material::name),
+            ..Spot::default()
+        }
+    }
+
+    /// Gets a body ready for a change that was typed on the list of objects.
+    fn prepare_for_list(&mut self, body: BodyId) {
+        self.keep_edit();
+        if self.selection.body() != Some(body) {
+            // Why it is not possible is only said of a whole one.
+            self.selection.select_body(body);
+        }
+    }
+
+    /// Gives a part of a merged body the new size that was typed on the list of objects.
+    fn change_part(&mut self, whole: BodyId, part: PartId, change: Change) {
+        self.prepare_for_list(whole);
+        let objection = match change {
+            Change::Resize { length, .. } => length_objection(length, self.workspace.unit),
+            _ => None,
+        };
+        if let Some(reason) = objection {
+            self.mover.refuse(whole, &reason);
+            return;
+        }
+        self.mover.forget_failure();
+        let edit = Box::new(change.command(part.body));
+        self.kernel
+            .send(KernelCommand::ChangePart { whole, part, edit });
+    }
+
+    /// Makes a change that was typed on the list of objects.
+    fn change_from_list(&mut self, body: BodyId, change: Change) {
+        self.prepare_for_list(body);
+        let unit = self.workspace.unit;
+        let command = self
+            .sizes(body)
+            .and_then(|sizes| self.mover.ask(body, change, &sizes, unit));
+        if let Some(command) = command {
+            self.kernel.send(command);
+            show_as_it_will_be(&mut self.bodies, &self.mover, &self.gpu.device, body);
+        }
     }
 
     /// The corner of a body that the pointer is on.
@@ -2334,6 +2450,18 @@ impl Session {
         selected.filter_map(place).collect()
     }
 
+    /// The edges of a part of the merged body that is selected, unless something is being done to
+    /// that, which they would not go along with.
+    fn outline_of(&self, part: PartId) -> Option<&[[DVec3; 2]]> {
+        if self.selection.edited().is_some() {
+            return None;
+        }
+        let body = self.selection.get()?.body;
+        let merged = self.past.merged.get(&body)?;
+        let part = merged.parts.iter().find(|own| own.id == part)?;
+        Some(&part.outline)
+    }
+
     /// Lights up the edges that are selected, about to be, or of a shape not yet in place, and those
     /// of a body pointed at in the history.
     fn light_edges(
@@ -2494,6 +2622,18 @@ fn squares_shown(
 
 fn sizes_of(bodies: &Bodies<GpuMesh>, index: usize) -> Sizes {
     Sizes::of(&bodies.meshes()[index], &bodies.contacts()[index])
+}
+
+/// What the list of objects says of a body.
+fn details_of(bodies: &Bodies<GpuMesh>, body: BodyId) -> Option<Details> {
+    let index = bodies.index_of(body)?;
+    let (mesh, sizes) = (bodies.as_made(index), sizes_of(bodies, index));
+    let color = mesh.vertices.first()?.color;
+    Some(Details {
+        sizes: sizes.listed(),
+        material: Coat::on(mesh, &sizes.own).map(|coat| coat.material),
+        color: object_list::to_shown(color),
+    })
 }
 
 /// Where any of these bodies meet each other.

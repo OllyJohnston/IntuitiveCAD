@@ -355,6 +355,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }
+        | KernelCommand::ChangePart { .. }
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }
@@ -390,7 +391,7 @@ fn distances(by: DVec3, unit: LengthUnit) -> String {
     moved.collect::<Vec<_>>().join(", ")
 }
 
-fn capitalised(words: &str) -> String {
+pub(super) fn capitalised(words: &str) -> String {
     let mut letters = words.chars();
     let first = letters.next().into_iter().flat_map(char::to_uppercase);
     first.chain(letters.clone()).collect()

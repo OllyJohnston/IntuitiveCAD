@@ -80,6 +80,7 @@ impl Merger {
             | KernelResult::ProjectOpened { .. }
             | KernelResult::ProjectGone { .. }
             | KernelResult::ProjectSaved { .. }
+            | KernelResult::PartRefused { .. }
             | KernelResult::Spare(_) => {}
         }
     }

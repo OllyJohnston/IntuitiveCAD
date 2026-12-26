@@ -36,6 +36,7 @@ pub enum Tool {
     Undo,
     Redo,
     History,
+    Objects,
     Shape(ShapeKind),
     Plane,
     Lock,

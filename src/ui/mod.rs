@@ -22,6 +22,7 @@ mod mitre_strip;
 pub mod move_arrows;
 pub mod move_strip;
 pub mod notices;
+pub mod object_list;
 mod open_list;
 pub mod painter;
 pub mod point_dots;
@@ -42,7 +43,7 @@ use egui::{Event, Key, Modifiers};
 use glam::DVec2;
 
 /// In points. The toolbar needs most of the width.
-pub const SMALLEST_WINDOW: egui::Vec2 = egui::vec2(760.0, 400.0);
+pub const SMALLEST_WINDOW: egui::Vec2 = egui::vec2(800.0, 400.0);
 /// Between the panels and the sides of the window, in points.
 const MARGIN: f32 = 12.0;
 /// Between one panel and the next.

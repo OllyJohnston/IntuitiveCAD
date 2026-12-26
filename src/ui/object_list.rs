@@ -1,0 +1,887 @@
+//! The list of every object, down the right side, with the sizes of the selected one to type over.
+
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::hash::Hash;
+use std::ops::Range;
+
+use egui::{
+    Align, Align2, Area, Color32, FontId, Frame, Id, Label, Margin, Pos2, Rect, Response, RichText,
+    Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2, WidgetInfo, WidgetText,
+    pos2,
+};
+use glam::Vec3;
+
+use super::history_list::capitalised;
+use super::swatches::Swatches;
+use super::{BACKDROP, MARGIN, PANEL_GAP, length_box, move_strip};
+use crate::kernel::protocol::{BodyId, Merged, PartId, PartOf};
+use crate::units::LengthUnit;
+use crate::viewport::axes::Axis;
+use crate::viewport::changes::{Change, Size};
+use crate::viewport::finish::Material;
+use crate::viewport::sizes::Listed;
+
+const PADDING: i8 = 8;
+/// Without the padding.
+const WIDTH: f32 = 224.0;
+const FULL_WIDTH: f32 = WIDTH + 2.0 * PADDING as f32;
+/// With less room than this below the compass, the list goes beside it.
+const LEAST_HEIGHT: f32 = 220.0;
+const HEADER: Vec2 = Vec2::new(WIDTH, 42.0);
+const ROW_GAP: f32 = 3.0;
+const PICTURE: f32 = 28.0;
+const PART_HEADER: Vec2 = Vec2::new(WIDTH, 38.0);
+const PART_PICTURE: f32 = 20.0;
+const NAME_SIZE: f32 = 13.0;
+const DETAIL_SIZE: f32 = 12.0;
+const SIZE_BOX: Vec2 = Vec2::new(110.0, 22.0);
+
+const BRIGHT: Color32 = Color32::from_rgb(235, 237, 242);
+const FAINT: Color32 = Color32::from_rgb(150, 153, 162);
+const EDGE: Color32 = Color32::from_rgb(70, 74, 86);
+const POINTED_AT: Color32 = Color32::from_rgb(200, 204, 214);
+const POINTED_FILL: Color32 = Color32::from_rgb(40, 43, 51);
+const CHOSEN_FILL: Color32 = Color32::from_rgb(38, 52, 92);
+const PART_FILL: Color32 = Color32::from_rgb(27, 36, 64);
+/// The same as what is selected in the view.
+const CHOSEN: Color32 = Color32::from_rgb(255, 170, 70);
+
+pub fn list_id() -> Id {
+    Id::unique("object list")
+}
+
+fn row_id(body: BodyId) -> Id {
+    Id::unique(("object", body))
+}
+
+fn picture_id(body: BodyId) -> Id {
+    Id::unique(("object material", body))
+}
+
+fn part_id(part: PartId) -> Id {
+    Id::unique(("object part", part))
+}
+
+/// What there is to say of an object, besides its name.
+#[derive(Clone, Copy, Debug)]
+pub struct Details {
+    pub sizes: [Option<Listed>; 3],
+    /// What it is made of, if that is all the same.
+    pub material: Option<Material>,
+    /// What it looks like where it is made of nothing in particular.
+    pub color: Color32,
+}
+
+/// The objects there are, and which of them are selected.
+#[derive(Clone, Copy, Debug)]
+pub struct Objects<'a> {
+    /// In the order that they were made.
+    pub bodies: &'a [BodyId],
+    /// What to call them, and those that some of them were merged from.
+    pub names: &'a HashMap<BodyId, String>,
+    pub merged: &'a HashMap<BodyId, Merged>,
+    pub selected: &'a [BodyId],
+}
+
+impl<'a> Objects<'a> {
+    fn name(&self, body: BodyId) -> &'a str {
+        self.names.get(&body).map_or("object", String::as_str)
+    }
+
+    /// The one with its sizes laid open.
+    fn open(&self) -> Option<BodyId> {
+        match self.selected {
+            [body] => Some(*body),
+            _ => None,
+        }
+    }
+}
+
+/// What to do with an object. Places are in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ask {
+    Select,
+    /// Select it along with the others, or let go of only this one.
+    Toggle,
+    OpenMenu(Pos2),
+    ChooseMaterial(Pos2),
+    Change(Change),
+    /// Change only a part of it, as that was before it was merged.
+    ChangePart(PartId, Change),
+}
+
+/// What happened on the list.
+#[derive(Debug)]
+pub struct Shown {
+    /// The space it takes up.
+    pub area: Rect,
+    pub pointed_at: Option<BodyId>,
+    /// The part of a merged object to pick out, which is pointed at or has its sizes laid open.
+    pub part: Option<PartId>,
+    pub asked: Option<(BodyId, Ask)>,
+}
+
+/// Where on the screen the list may go: below the compass, or beside it in a low window, and above
+/// whichever of the bars along the bottom reach that far across.
+pub fn room(screen: Rect, compass: Rect, bars: [Rect; 2]) -> Rect {
+    let above_bars = |across: Range<f32>, top: f32| {
+        let reaching = bars.iter().filter(|bar| bar.right() > across.start);
+        let bottom = reaching.fold(screen.bottom() - MARGIN, |bottom, bar| {
+            bottom.min(bar.top() - PANEL_GAP)
+        });
+        Rect::from_min_max(pos2(across.start, top), pos2(across.end, bottom))
+    };
+    let right = screen.right() - MARGIN;
+    let below = above_bars(right - FULL_WIDTH..right, compass.bottom() + PANEL_GAP);
+    if below.height() >= LEAST_HEIGHT {
+        return below;
+    }
+    let right = compass.left() - PANEL_GAP;
+    above_bars(right - FULL_WIDTH..right, screen.top() + MARGIN)
+}
+
+/// Draws the list in as much of `room` as it needs. Only what is in sight is asked for its
+/// `details`, so that many objects cost no more to show than a few.
+pub fn show(
+    ctx: &egui::Context,
+    objects: Objects<'_>,
+    details: impl Fn(BodyId) -> Option<Details>,
+    swatches: &Swatches,
+    unit: LengthUnit,
+    room: Rect,
+) -> Shown {
+    let (mut pointed_at, mut part, mut asked) = (None, None, None);
+    // Before its size is known, it would be moved over to make room for more than it takes.
+    let area = Area::new(list_id()).constrain(false);
+    let area = area.fixed_pos(room.min).show(ctx, |ui| {
+        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
+        frame.inner_margin(PADDING).show(ui, |ui| {
+            ui.set_width(WIDTH);
+            title(ui, objects.bodies.len());
+            let height = room.bottom() - ui.cursor().top() - f32::from(PADDING);
+            let height = height.max(0.0);
+            // Otherwise it would keep to the height that it had with fewer objects.
+            let list = ScrollArea::vertical().min_scrolled_height(height);
+            list.max_height(height).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = ROW_GAP;
+                let open = objects.open();
+                let is_new = is_newly(ui, open);
+                if is_new {
+                    open_part(ui, None);
+                }
+                for &body in objects.bodies {
+                    let is_open = open == Some(body);
+                    let place = Rect::from_min_size(ui.cursor().min, HEADER);
+                    let details = if is_open || ui.is_rect_visible(place) {
+                        details(body)
+                    } else {
+                        None
+                    };
+                    let Some(details) = details else {
+                        ui.allocate_space(HEADER);
+                        continue;
+                    };
+                    let row = Row {
+                        body,
+                        objects,
+                        merged: objects.merged.get(&body),
+                        details,
+                        unit,
+                        swatches,
+                        is_open,
+                        is_selected: objects.selected.contains(&body),
+                    };
+                    let (space, ask) = row.show(ui, &mut part);
+                    if ui.rect_contains_pointer(space) {
+                        pointed_at = Some(body);
+                    }
+                    asked = asked.or(ask.map(|ask| (body, ask)));
+                    if is_open && is_new {
+                        ui.scroll_to_rect(space, None::<Align>);
+                    }
+                }
+            });
+        });
+    });
+    Shown {
+        area: area.response.rect,
+        pointed_at,
+        part,
+        asked,
+    }
+}
+
+/// The part with its sizes laid open.
+fn opened_part(ui: &Ui) -> Option<PartId> {
+    ui.data(|data| data.get_temp(list_id().with("part")).flatten())
+}
+
+fn open_part(ui: &Ui, part: Option<PartId>) {
+    ui.data_mut(|data| data.insert_temp(list_id().with("part"), part));
+}
+
+fn title(ui: &mut Ui, count: usize) {
+    if count == 0 {
+        ui.label(RichText::new("Objects").strong().size(14.0));
+        let purpose = "Each object you add will be listed here.";
+        ui.label(RichText::new(purpose).color(FAINT));
+        return;
+    }
+    let title = format!("Objects ({count})");
+    ui.label(RichText::new(title).strong().size(14.0));
+}
+
+/// Whether the object laid open is a different one from the last time.
+fn is_newly(ui: &Ui, open: Option<BodyId>) -> bool {
+    let before = ui.data_mut(|data| {
+        let last: &mut Option<BodyId> = data.get_temp_mut_or(list_id(), None);
+        std::mem::replace(last, open)
+    });
+    before != open
+}
+
+struct Row<'a> {
+    body: BodyId,
+    objects: Objects<'a>,
+    /// What it was put together from, if it was.
+    merged: Option<&'a Merged>,
+    details: Details,
+    unit: LengthUnit,
+    swatches: &'a Swatches,
+    is_open: bool,
+    is_selected: bool,
+}
+
+impl Row<'_> {
+    /// Draws it, and returns the space it takes up and what was asked for on it. Takes note of the
+    /// part to pick out, if there is one.
+    fn show(&self, ui: &mut Ui, part: &mut Option<PartId>) -> (Rect, Option<Ask>) {
+        let behind = ui.painter().add(egui::Shape::Noop);
+        let shown = ui.vertical(|ui| {
+            let asked = self.header(ui);
+            if !self.is_open {
+                return asked;
+            }
+            let below = match self.merged {
+                Some(merged) if !merged.is_resized => self.parts(ui, merged, part),
+                merged => {
+                    if merged.is_some() {
+                        self.note(ui, "All of it was resized, so its parts cannot be changed.");
+                    }
+                    size_boxes(ui, self.body, self.details.sizes, self.unit).map(Ask::Change)
+                }
+            };
+            ui.add_space(4.0);
+            asked.or(below)
+        });
+        let space = shown.response.rect;
+        let fill = if self.is_selected {
+            CHOSEN_FILL
+        } else if ui.rect_contains_pointer(space) {
+            POINTED_FILL
+        } else {
+            Color32::TRANSPARENT
+        };
+        let has_focus = ui.memory(|memory| memory.has_focus(row_id(self.body)));
+        let edge = if has_focus {
+            Stroke::new(1.0, POINTED_AT)
+        } else if self.is_selected {
+            Stroke::new(1.0, CHOSEN)
+        } else {
+            Stroke::NONE
+        };
+        let background = egui::epaint::RectShape::new(space, 4.0, fill, edge, StrokeKind::Inside);
+        ui.painter().set(behind, background);
+        (space, shown.inner)
+    }
+
+    fn header(&self, ui: &mut Ui) -> Option<Ask> {
+        let (_, space) = ui.allocate_space(HEADER);
+        let row = ui.interact(space, row_id(self.body), Sense::click());
+        let name = capitalised(self.objects.name(self.body));
+        row.widget_info(|| {
+            WidgetInfo::selected(Role::ListBoxOption, true, self.is_selected, &name)
+        });
+        let middle = pos2(space.left() + 7.0 + PICTURE / 2.0, space.center().y);
+        let picture = Rect::from_center_size(middle, Vec2::splat(PICTURE));
+        let picture = self.picture(ui, picture);
+        let below = match self.merged {
+            Some(merged) => format!("Merged, {} parts", merged.parts.len()),
+            None if self.is_open => String::new(),
+            None => describe(self.details.sizes, self.unit),
+        };
+        let words = Words {
+            name,
+            below,
+            material: self.details.material,
+        };
+        words.write(ui, space.with_min_x(picture.rect.right() + 8.0));
+        if picture.clicked() {
+            return Some(Ask::ChooseMaterial(space.left_top()));
+        }
+        let at = row.interact_pointer_pos().unwrap_or(space.center());
+        if row.secondary_clicked() || picture.secondary_clicked() {
+            Some(Ask::OpenMenu(at))
+        } else if row.clicked() && ui.input(|input| input.modifiers.command) {
+            Some(Ask::Toggle)
+        } else {
+            row.clicked().then_some(Ask::Select)
+        }
+    }
+
+    /// What it is made of, to click for something else.
+    fn picture(&self, ui: &Ui, space: Rect) -> Response {
+        let picture = ui.interact(space, picture_id(self.body), Sense::click());
+        picture.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Material"));
+        let Details {
+            material, color, ..
+        } = self.details;
+        paint_material(ui, space, material, color, self.swatches);
+        let edge = if picture.hovered() || picture.has_focus() {
+            Stroke::new(2.0, POINTED_AT)
+        } else {
+            Stroke::new(1.0, EDGE)
+        };
+        let painter = ui.painter();
+        painter.rect_stroke(space, 0.0, edge, StrokeKind::Outside);
+        picture.on_hover_text("Choose what it is made of")
+    }
+
+    /// Every part of a merged object, of which one can be open to change its sizes.
+    fn parts(&self, ui: &mut Ui, merged: &Merged, picked: &mut Option<PartId>) -> Option<Ask> {
+        let open = opened_part(ui);
+        let mut asked = None;
+        let mut pointed_at = None;
+        for part in &merged.parts {
+            let is_open = open == Some(part.id);
+            let (space, change) = self.part(ui, part, is_open);
+            if ui.rect_contains_pointer(space) {
+                pointed_at = Some(part.id);
+            }
+            asked = asked.or(change.map(|change| Ask::ChangePart(part.id, change)));
+        }
+        let is_here = |id: &PartId| merged.parts.iter().any(|part| part.id == *id);
+        *picked = pointed_at.or(open.filter(is_here));
+        let overall = describe(self.details.sizes, self.unit);
+        self.note(ui, &format!("Overall {overall}"));
+        asked
+    }
+
+    fn part(&self, ui: &mut Ui, part: &PartOf, is_open: bool) -> (Rect, Option<Change>) {
+        let behind = ui.painter().add(egui::Shape::Noop);
+        let shown = ui.vertical(|ui| {
+            let (_, space) = ui.allocate_space(PART_HEADER);
+            let row = ui.interact(space, part_id(part.id), Sense::click());
+            let name = capitalised(self.objects.name(part.id.body));
+            row.widget_info(|| WidgetInfo::selected(Role::ListBoxOption, true, is_open, &name));
+            let middle = pos2(space.left() + 22.0, space.center().y);
+            let picture = Rect::from_center_size(middle, Vec2::splat(PART_PICTURE));
+            let color = part.color.map_or(EDGE, to_shown);
+            paint_material(ui, picture, part.material, color, self.swatches);
+            let below = if is_open {
+                String::new()
+            } else {
+                describe(part.sizes, self.unit)
+            };
+            let words = Words {
+                name,
+                below,
+                material: part.material,
+            };
+            words.write(ui, space.with_min_x(picture.right() + 8.0));
+            if row.clicked() {
+                open_part(ui, (!is_open).then_some(part.id));
+            }
+            let change = is_open.then(|| size_boxes(ui, part.id, part.sizes, self.unit));
+            if is_open {
+                ui.add_space(4.0);
+            }
+            (row.has_focus(), change.flatten())
+        });
+        let (has_focus, change) = shown.inner;
+        let space = shown.response.rect;
+        let is_pointed_at = ui.rect_contains_pointer(space);
+        let edge = match (has_focus || is_pointed_at, is_open) {
+            (true, _) => Stroke::new(1.0, POINTED_AT),
+            (false, true) => Stroke::new(1.0, CHOSEN),
+            (false, false) => Stroke::NONE,
+        };
+        let inner = space.shrink2(Vec2::new(6.0, 0.0));
+        let background =
+            egui::epaint::RectShape::new(inner, 4.0, PART_FILL, edge, StrokeKind::Inside);
+        ui.painter().set(behind, background);
+        (space, change)
+    }
+
+    /// Something to know about the object, in small letters.
+    fn note(&self, ui: &mut Ui, words: &str) {
+        let margin = Margin {
+            left: 12,
+            ..Margin::ZERO
+        };
+        Frame::new().inner_margin(margin).show(ui, |ui| {
+            let words = RichText::new(words).size(DETAIL_SIZE).color(FAINT);
+            ui.add(Label::new(words).selectable(false).wrap());
+        });
+    }
+}
+
+/// What a row says.
+struct Words {
+    name: String,
+    /// Smaller, below the name, which without it is in the middle.
+    below: String,
+    material: Option<Material>,
+}
+
+impl Words {
+    fn write(self, ui: &Ui, space: Rect) {
+        let space = space.shrink2(Vec2::new(0.0, 5.0));
+        let space = space.with_max_x(space.right() - 10.0);
+        let write = |words: String, size: f32, color: Color32, width: f32| {
+            let words = WidgetText::from(RichText::new(words).color(color));
+            let font = FontId::proportional(size);
+            words.into_galley(ui, Some(TextWrapMode::Truncate), width, font)
+        };
+        let material = self.material.map_or("Mixed", Material::name);
+        let material = write(material.into(), DETAIL_SIZE, FAINT, space.width());
+        let left = space.width() - material.size().x - 8.0;
+        let name = write(self.name, NAME_SIZE, BRIGHT, left.max(0.0));
+        let line = if self.below.is_empty() {
+            space
+        } else {
+            space.with_max_y(space.center().y)
+        };
+        let painter = ui.painter();
+        let at = Align2::RIGHT_CENTER.align_size_within_rect(material.size(), line);
+        painter.galley(at.min, material, FAINT);
+        let at = Align2::LEFT_CENTER.align_size_within_rect(name.size(), line);
+        painter.galley(at.min, name, BRIGHT);
+        if !self.below.is_empty() {
+            let line = space.with_min_y(space.center().y);
+            let below = write(self.below, DETAIL_SIZE, FAINT, space.width());
+            let at = Align2::LEFT_CENTER.align_size_within_rect(below.size(), line);
+            painter.galley(at.min, below, FAINT);
+        }
+    }
+}
+
+/// A picture of a material, or the `color` of something made of nothing in particular.
+fn paint_material(
+    ui: &Ui,
+    space: Rect,
+    material: Option<Material>,
+    color: Color32,
+    swatches: &Swatches,
+) {
+    let made_of = material.filter(|material| *material != Material::Plain);
+    if let Some(texture) = made_of.and_then(|material| swatches.of(material)) {
+        let all = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+        ui.painter().image(texture, space, all, Color32::WHITE);
+    } else if material.is_some() {
+        ui.painter().rect_filled(space, 0.0, color);
+    }
+}
+
+/// A colour in linear light, as the screen has it.
+pub fn to_shown(color: Vec3) -> Color32 {
+    let [r, g, b] = color.to_array();
+    egui::Rgba::from_rgb(r, g, b).into()
+}
+
+/// A box for each size of something, and what was typed in one.
+fn size_boxes(
+    ui: &mut Ui,
+    of: impl Hash + Debug,
+    sizes: [Option<Listed>; 3],
+    unit: LengthUnit,
+) -> Option<Change> {
+    // Another object must not go on with what is being typed for this one.
+    let sizes = ui.push_id(of, |ui| {
+        length_box::outline_boxes(ui);
+        ui.spacing_mut().interact_size = SIZE_BOX;
+        let mut change = None;
+        for (axis, listed) in Axis::ALL.into_iter().zip(sizes) {
+            let Some(listed) = listed else {
+                continue;
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                ui.add_space(13.0 + PICTURE);
+                let name = move_strip::name_of(ui, listed.size.name(axis), axis);
+                ui.add_space(6.0);
+                let (_, entered) = move_strip::size_box(ui, name.id, (axis, listed), unit, false);
+                change = change.or(entered);
+            });
+        }
+        change
+    });
+    sizes.inner
+}
+
+/// All the sizes on one line.
+fn describe(sizes: [Option<Listed>; 3], unit: LengthUnit) -> String {
+    let sizes = sizes.into_iter().flatten().map(|listed| {
+        let figure = unit.figure(listed.length);
+        match listed.size {
+            Size::Diameter(_) => format!("Ø {figure}"),
+            _ => figure,
+        }
+    });
+    let sizes: Vec<_> = sizes.collect();
+    format!("{} {}", sizes.join(" × "), unit.symbol())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use egui::{Event, Key, Modifiers, PointerButton, vec2};
+
+    use super::*;
+    use crate::kernel::protocol::StepId;
+    use crate::ui::strip;
+    use crate::ui::test_support::{Screen, button};
+    use crate::viewport::changes::End;
+
+    const UNIT: LengthUnit = LengthUnit::Millimetre;
+    const ROOM: Rect = Rect::from_min_max(pos2(100.0, 12.0), pos2(340.0, 400.0));
+    const BOX: BodyId = BodyId(1);
+    const ROD: BodyId = BodyId(2);
+    /// Merged into another.
+    const OTHER: BodyId = BodyId(9);
+
+    fn details(body: BodyId) -> Option<Details> {
+        let listed = |size, length| Listed {
+            size,
+            length,
+            can_change: true,
+        };
+        let along = |axis, length| Some(listed(Size::Along(axis, End::Max), length));
+        let sizes = if body == ROD {
+            let across = Some(listed(Size::Diameter(Axis::Z), 25.0));
+            [across, None, along(Axis::Z, 40.0)]
+        } else {
+            let mut sizes = [(Axis::X, 60.0), (Axis::Y, 45.0), (Axis::Z, 30.5)]
+                .map(|(axis, length)| along(axis, length));
+            sizes[2].as_mut().expect("a height").can_change = false;
+            sizes
+        };
+        Some(Details {
+            sizes,
+            material: (body == ROD).then_some(Material::Oak),
+            color: Color32::GRAY,
+        })
+    }
+
+    struct Rig {
+        screen: Screen,
+        bodies: Vec<BodyId>,
+        names: HashMap<BodyId, String>,
+        merged: HashMap<BodyId, Merged>,
+        part: Option<PartId>,
+        selected: Vec<BodyId>,
+        asked: Vec<(BodyId, Ask)>,
+        pointed_at: Option<BodyId>,
+        looked_up: RefCell<Vec<BodyId>>,
+        /// Whether to show one above the toolbar at the same time.
+        has_strip: bool,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self::with_named(vec![(BOX, "box 1".into()), (ROD, "cylinder 1".into())])
+        }
+
+        fn with_named(named: Vec<(BodyId, String)>) -> Self {
+            let mut rig = Self {
+                screen: Screen::new(vec2(640.0, 480.0)),
+                bodies: named.iter().map(|(body, _)| *body).collect(),
+                names: named.into_iter().collect(),
+                merged: HashMap::new(),
+                part: None,
+                selected: Vec::new(),
+                asked: Vec::new(),
+                pointed_at: None,
+                looked_up: RefCell::default(),
+                has_strip: false,
+            };
+            rig.settle();
+            rig
+        }
+
+        fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
+            let objects = Objects {
+                bodies: &self.bodies,
+                names: &self.names,
+                merged: &self.merged,
+                selected: &self.selected,
+            };
+            act(&mut self.screen, &mut |ctx| {
+                self.looked_up.borrow_mut().clear();
+                if self.has_strip {
+                    let toolbar = Rect::from_min_size(pos2(400.0, 440.0), vec2(200.0, 40.0));
+                    strip::show(ctx, Id::unique("a strip"), toolbar, None, |ui, numbers| {
+                        let (number, _) = length_box::finished(ui, 7.0, 100.0, UNIT);
+                        numbers.push(&number);
+                    });
+                }
+                let look_up = |body| {
+                    self.looked_up.borrow_mut().push(body);
+                    details(body)
+                };
+                let shown = show(ctx, objects, look_up, &Swatches::default(), UNIT, ROOM);
+                assert!(ROOM.expand(0.5).contains_rect(shown.area), "{shown:?}");
+                self.pointed_at = shown.pointed_at;
+                self.part = shown.part;
+                self.asked.extend(shown.asked);
+            });
+        }
+
+        fn settle(&mut self) {
+            self.with(|screen, ui| screen.settle(ui));
+        }
+
+        fn select(&mut self, body: BodyId) {
+            self.selected = vec![body];
+            self.settle();
+        }
+
+        fn click(&mut self, words: &str) {
+            self.with(|screen, ui| screen.click(words, 0, ui));
+        }
+
+        fn type_and_press(&mut self, text: &str, key: Key) {
+            self.with(|screen, ui| {
+                screen.type_in(text, ui);
+                screen.press(key, ui);
+                screen.settle(ui);
+            });
+        }
+    }
+
+    fn resized(size: Size, called: Axis, length: f64) -> Ask {
+        Ask::Change(Change::Resize {
+            size,
+            called,
+            length,
+        })
+    }
+
+    #[test]
+    fn each_object_has_its_name_sizes_and_material() {
+        let rig = Rig::new();
+        for words in [
+            "Objects (2)",
+            "Box 1",
+            "60 × 45 × 30.5 mm",
+            "Mixed",
+            "Cylinder 1",
+            "Ø 25 × 40 mm",
+            "Oak",
+        ] {
+            assert!(rig.screen.shows(words), "{words}: {:?}", rig.screen.words);
+        }
+        let empty = Rig::with_named(Vec::new());
+        assert!(
+            empty
+                .screen
+                .shows("Each object you add will be listed here.")
+        );
+    }
+
+    #[test]
+    fn a_click_selects_and_a_right_click_opens_the_menu() {
+        let mut rig = Rig::new();
+        rig.click("Cylinder 1");
+        assert_eq!(rig.pointed_at, Some(ROD), "to light it up in the view");
+        let mut hold = |modifiers| {
+            let held = vec![Event::ModifiersChanged(modifiers)];
+            rig.with(|screen, ui| screen.frame(held, ui));
+            rig.click("Box 1");
+        };
+        hold(Modifiers::COMMAND);
+        hold(Modifiers::NONE);
+        let picture = rig.screen.widget(picture_id(ROD)).center();
+        rig.with(|screen, ui| screen.click_at(picture, ui));
+        let clicked = [(ROD, Ask::Select), (BOX, Ask::Toggle), (BOX, Ask::Select)];
+        assert_eq!(rig.asked[..3], clicked);
+        assert!(matches!(rig.asked[3..], [(ROD, Ask::ChooseMaterial(_))]));
+
+        rig.asked.clear();
+        let at = rig.screen.find("Box 1", 0);
+        rig.with(|screen, ui| {
+            for pressed in [true, false] {
+                let mut event = button(at, pressed);
+                if let Event::PointerButton { button, .. } = &mut event {
+                    *button = PointerButton::Secondary;
+                }
+                screen.frame(vec![Event::PointerMoved(at), event], ui);
+            }
+        });
+        assert_eq!(rig.asked, [(BOX, Ask::OpenMenu(at))]);
+    }
+
+    #[test]
+    fn only_the_selected_object_has_boxes_which_take_a_new_size_once() {
+        let mut rig = Rig::new();
+        assert!(!rig.screen.shows("60"));
+        rig.select(BOX);
+        assert!(rig.screen.shows("Width") && !rig.screen.shows("60 × 45 × 30.5 mm"));
+        assert!(rig.screen.shows("Ø 25 × 40 mm"), "the other stays closed");
+        rig.click("60");
+        rig.type_and_press("80", Key::Tab);
+        rig.type_and_press("20", Key::Enter);
+        let along = |axis| Size::Along(axis, End::Max);
+        let expected = [
+            (BOX, resized(along(Axis::X), Axis::X, 80.0)),
+            (BOX, resized(along(Axis::Y), Axis::Y, 20.0)),
+        ];
+        assert_eq!(rig.asked, expected);
+
+        rig.asked.clear();
+        rig.click("45");
+        rig.type_and_press("70", Key::Escape);
+        rig.click("30.5");
+        rig.type_and_press("70", Key::Enter);
+        assert_eq!(rig.asked, [], "left alone, and not possible");
+        // With several there is no telling which one is meant.
+        rig.selected = vec![BOX, ROD];
+        rig.settle();
+        assert!(!rig.screen.shows("Width"));
+    }
+
+    #[test]
+    fn tab_stays_on_the_list_while_a_strip_has_numbers_too() {
+        let mut rig = Rig::new();
+        rig.selected = vec![BOX];
+        rig.has_strip = true;
+        rig.settle();
+        rig.click("60");
+        rig.type_and_press("80", Key::Tab);
+        rig.type_and_press("20", Key::Enter);
+        let changed = rig.asked.iter().map(|(_, ask)| match ask {
+            Ask::Change(Change::Resize { called, length, .. }) => (*called, *length),
+            other => panic!("{other:?}"),
+        });
+        let changed: Vec<_> = changed.collect();
+        assert_eq!(changed, [(Axis::X, 80.0), (Axis::Y, 20.0)]);
+    }
+
+    /// The box, which was merged from itself and a taller one, by the number of each.
+    fn merged(is_resized: bool) -> Merged {
+        let part = |body, height: f64| {
+            let along = |axis, length| {
+                Some(Listed {
+                    size: Size::Along(axis, End::Max),
+                    length,
+                    can_change: true,
+                })
+            };
+            PartOf {
+                id: PartId {
+                    merge: StepId(2),
+                    body,
+                },
+                sizes: [
+                    along(Axis::X, 20.0),
+                    along(Axis::Y, 80.0),
+                    along(Axis::Z, height),
+                ],
+                material: Some(Material::Pine),
+                color: None,
+                outline: Vec::new(),
+            }
+        };
+        Merged {
+            parts: vec![part(BOX, 25.0), part(OTHER, 41.0)],
+            is_resized,
+        }
+    }
+
+    #[test]
+    fn a_merged_object_lists_its_parts_to_change_one_of_them() {
+        let mut rig = Rig::new();
+        rig.names.insert(OTHER, "box 2".into());
+        rig.merged.insert(BOX, merged(false));
+        rig.settle();
+        assert!(rig.screen.shows("Merged, 2 parts"));
+        assert!(
+            !rig.screen.shows("60 × 45 × 30.5 mm"),
+            "none of it is that big"
+        );
+        rig.select(BOX);
+        assert!(rig.screen.shows("20 × 80 × 25 mm") && rig.screen.shows("20 × 80 × 41 mm"));
+        assert!(rig.screen.shows("Overall 60 × 45 × 30.5 mm"));
+        assert!(!rig.screen.shows("Height"), "none is open yet");
+        assert_eq!(rig.part, None);
+        rig.click("Box 2");
+        rig.click("41");
+        rig.type_and_press("50", Key::Enter);
+        let part = PartId {
+            merge: StepId(2),
+            body: OTHER,
+        };
+        let Ask::Change(change) = resized(Size::Along(Axis::Z, End::Max), Axis::Z, 50.0) else {
+            unreachable!("it is a change");
+        };
+        assert_eq!(rig.asked, [(BOX, Ask::ChangePart(part, change))]);
+        assert_eq!(rig.part, Some(part), "to pick it out in the view");
+        // It is for another object now.
+        rig.with(|screen, ui| screen.frame(vec![Event::PointerGone], ui));
+        rig.select(ROD);
+        rig.select(BOX);
+        assert_eq!(rig.part, None);
+    }
+
+    #[test]
+    fn a_merged_object_that_was_resized_has_only_sizes_of_its_own() {
+        let mut rig = Rig::new();
+        rig.merged.insert(BOX, merged(true));
+        rig.select(BOX);
+        assert!(
+            rig.screen
+                .shows("All of it was resized, so its parts cannot be changed.")
+        );
+        assert!(rig.screen.shows("Width") && !rig.screen.shows("20 × 80 × 25 mm"));
+        rig.click("60");
+        rig.type_and_press("80", Key::Enter);
+        assert!(matches!(rig.asked[..], [(BOX, Ask::Change(_))]));
+    }
+
+    #[test]
+    fn a_long_list_looks_up_only_what_is_in_sight_and_goes_to_what_is_selected() {
+        let named = (0..500).map(|body| (BodyId(body), format!("box {body}")));
+        let mut rig = Rig::with_named(named.collect());
+        assert!(rig.looked_up.borrow().len() < 12);
+        rig.select(BodyId(400));
+        rig.with(|screen, ui| {
+            for _ in 0..60 {
+                screen.frame(vec![], ui);
+            }
+        });
+        let height = rig.screen.space_of("Height", 0);
+        assert!(ROOM.contains_rect(height), "{height:?}");
+        assert!(rig.looked_up.borrow().len() < 12);
+    }
+
+    #[test]
+    fn it_goes_below_the_compass_or_beside_it_in_a_low_window() {
+        let compass = |screen: Rect| {
+            let corner = pos2(screen.right() - MARGIN, 290.0);
+            Rect::from_min_max(corner - vec2(196.0, 240.0), corner)
+        };
+        for size in [vec2(1280.0, 800.0), crate::ui::SMALLEST_WINDOW] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let middle = pos2(size.x / 2.0, size.y - 24.0);
+            let toolbar = Rect::from_center_size(middle, vec2(740.0, 48.0));
+            let strip = toolbar.translate(vec2(0.0, -52.0));
+            let room = room(screen, compass(screen), [toolbar, strip]);
+            assert!(screen.contains_rect(room) && room.height() >= 200.0);
+            for other in [toolbar, strip, compass(screen)] {
+                assert!(!room.intersects(other), "{room:?} {other:?}");
+            }
+        }
+    }
+}

@@ -164,6 +164,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         | KernelCommand::Undo
         | KernelCommand::Redo
         | KernelCommand::SwitchStep { .. }
+        | KernelCommand::ChangePart { .. }
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::ExportStep { .. }

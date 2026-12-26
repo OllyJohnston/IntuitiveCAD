@@ -1,6 +1,7 @@
 //! Every edit in the order it was made, and which of them are in effect.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -68,17 +69,25 @@ impl Timeline {
 
     /// Adds an edit, after which nothing that had been undone can be redone.
     pub fn add(&mut self, command: KernelCommand) -> StepId {
+        self.insert(command, None)
+    }
+
+    /// Adds an edit just ahead of another one, as if it had been made then, or else at the end.
+    pub fn insert(&mut self, command: KernelCommand, ahead_of: Option<StepId>) -> StepId {
         self.turns.truncate(self.here);
         self.steps.retain(|step| !step.is_undone);
         let id = StepId(self.next);
         self.next += 1;
-        self.steps.push(Step {
+        let mut ids = self.steps.iter().map(|step| Some(step.id));
+        let place = ids.position(|step| step == ahead_of);
+        let step = Step {
             id,
             command,
             is_on: true,
             is_undone: false,
             trouble: None,
-        });
+        };
+        self.steps.insert(place.unwrap_or(self.steps.len()), step);
         self.take(Turn::Edit(id));
         id
     }
@@ -148,6 +157,11 @@ impl Timeline {
         steps.filter(|step| step.is_on && !step.is_undone)
     }
 
+    /// Those of them that could be.
+    pub fn in_effect(&self) -> impl Iterator<Item = &Step> {
+        self.wanted().filter(|step| step.trouble.is_none())
+    }
+
     pub fn has(&self, step: StepId) -> bool {
         self.steps.iter().any(|own| own.id == step)
     }
@@ -180,6 +194,7 @@ impl Timeline {
             undo: self.last_turn(),
             redo: self.next_turn(),
             names,
+            merged: Arc::default(),
         }
     }
 

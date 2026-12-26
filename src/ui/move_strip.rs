@@ -196,41 +196,53 @@ fn sizes(
     ui.label("Size");
     let mut change = None;
     for (axis, listed) in Axis::ALL.into_iter().zip(sizes) {
-        let Some(Listed {
-            size,
-            length,
-            can_change,
-        }) = listed
-        else {
+        let Some(listed) = listed else {
             // Nothing under this axis, but the next ones stay in line.
             name_of(ui, "", axis);
             ui.label("");
             continue;
         };
-        let name = name_of(ui, size.name(axis), axis);
-        let number = ui.add_enabled_ui(can_change, |ui| {
-            if can_change && takes_typing(ui, enter) {
-                type_in_next(ui);
-            }
-            length_box::finished(ui, length, REACH, unit)
-        });
-        let (number, entered) = number.inner;
-        let number = number.labelled_by(name.id);
-        if can_change {
+        let name = name_of(ui, listed.size.name(axis), axis);
+        let starts = listed.can_change && takes_typing(ui, enter);
+        let (number, entered) = size_box(ui, name.id, (axis, listed), unit, starts);
+        if listed.can_change {
             numbers.push(&number);
-        } else {
-            number.on_disabled_hover_text(
-                "With round parts, only a flat side that goes straight out can be moved. Scale still works.",
-            );
         }
-        let entered = entered.map(|length| Change::Resize {
-            size,
-            called: axis,
-            length,
-        });
         change = change.or(entered);
     }
     change
+}
+
+/// A size to type over, or else with the reason why it cannot be changed, and what was typed. It
+/// goes by the name in the label `name`, and `starts` to be typed in at once.
+pub(super) fn size_box(
+    ui: &mut Ui,
+    name: Id,
+    (called, listed): (Axis, Listed),
+    unit: LengthUnit,
+    starts: bool,
+) -> (Response, Option<Change>) {
+    let Listed {
+        size,
+        length,
+        can_change,
+    } = listed;
+    let number = ui.add_enabled_ui(can_change, |ui| {
+        if starts {
+            type_in_next(ui);
+        }
+        length_box::finished(ui, length, REACH, unit)
+    });
+    let (number, entered) = number.inner;
+    let number = number.labelled_by(name).on_disabled_hover_text(
+        "With round parts, only a flat side that goes straight out can be moved. Scale still works.",
+    );
+    let entered = entered.map(|length| Change::Resize {
+        size,
+        called,
+        length,
+    });
+    (number, entered)
 }
 
 /// Shows how steep the slope of a triangle is, and returns what was typed.
@@ -263,7 +275,7 @@ pub(super) fn type_in_next(ui: &Ui) {
 }
 
 /// The name of a number, in the colour of its axis and up against its box.
-fn name_of(ui: &mut Ui, name: &str, axis: Axis) -> Response {
+pub(super) fn name_of(ui: &mut Ui, name: &str, axis: Axis) -> Response {
     colored_name(ui, name, to_color(axis.color()))
 }
 

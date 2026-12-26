@@ -20,6 +20,7 @@ use crate::viewport::axes::WorkPlane;
 
 const SELECT_KEY: Key = Key::V;
 const HISTORY_KEY: Key = Key::H;
+const OBJECTS_KEY: Key = Key::O;
 const BOX_KEY: Key = Key::B;
 const CYLINDER_KEY: Key = Key::C;
 const LOCK_KEY: Key = Key::L;
@@ -40,6 +41,7 @@ pub struct Tools {
     /// being added.
     pub select: bool,
     pub show_history: bool,
+    pub show_objects: bool,
     /// The shape being added, if one is.
     pub shape: Option<ShapeKind>,
     /// The plane to stay on however the view turns. Without one, the plane follows the view.
@@ -54,6 +56,7 @@ impl Default for Tools {
         Self {
             select: false,
             show_history: false,
+            show_objects: false,
             shape: None,
             locked_plane: None,
             snap: Snap::default(),
@@ -117,6 +120,9 @@ pub fn show(
     let mut wish = file_keys(ctx);
     if is_pressed(ctx, HISTORY_KEY) {
         tools.show_history = !tools.show_history;
+    }
+    if is_pressed(ctx, OBJECTS_KEY) {
+        tools.show_objects = !tools.show_objects;
     }
     if is_pressed(ctx, SELECT_KEY) {
         tools.toggle_select();
@@ -285,6 +291,15 @@ fn history_tools(
     let is_on = tools.show_history;
     if switch(ui, Tool::History, Icon::Clock, is_on, &hint).clicked() {
         tools.show_history = !is_on;
+    }
+    let hint = Hint {
+        name: "Objects",
+        key: Some("O"),
+        purpose: "Lists every object, to select one or type its sizes.",
+    };
+    let is_on = tools.show_objects;
+    if switch(ui, Tool::Objects, Icon::List, is_on, &hint).clicked() {
+        tools.show_objects = !is_on;
     }
     asked
 }
@@ -640,6 +655,18 @@ mod tests {
         assert!(!rig.tools.snap.is_on);
         rig.press(SNAP_KEY);
         assert!(rig.tools.snap.is_on);
+    }
+
+    #[test]
+    fn the_object_list_is_switched_by_its_button_or_its_key() {
+        let mut rig = Rig::new();
+        rig.tap(Tool::Objects);
+        assert!(rig.tools.show_objects);
+        rig.press(OBJECTS_KEY);
+        assert!(!rig.tools.show_objects);
+        let open = key_event(Key::O, true, Modifiers::COMMAND);
+        rig.with(|screen, ui| screen.frame(vec![open], ui));
+        assert!(!rig.tools.show_objects, "that opens a project");
     }
 
     #[test]

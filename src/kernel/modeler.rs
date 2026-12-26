@@ -6,13 +6,15 @@ use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use cadrum::{Solid, Tessellation};
 
+use super::parts::{self, Edit};
 use super::project_file::{self, Copied};
 use super::protocol::{
-    BodyId, Found, KernelCommand, KernelResult, Past, SpareCommand, SpareNews, StepId, Tried,
-    Updated,
+    BodyId, Found, KernelCommand, KernelResult, Merged, PartId, Past, SpareCommand, SpareNews,
+    StepId, Tried, Updated,
 };
 use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
@@ -53,6 +55,7 @@ pub struct Modeler {
     /// Spares working out again whatever a change to the history makes no difference to.
     done: HashMap<StepId, Done>,
     spares: Spares,
+    merged: Arc<HashMap<BodyId, Merged>>,
 }
 
 impl Modeler {
@@ -77,7 +80,22 @@ impl Modeler {
 
     /// Every edit so far, as it stands now.
     pub fn past(&self) -> Past {
-        self.timeline.past()
+        Past {
+            merged: Arc::clone(&self.merged),
+            ..self.timeline.past()
+        }
+    }
+
+    /// Works out anew which bodies were merged, and from what.
+    fn find_merged(&mut self) {
+        let edits = self.timeline.in_effect().filter_map(|step| {
+            Some(Edit {
+                step: step.id,
+                command: &step.command,
+                from: &self.done.get(&step.id)?.from,
+            })
+        });
+        self.merged = Arc::new(parts::merged(edits));
     }
 
     fn try_execute(&mut self, command: KernelCommand) -> Outcome<KernelResult> {
@@ -124,6 +142,9 @@ impl Modeler {
             KernelCommand::Spare(command) => self.see_to_spares(command),
             KernelCommand::Undo => Ok(self.rebuild(Timeline::undo)),
             KernelCommand::Redo => Ok(self.rebuild(Timeline::redo)),
+            KernelCommand::ChangePart { whole, part, edit } => {
+                Ok(self.change_part(whole, part, *edit))
+            }
             KernelCommand::SwitchStep { step, on } => {
                 Ok(self.rebuild(|timeline| timeline.switch(step, on)))
             }
@@ -199,6 +220,7 @@ impl Modeler {
         );
         let made = Ok(made);
         self.done.insert(step, Done { from, made });
+        self.find_merged();
         Ok(result)
     }
 
@@ -208,6 +230,35 @@ impl Modeler {
         let mut timeline = self.timeline.clone();
         change(&mut timeline);
         self.done.retain(|&step, _| timeline.has(step));
+        let (bodies, troubles) = self.carry_out(&timeline);
+        self.take_up(timeline, bodies, troubles)
+    }
+
+    /// Makes an edit of a part of a merged body, unless that would leave any edit no longer possible.
+    fn change_part(&mut self, whole: BodyId, part: PartId, edit: KernelCommand) -> KernelResult {
+        let mut timeline = self.timeline.clone();
+        let step = timeline.insert(edit, Some(part.merge));
+        let (bodies, troubles) = self.carry_out(&timeline);
+        let is_in_effect = |step: &StepId| self.timeline.in_effect().any(|own| own.id == *step);
+        let is_new = |id: &StepId| *id == step || is_in_effect(id);
+        let trouble = {
+            let mut steps = timeline.wanted().map(|step| step.id).filter(is_new);
+            steps.find_map(|step| troubles.get(&step).cloned())
+        };
+        if let Some(trouble) = trouble {
+            // The next one to be tried has the same number.
+            self.done.remove(&step);
+            let reason = in_words(trouble);
+            return KernelResult::PartRefused {
+                body: whole,
+                reason,
+            };
+        }
+        self.take_up(timeline, bodies, troubles)
+    }
+
+    /// Works out what all the edits come to, and which of them are not possible.
+    fn carry_out(&mut self, timeline: &Timeline) -> (Bodies, HashMap<StepId, Trouble>) {
         let mut bodies = Bodies::new();
         let mut troubles = HashMap::new();
         for step in timeline.wanted() {
@@ -218,8 +269,18 @@ impl Modeler {
                 }
             }
         }
+        (bodies, troubles)
+    }
+
+    fn take_up(
+        &mut self,
+        mut timeline: Timeline,
+        bodies: Bodies,
+        troubles: HashMap<StepId, Trouble>,
+    ) -> KernelResult {
         timeline.note(troubles);
         self.timeline = timeline;
+        self.find_merged();
         let before = mem::replace(&mut self.bodies, bodies);
         changes(&before, &self.bodies)
     }
@@ -334,8 +395,9 @@ mod tests {
     use crate::viewport::frame::OwnBox;
     use crate::viewport::landmarks::{Kind, landmarks};
     use crate::viewport::mesh::Mesh;
+    use crate::viewport::mesh::bounds_of;
     use crate::viewport::rotation::Rotation;
-    use crate::viewport::sizes::position_of;
+    use crate::viewport::sizes::{Listed, position_of};
     use crate::viewport::timber::{Mitre, Timber};
     use crate::viewport::wedge::Slope;
 
@@ -463,6 +525,109 @@ mod tests {
         assert_eq!(modeler.bodies.len(), 1);
         rebuilt(switch(&mut modeler, 3, false));
         assert_eq!(model(&modeler), before);
+    }
+
+    /// What to ask to give the only merged body's part a new size along one of its axes.
+    fn resize_part(modeler: &Modeler, part: usize, axis: Axis, length: f64) -> KernelCommand {
+        let part = modeler.merged[&BLOCK].parts[part].id;
+        let size = Size::Along(axis, End::Max);
+        let edit = KernelCommand::ResizeBody {
+            body: part.body,
+            size,
+            called: axis,
+            length,
+        };
+        KernelCommand::ChangePart {
+            whole: BLOCK,
+            part,
+            edit: Box::new(edit),
+        }
+    }
+
+    fn sizes_of_parts(modeler: &Modeler) -> Vec<[f64; 3]> {
+        let parts = modeler.merged[&BLOCK].parts.iter();
+        let length = |size: Option<Listed>| size.map_or(0.0, |size| size.length);
+        parts.map(|part| part.sizes.map(length)).collect()
+    }
+
+    #[test]
+    fn a_part_can_be_changed_after_merging_and_the_rest_follows() {
+        let mut modeler = row_of_blocks();
+        updated(modeler.execute(merge(&[NEXT, LAST])));
+        updated(modeler.execute(slide(DVec3::Y * 5.0)));
+        let before = model(&modeler);
+        let taller = resize_part(&modeler, 1, Axis::Z, 50.0);
+        assert_eq!(rebuilt(modeler.execute(taller)), (vec![BLOCK], vec![]));
+        let expected = [[20.0; 3], [20.0, 20.0, 50.0], [20.0; 3]];
+        assert_eq!(sizes_of_parts(&modeler), expected);
+        let bounds = modeler.bodies[&BLOCK].contact.bounds;
+        assert!(bounds[0].abs_diff_eq(DVec3::Y * 5.0, 1e-9), "{bounds:?}");
+        assert!(bounds[1].abs_diff_eq(DVec3::new(60.0, 25.0, 50.0), 1e-9));
+        let rows = modeler.past().rows;
+        let names: Vec<_> = rows.iter().map(|row| row.command.name()).collect();
+        assert_eq!(names[3..], ["ResizeBody", "BooleanOp", "MoveBody"]);
+        modeler.execute(KernelCommand::Undo);
+        assert_eq!(model(&modeler), before);
+        modeler.execute(KernelCommand::Redo);
+        assert_eq!(sizes_of_parts(&modeler), expected);
+
+        // From a file it all comes back the same.
+        let kept = serde_json::to_string(&modeler.timeline).expect("plain data");
+        let kept: Timeline = serde_json::from_str(&kept).expect("a history");
+        let after = model(&modeler);
+        let kept = kept.revived().expect("a sound one");
+        modeler.replace(None, true, Workspace::default(), kept);
+        assert_eq!(model(&modeler), after);
+        assert_eq!(sizes_of_parts(&modeler), expected);
+    }
+
+    #[test]
+    fn a_part_that_would_no_longer_fit_is_left_alone_and_another_size_can_be_tried() {
+        let mut modeler = row_of_blocks();
+        updated(modeler.execute(merge(&[NEXT, LAST])));
+        let before = (model(&modeler), modeler.past());
+        // The last block would be left behind.
+        for length in [10.0, 15.0] {
+            let shorter = resize_part(&modeler, 1, Axis::X, length);
+            let result = modeler.execute(shorter);
+            let is_refused = matches!(&result, KernelResult::PartRefused { body: BLOCK, .. });
+            assert!(is_refused, "{result:?}");
+            assert_eq!((model(&modeler), modeler.past()), before);
+        }
+        rebuilt(modeler.execute(resize_part(&modeler, 1, Axis::X, 25.0)));
+        assert_eq!(sizes_of_parts(&modeler)[1], [25.0, 20.0, 20.0]);
+    }
+
+    #[test]
+    fn a_merge_of_merged_bodies_has_all_the_simple_parts_where_they_are_now() {
+        let mut modeler = row_of_blocks();
+        updated(modeler.execute(merge(&[NEXT])));
+        let turn = |axis| KernelCommand::RotateBody {
+            body: BLOCK,
+            rotation: Rotation::new(axis, 90.0, None).expect("a turn"),
+        };
+        updated(modeler.execute(slide(DVec3::new(0.0, 0.0, 7.0))));
+        updated(modeler.execute(KernelCommand::SnapToFloor { body: BLOCK }));
+        updated(modeler.execute(merge(&[LAST])));
+        updated(modeler.execute(turn(Axis::Y)));
+        updated(modeler.execute(turn(Axis::Z)));
+        let merged = &modeler.merged[&BLOCK];
+        let parts: Vec<_> = merged.parts.iter().map(|part| part.id.body).collect();
+        assert_eq!(parts, [BLOCK, NEXT, LAST]);
+        let ends = merged.parts.iter().flat_map(|part| &part.outline).flatten();
+        let reach = bounds_of(ends.copied()).expect("edges");
+        let bounds = modeler.bodies[&BLOCK].contact.bounds;
+        for (reach, bound) in reach.into_iter().zip(bounds) {
+            assert!(reach.abs_diff_eq(bound, 1e-4), "{reach} {bound}");
+        }
+
+        let scale = KernelCommand::ScaleBody {
+            body: BLOCK,
+            factor: 2.0,
+        };
+        assert!(!modeler.merged[&BLOCK].is_resized);
+        updated(modeler.execute(scale));
+        assert!(modeler.merged[&BLOCK].is_resized);
     }
 
     #[test]

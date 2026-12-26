@@ -100,7 +100,7 @@ impl Selection {
     }
 
     /// Takes a body out of those selected if it is one of them, or else adds all of it.
-    fn toggle(&mut self, body: BodyId) {
+    pub fn toggle(&mut self, body: BodyId) {
         let others = self.selected.iter().map(|selected| selected.body);
         let mut bodies: Vec<_> = others.filter(|&other| other != body).collect();
         if bodies.len() == self.selected.len() {

@@ -363,8 +363,19 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
             (least..=most).contains(&factor)
         }
     };
+    (!is_within).then(|| limits_in_words(unit))
+}
+
+fn limits_in_words(unit: LengthUnit) -> String {
+    let (least, most) = SIZE_LIMITS;
     let [least, most] = [least, most].map(|limit| unit.describe(limit));
-    (!is_within).then(|| format!("Sizes can be from {least} to {most}."))
+    format!("Sizes can be from {least} to {most}.")
+}
+
+/// Why nothing can be made this long, unless it can.
+pub fn length_objection(length: f64, unit: LengthUnit) -> Option<String> {
+    let (least, most) = SIZE_LIMITS;
+    (!(least..=most).contains(&length)).then(|| limits_in_words(unit))
 }
 
 #[derive(Debug, Default)]
@@ -589,6 +600,7 @@ impl Mover {
                     self.failure = Some((*body, message.clone()));
                 }
             }
+            KernelResult::PartRefused { body, reason } => self.refuse(*body, reason),
             KernelResult::BodyDeleted { body } => self.forget(*body),
             KernelResult::Rebuilt { updated, removed } => {
                 removed.iter().for_each(|&body| self.forget(body));

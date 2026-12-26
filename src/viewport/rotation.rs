@@ -44,17 +44,35 @@ impl Rotation {
         self.pivot.is_none() && self.axis != Axis::Z && contact.standing == Standing::Touching
     }
 
-    /// The same body after the turn, unless nothing is left of it.
-    pub fn apply(self, mesh: &Mesh, contact: &FloorContact) -> Option<(Mesh, FloorContact)> {
-        let turn = self.matrix();
-        let pivot = mesh.balance_point(contact.bounds) + self.pivot.unwrap_or(DVec3::ZERO);
-        let turned = mesh.turned(turn, pivot);
-        let bounds = turned.exact_bounds()?;
-        let lift = if self.is_kept_on_floor(contact) {
+    /// The point that stays where it is.
+    fn pivot_on(self, mesh: &Mesh, contact: &FloorContact) -> DVec3 {
+        mesh.balance_point(contact.bounds) + self.pivot.unwrap_or(DVec3::ZERO)
+    }
+
+    /// How far up a body goes after the turn, which left it in `bounds`.
+    fn lift(self, before: &FloorContact, bounds: [DVec3; 2]) -> f64 {
+        if self.is_kept_on_floor(before) {
             -bounds[0].z
         } else {
             0.0
-        };
+        }
+    }
+
+    /// How a point of a body goes along with it: first it is turned about the origin, and then
+    /// shifted.
+    pub fn motion(self, mesh: &Mesh, contact: &FloorContact) -> Option<(DMat3, DVec3)> {
+        let (turn, pivot) = (self.matrix(), self.pivot_on(mesh, contact));
+        let bounds = mesh.turned(turn, pivot).exact_bounds()?;
+        let lift = DVec3::Z * self.lift(contact, bounds);
+        Some((turn, pivot - turn * pivot + lift))
+    }
+
+    /// The same body after the turn, unless nothing is left of it.
+    pub fn apply(self, mesh: &Mesh, contact: &FloorContact) -> Option<(Mesh, FloorContact)> {
+        let (turn, pivot) = (self.matrix(), self.pivot_on(mesh, contact));
+        let turned = mesh.turned(turn, pivot);
+        let bounds = turned.exact_bounds()?;
+        let lift = self.lift(contact, bounds);
         let mut settled = turned.settled(bounds, lift);
         if let Some(sharp) = &mesh.sharp {
             let sharp = sharp.mesh.turned(turn, pivot);

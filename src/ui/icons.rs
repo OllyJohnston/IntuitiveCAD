@@ -26,6 +26,8 @@ pub enum Icon {
     Undo,
     Redo,
     Clock,
+    /// Lines of writing, each with a dot in front.
+    List,
     Box,
     Cylinder,
     /// A sheet as it stands, in its own colour.
@@ -56,6 +58,7 @@ impl Icon {
             Self::Undo => pen.turning_arrow(|x| x),
             Self::Redo => pen.turning_arrow(|x| GRID - x),
             Self::Clock => pen.clock(),
+            Self::List => pen.list(),
             Self::Box => pen.cuboid(),
             Self::Cylinder => pen.cylinder(),
             Self::Plane(plane) => pen.plane(plane),
@@ -226,6 +229,13 @@ impl Pen<'_> {
         self.line(&[(12.0, 6.5), (12.0, 12.0), (15.8, 14.2)], LINE_WIDTH);
     }
 
+    fn list(self) {
+        for y in [5.5, 12.0, 18.5] {
+            self.line(&[(3.0, y), (5.4, y)], 2.4);
+            self.line(&[(9.0, y), (21.0, y)], LINE_WIDTH);
+        }
+    }
+
     fn cuboid(self) {
         let [top, middle, bottom] = [2.5, 12.0, 21.5];
         let [left, right] = [3.5, 20.5];
@@ -318,7 +328,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Icon; 18] = [
+    const ALL: [Icon; 19] = [
         Icon::Paper,
         Icon::Folder,
         Icon::Disk,
@@ -326,6 +336,7 @@ mod tests {
         Icon::Undo,
         Icon::Redo,
         Icon::Clock,
+        Icon::List,
         Icon::Box,
         Icon::Cylinder,
         Icon::Plane(WorkPlane::XY),

@@ -96,13 +96,15 @@ fn is_entered(ui: &Ui, numbers: &[&Response]) -> bool {
         && super::went_down(ui.ctx(), Key::Enter, Modifiers::is_none)
 }
 
-/// Makes Tab start with the first number, rather than whichever button comes first in the window.
+/// Makes Tab start with the first number, rather than whichever button comes first in the window,
+/// unless it goes on from a number somewhere else.
 fn enter_with_tab(ui: &Ui, id: Id) {
     let before: Focus = ui.data(|data| data.get_temp(id).unwrap_or_default());
     let is_tab = ui.input(|input| {
         input.key_pressed(Key::Tab) && input.modifiers.matches_exact(Modifiers::NONE)
     });
-    if let Some(first) = before.first.filter(|_| is_tab && !before.is_inside) {
+    let is_inside = before.is_inside || ui.ctx().text_edit_focused();
+    if let Some(first) = before.first.filter(|_| is_tab && !is_inside) {
         ui.memory_mut(|memory| {
             memory.move_focus(FocusDirection::None);
             memory.request_focus(first);
