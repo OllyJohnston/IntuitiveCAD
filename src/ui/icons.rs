@@ -30,6 +30,8 @@ pub enum Icon {
     List,
     /// A board with the cuts to saw it up.
     CutSheet,
+    /// A plank with the cuts to saw it up.
+    CutLength,
     Box,
     Cylinder,
     /// A sheet as it stands, in its own colour.
@@ -62,6 +64,7 @@ impl Icon {
             Self::Clock => pen.clock(),
             Self::List => pen.list(),
             Self::CutSheet => pen.cut_sheet(),
+            Self::CutLength => pen.cut_length(),
             Self::Box => pen.cuboid(),
             Self::Cylinder => pen.cylinder(),
             Self::Plane(plane) => pen.plane(plane),
@@ -239,8 +242,8 @@ impl Pen<'_> {
         }
     }
 
-    fn cut_sheet(self) {
-        let [left, right, top, bottom] = [2.5, 21.5, 5.0, 19.0];
+    /// The edges of something seen from the front.
+    fn outline(self, [left, right, top, bottom]: [f32; 4]) {
         let around = [
             (left, top),
             (right, top),
@@ -249,6 +252,19 @@ impl Pen<'_> {
             (left, top),
         ];
         self.line(&around, LINE_WIDTH);
+    }
+
+    fn cut_length(self) {
+        let [top, bottom] = [8.0, 16.0];
+        self.outline([2.5, 21.5, top, bottom]);
+        for x in [9.5, 16.5] {
+            self.line(&[(x, top), (x, bottom)], THIN_LINE_WIDTH);
+        }
+    }
+
+    fn cut_sheet(self) {
+        let [left, right, top, bottom] = [2.5, 21.5, 5.0, 19.0];
+        self.outline([left, right, top, bottom]);
         self.line(&[(14.0, top), (14.0, bottom)], THIN_LINE_WIDTH);
         self.line(&[(left, 12.0), (14.0, 12.0)], THIN_LINE_WIDTH);
         self.line(&[(14.0, 14.5), (right, 14.5)], THIN_LINE_WIDTH);
@@ -346,7 +362,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Icon; 20] = [
+    const ALL: [Icon; 21] = [
         Icon::Paper,
         Icon::Folder,
         Icon::Disk,
@@ -356,6 +372,7 @@ mod tests {
         Icon::Clock,
         Icon::List,
         Icon::CutSheet,
+        Icon::CutLength,
         Icon::Box,
         Icon::Cylinder,
         Icon::Plane(WorkPlane::XY),

@@ -1,18 +1,26 @@
-//! Works out how to cut pieces from sheets with a saw that only cuts straight across.
+//! Works out how to cut pieces from sheets with a saw that only cuts straight across. A length is
+//! laid out as a narrow sheet.
 //!
 //! Lengths are whole thousandths of a millimetre, so that sums of them are exact.
 
 use std::cmp::Reverse;
+use std::iter;
+
+use serde::{Deserialize, Serialize};
 
 /// How far over the edge of a sheet pieces may reach in all, as shapes are only known that well.
-const SLACK: i64 = 50;
+pub(super) const SLACK: i64 = 50;
+/// Longer than anything can be.
+pub(super) const LONGEST: i64 = 1_000_000_000;
 /// What is left over counts as dust when it is narrower than this.
 const DUST: i64 = 1000;
 /// How many pieces are put in place in all while trying further orders.
 const EFFORT: usize = 40_000;
 const MOST_SHUFFLES: usize = 400;
+/// More, as only this finds the best of several sizes to buy.
+const MOST_SINGLE_SHUFFLES: usize = 2000;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Size {
     /// Along the sheet, as the grain runs.
     pub length: i64,
@@ -32,11 +40,11 @@ impl Size {
         Self::new(self.width, self.length)
     }
 
-    fn fits_in(self, other: Self) -> bool {
+    pub(super) fn fits_in(self, other: Self) -> bool {
         self.length <= other.length && self.width <= other.width
     }
 
-    fn grown(self, by: i64) -> Self {
+    pub(super) fn grown(self, by: i64) -> Self {
         Self::new(self.length + by, self.width + by)
     }
 }
@@ -48,6 +56,14 @@ pub struct Pieces {
     pub count: usize,
     /// Whether they may lie across the sheet as well.
     pub can_turn: bool,
+}
+
+impl Pieces {
+    /// The size as it may lie on a sheet, one way or both.
+    pub fn ways(&self) -> Vec<Size> {
+        let turned = self.can_turn.then_some(self.size.turned());
+        iter::once(self.size).chain(turned).collect()
+    }
 }
 
 /// Sheets of one size.
@@ -67,9 +83,18 @@ pub struct Stock {
 }
 
 impl Stock {
-    /// How many sheets are there without buying any.
-    pub fn count(&self) -> usize {
-        self.piles.iter().filter_map(|pile| pile.count).sum()
+    /// Takes one sheet of a size, from those in stock if it can. Returns whether it is to be bought,
+    /// or nothing if there is none to be had.
+    pub fn take(&mut self, size: Size) -> Option<bool> {
+        let mut piles = self.piles.iter_mut().filter(|pile| pile.size == size);
+        if let Some(count) = piles.find_map(|pile| pile.count.as_mut().filter(|count| **count > 0))
+        {
+            *count -= 1;
+            return Some(false);
+        }
+        let mut piles = self.piles.iter();
+        let is_bought = piles.any(|pile| pile.size == size && pile.count.is_none());
+        is_bought.then_some(true)
     }
 
     fn is_bought(&self, pile: usize) -> bool {
@@ -84,7 +109,7 @@ impl Stock {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Place {
     pub at: Size,
     pub size: Size,
@@ -220,7 +245,7 @@ fn objection(stock: &Stock, own: Pieces) -> Option<Reason> {
     Some(reason.unwrap_or(Reason::NoRoom))
 }
 
-fn objection_to(sheet: Size, own: Pieces) -> Option<Reason> {
+pub(super) fn objection_to(sheet: Size, own: Pieces) -> Option<Reason> {
     let room = sheet.grown(SLACK);
     let turned = own.size.turned();
     if own.size.fits_in(room) || own.can_turn && turned.fits_in(room) {
@@ -280,6 +305,9 @@ enum Opening {
     Smallest,
     /// The same with the largest.
     Largest,
+    /// The same with any, as drawn by dice that start from this. It may take several sizes to come out
+    /// well.
+    Any(u64),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -322,6 +350,13 @@ impl Rules {
     }
 }
 
+/// Pieces of one size to put somewhere, one after the other.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    index: usize,
+    count: usize,
+}
+
 /// Tries the pieces in many orders and ways, and keeps the best.
 fn best_of(stock: &Stock, pieces: &[Pieces], mut order: Vec<usize>) -> (Score, Attempt) {
     let size = |index: &usize| pieces[*index].size;
@@ -333,31 +368,52 @@ fn best_of(stock: &Stock, pieces: &[Pieces], mut order: Vec<usize>) -> (Score, A
         &|index| (size(index).width.into(), size(index).length.into()),
     ];
     let every_rule = Rules::all(stock);
-    let scored = |order: &[usize], rules: Rules| {
-        let attempt = Attempt::new(stock, pieces, order, rules);
+    let scored = |runs: &[Run], rules: Rules| {
+        let attempt = Attempt::new(stock, pieces, runs, rules);
         (attempt.score(stock, pieces), attempt)
     };
-    let mut best = scored(&order, every_rule[0]);
-    let mut consider = |order: &[usize], rules: Rules| {
-        let own = scored(order, rules);
+    let whole_runs = |order: &[usize]| -> Vec<Run> {
+        let runs = order.iter().map(|&index| Run {
+            index,
+            count: pieces[index].count,
+        });
+        runs.collect()
+    };
+    let mut best = scored(&whole_runs(&order), every_rule[0]);
+    let mut consider = |runs: &[Run], rules: Rules| {
+        let own = scored(runs, rules);
         if own.0 > best.0 {
             best = own;
         }
     };
     for sort in sorts {
         order.sort_by_key(|index| (Reverse(sort(index)), *index));
+        let runs = whole_runs(&order);
         for &rules in &every_rule {
-            consider(&order, rules);
+            consider(&runs, rules);
         }
     }
     let count: usize = order.iter().map(|index| pieces[*index].count).sum();
     if order.len() > 1 {
         let mut dice = Dice(0x9E37_79B9_7F4A_7C15);
         for _ in 0..(EFFORT / count).min(MOST_SHUFFLES) {
-            for last in (1..order.len()).rev() {
-                order.swap(last, dice.below(last + 1));
+            dice.shuffle(&mut order);
+            let rules = every_rule[dice.below(every_rule.len())];
+            consider(&whole_runs(&order), rules);
+        }
+        // One by one, as several of a size do not always go best together.
+        let singles = order.iter().flat_map(|&index| {
+            let single = Run { index, count: 1 };
+            iter::repeat_n(single, pieces[index].count)
+        });
+        let mut singles: Vec<_> = singles.collect();
+        for _ in 0..(EFFORT / count).min(MOST_SINGLE_SHUFFLES) {
+            dice.shuffle(&mut singles);
+            let mut rules = every_rule[dice.below(every_rule.len())];
+            if stock.piles.len() > 1 {
+                rules.opening = Opening::Any(dice.0);
             }
-            consider(&order, every_rule[dice.below(every_rule.len())]);
+            consider(&singles, rules);
         }
     }
     best
@@ -377,6 +433,12 @@ impl Dice {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % end as u64) as usize
+    }
+
+    fn shuffle<T>(&mut self, order: &mut [T]) {
+        for last in (1..order.len()).rev() {
+            order.swap(last, self.below(last + 1));
+        }
     }
 }
 
@@ -456,13 +518,13 @@ impl Block {
 }
 
 impl Attempt {
-    fn new(stock: &Stock, pieces: &[Pieces], order: &[usize], rules: Rules) -> Self {
+    fn new(stock: &Stock, pieces: &[Pieces], runs: &[Run], rules: Rules) -> Self {
         let mut own = Self {
             missing: vec![0; pieces.len()],
             ..Self::default()
         };
-        for &index in order {
-            let mut left = pieces[index].count;
+        for &Run { index, count } in runs {
+            let mut left = count;
             while left > 0 {
                 if matches!(rules.opening, Opening::Eager) {
                     own.lay_ready(stock);
@@ -474,7 +536,7 @@ impl Attempt {
                     own.best_place(stock, pieces[index], left, rules)
                 });
                 let Some((free, block)) = found else {
-                    own.missing[index] = left;
+                    own.missing[index] += left;
                     break;
                 };
                 own.put(index, free, block, rules.split);
@@ -511,10 +573,16 @@ impl Attempt {
         let area = |pile: &usize| stock.piles[*pile].size.area();
         let best = |is_bought: bool| {
             let piles = (0..stock.piles.len()).filter(|pile| stock.is_bought(*pile) == is_bought);
-            let piles = piles.filter(fits);
+            let mut piles = piles.filter(fits);
             match opening {
                 Opening::Eager | Opening::Smallest => piles.min_by_key(area),
                 Opening::Largest => piles.max_by_key(area),
+                Opening::Any(start) => {
+                    let count = piles.clone().count();
+                    let mut dice = Dice(start);
+                    let drawn = (0..=self.sheets.len()).map(|_| dice.below(count.max(1)));
+                    piles.nth(drawn.last()?)
+                }
             }
         };
         best(false).or_else(|| best(true))
@@ -547,7 +615,7 @@ impl Attempt {
             let pile = self.sheets[*sheet].pile;
             let first = match rules.opening {
                 Opening::Eager => (stock.is_bought(pile), stock.piles[pile].size.area()),
-                Opening::Smallest | Opening::Largest => (false, 0),
+                Opening::Smallest | Opening::Largest | Opening::Any(_) => (false, 0),
             };
             let ways = [Some(piece), turned].into_iter().flatten();
             ways.filter_map(move |way| {
@@ -675,7 +743,7 @@ impl Attempt {
 }
 
 /// What there really is of a free place once it is cut off.
-fn left_of(sheet: Size, blade: i64, Place { at, size }: Place) -> Option<Place> {
+pub(super) fn left_of(sheet: Size, blade: i64, Place { at, size }: Place) -> Option<Place> {
     let end = |at: i64, size: i64, sheet: i64| (at + size - blade).min(sheet) - at;
     let size = Size::new(
         end(at.length, size.length, sheet.length),
@@ -686,6 +754,7 @@ fn left_of(sheet: Size, blade: i64, Place { at, size }: Place) -> Option<Place> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::placing;
     use super::*;
 
     const fn mm(length: i64, width: i64) -> Size {
@@ -804,6 +873,12 @@ mod tests {
                 assert!(end.fits_in(sheet.size.grown(SLACK)), "{end:?}");
             }
             assert!(can_be_cut(all, stock.blade), "{sheet:?}");
+            // The user may go on from here.
+            let pieces: Vec<_> = sheet.pieces.iter().map(|(_, place)| *place).collect();
+            assert!(placing::can_be_cut(sheet.size, &pieces, stock.blade));
+            let left = placing::left_over(sheet.size, &pieces, stock.blade);
+            let all: Vec<_> = pieces.into_iter().chain(left).collect();
+            assert!(placing::can_be_cut(sheet.size, &all, stock.blade));
         }
         for (index, count, _) in &layout.left_out {
             counts[*index] += count;
@@ -966,6 +1041,41 @@ mod tests {
         assert_eq!(bought(&checked(&stock, &pieces)).len(), 2);
         let layout = checked(&stock, &pieces.map(freed));
         assert_eq!(bought(&layout).len(), 1);
+    }
+
+    /// Lengths of which there are plenty to buy.
+    fn lengths(sizes: &[i64]) -> Stock {
+        let sizes: Vec<_> = sizes.iter().map(|&length| mm(length, 1)).collect();
+        buying(&[], &sizes)
+    }
+
+    #[test]
+    fn lengths_are_bought_in_the_mix_that_takes_the_least() {
+        let bought = |stock: &Stock, pieces: &[(i64, usize)]| {
+            let pieces = pieces
+                .iter()
+                .map(|&(length, count)| grained(length, 1, count));
+            let layout = checked(stock, &pieces.collect::<Vec<_>>());
+            assert_eq!(layout.left_out, []);
+            let bought = bought(&layout).into_iter();
+            bought.map(|size| size.length / 1000).collect::<Vec<_>>()
+        };
+        // Neither the shortest nor the longest that will do each time.
+        let sizes = lengths(&[1800, 2400, 3000]);
+        assert_eq!(
+            bought(&sizes, &[(850, 1), (1150, 2), (300, 2)]),
+            [1800, 2400]
+        );
+        // A frame, with a leg from an offcut.
+        let mut sizes = lengths(&[2400, 3600]);
+        sizes.piles.push(Pile {
+            size: mm(1000, 1),
+            count: Some(1),
+        });
+        assert_eq!(bought(&sizes, &[(1400, 4), (850, 4), (600, 2)]), [3600; 3]);
+        // As many as go on one, blades included.
+        assert_eq!(bought(&lengths(&[2400]), &[(597, 4)]), [2400]);
+        assert_eq!(bought(&lengths(&[2400]), &[(598, 4)]), [2400; 2]);
     }
 
     #[test]

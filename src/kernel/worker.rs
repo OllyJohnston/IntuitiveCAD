@@ -83,8 +83,8 @@ impl Kernel {
     /// Queues a command and returns at once.
     pub fn send(&self, command: KernelCommand) {
         let (name, counts) = (command.name(), !command.is_in_passing());
-        let sent = self.commands.as_ref().map(|queue| queue.send(command));
-        if !matches!(sent, Some(Ok(()))) {
+        let queue = self.commands.as_ref();
+        if queue.is_none_or(|queue| queue.send(command).is_err()) {
             log::error!(command = name; "Kernel is not running");
             return;
         }

@@ -46,7 +46,10 @@ fn whole_round(mesh: &Mesh, [min, max]: [DVec3; 2]) -> Option<&Round> {
 }
 
 /// Which of a body's own axes it is round about, if it is round all over.
-fn round_about(mesh: &Mesh, contact: &FloorContact, own: &OwnBox) -> Option<Axis> {
+pub fn round_about(mesh: &Mesh, contact: &FloorContact, own: &OwnBox) -> Option<Axis> {
+    if let Some(sharp) = &mesh.sharp {
+        return round_about(&sharp.mesh, &sharp.contact, own);
+    }
     let along = whole_round(mesh, contact.bounds)?.axis();
     let is_along =
         |axis: &Axis| along.dot(own.frame.direction(*axis)).abs() > f64::from(STRAIGHT_OUT);

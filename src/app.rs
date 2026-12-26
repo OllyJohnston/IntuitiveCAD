@@ -89,7 +89,7 @@ use crate::viewport::renderer::{GpuMesh, Scene, SceneRenderer, View};
 use crate::viewport::rings::{self, Rings, reach_of};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sheet::{Pointing, Sheet};
-use crate::viewport::sizes::{Sizes, position_of};
+use crate::viewport::sizes::{Sizes, position_of, round_about};
 use crate::viewport::surroundings::{Share, Surroundings, share_on_screen};
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::viewport::timber::{Facing, Timber};
@@ -2756,6 +2756,7 @@ fn cut_parts_of(bodies: &Bodies<GpuMesh>, past: &Past, body: BodyId) -> Vec<CutP
             },
             name: object_list::title_of(&past.names, board.body, board.given.as_ref()),
             size: board.size,
+            round_about: board.round_about,
             made_of: board.made_of,
         });
         return boards.collect();
@@ -2769,6 +2770,7 @@ fn cut_parts_of(bodies: &Bodies<GpuMesh>, past: &Past, body: BodyId) -> Vec<CutP
         at: Whereabouts { body, board: None },
         name: object_list::title_of(&past.names, body, past.names.given.get(&body)),
         size: own.reach[1] - own.reach[0],
+        round_about: round_about(mesh, contact, &own),
         made_of: Coat::on(mesh, &own).map(|coat| (coat.material, coat.along)),
     }]
 }

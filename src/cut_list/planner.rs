@@ -1,13 +1,16 @@
 //! Keeps the cut list up to date, working it out on a thread of its own.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, TryRecvError, bounded};
 
-use super::layout::{self, Layout, Place, Reason, Size, Stock};
+use super::by_hand::{Arrangement, Assigned, Filled, Put};
+use super::layout::{self, Layout, Place, Reason, Sheet, Size, Stock};
 use super::parts::{Group, Part, Whereabouts, grouped};
-use super::stock::{Cuts, Pile};
+use super::placing::nearest_spot;
+use super::stock::{Cuts, Supply};
 use crate::kernel::protocol::BodyId;
 
 /// Which objects to make a cut list for.
@@ -23,19 +26,21 @@ pub enum Scope {
 struct Job {
     group: Group,
     stock: Stock,
+    by_hand: Option<Arrangement>,
 }
 
 impl Job {
-    fn of(group: &Group, cuts: &Cuts) -> Self {
-        let sheets = cuts.sheets_for(group.material, group.thickness);
-        let group = group.clone();
+    /// What the user moved only counts for `Scope::All`, as there are other parts to go by.
+    fn of(group: Group, cuts: &Cuts, scope: Scope) -> Self {
+        let supply = cuts.supply_of(group.kind);
         Self {
-            group: if sheets.keep_grain {
+            stock: supply.to_stock(cuts.blade),
+            group: if supply.keep_grain {
                 group
             } else {
                 group.without_grain()
             },
-            stock: sheets.to_stock(cuts.blade),
+            by_hand: supply.by_hand.filter(|_| scope == Scope::All),
         }
     }
 }
@@ -45,62 +50,264 @@ impl Job {
 pub struct Plan {
     pub group: Group,
     pub stock: Stock,
+    by_hand: Option<Arrangement>,
     pub layout: Layout,
+    /// For each piece of each sheet, which one of its row it is.
+    parts: Vec<Vec<usize>>,
+    /// Those that are where the user put them.
+    pub moved: Vec<Whereabouts>,
 }
 
-/// A part on a sheet.
-#[derive(Clone, Copy, Debug)]
+/// Where a part could be moved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// One that is cut into already, counting from the first.
+    Used(usize),
+    /// Another of some size.
+    Another(Size),
+}
+
+/// Where a part is on a sheet or a length, or one from each of several that are cut alike.
+#[derive(Clone, Debug)]
 pub struct Cut<'a> {
-    pub at: Whereabouts,
-    pub name: &'a str,
+    pub parts: Vec<(Whereabouts, &'a str)>,
     pub place: Place,
+    /// Whether the user put any of them there.
+    pub is_moved: bool,
+}
+
+/// A sheet or a length with what is on it, or several that are cut alike or not at all.
+#[derive(Clone, Debug)]
+pub struct Drawing<'a> {
+    pub sheet: Cow<'a, Sheet>,
+    pub count: usize,
+    pub cuts: Vec<Cut<'a>>,
+    /// To move a part to it, or to the first of several.
+    pub target: Target,
+    /// Whether it is only there to move a part to, beyond those that the user wants drawn.
+    pub is_extra: bool,
+}
+
+impl Drawing<'_> {
+    pub fn is_blank(&self) -> bool {
+        matches!(self.target, Target::Another(_))
+    }
+}
+
+/// How many sheets or lengths of one size are cut into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Needed {
+    pub size: Size,
+    pub from_stock: usize,
+    pub bought: usize,
 }
 
 impl Plan {
-    fn of(Job { group, stock }: Job) -> Self {
-        let layout = layout::lay_out(&stock, &group.pieces());
+    fn of(job: Job) -> Self {
+        let assigned = job.by_hand.as_ref();
+        let assigned = assigned.and_then(|own| own.keep_to(&job.group, &job.stock, true));
+        let assigned = assigned
+            .unwrap_or_else(|| Assigned::in_turn(layout::lay_out(&job.stock, &job.group.pieces())));
+        Self::made(job, assigned)
+    }
+
+    fn made(job: Job, assigned: Assigned) -> Self {
         Self {
-            group,
-            stock,
-            layout,
+            group: job.group,
+            stock: job.stock,
+            by_hand: job.by_hand,
+            layout: assigned.layout,
+            parts: assigned.parts,
+            moved: assigned.moved,
         }
     }
 
-    /// What is on each of the sheets.
-    pub fn cuts(&self) -> Vec<Vec<Cut<'_>>> {
-        let mut parts: Vec<_> = self.group.rows.iter().map(|row| row.parts.iter()).collect();
-        let sheets = self.layout.sheets.iter();
-        let sheets = sheets.map(|sheet| {
-            let cuts = sheet.pieces.iter().filter_map(|&(row, place)| {
-                let (at, name) = parts[row].next()?;
-                let (at, name) = (*at, name.as_str());
-                Some(Cut { at, name, place })
-            });
-            cuts.collect()
-        });
-        sheets.collect()
+    /// The same without taking long, if that is possible: by going by what is `known` already, or
+    /// where the user put everything.
+    fn at_once(job: &Job, known: &[Self]) -> Option<Self> {
+        let assigned = if let Some(by_hand) = &job.by_hand {
+            by_hand.keep_to(&job.group, &job.stock, false)?
+        } else {
+            let pieces = job.group.pieces();
+            let mut known = known.iter().filter(|plan| plan.by_hand.is_none());
+            let same =
+                known.find(|plan| plan.stock == job.stock && plan.group.pieces() == pieces)?;
+            Assigned::in_turn(same.layout.clone())
+        };
+        Some(Self::made(job.clone(), assigned))
     }
 
-    /// Each size to buy, and how many of it.
-    pub fn purchases(&self) -> Vec<(Size, usize)> {
-        let mut purchases: Vec<(Size, usize)> = Vec::new();
-        for sheet in self.layout.sheets.iter().filter(|sheet| sheet.is_bought) {
-            match purchases.iter_mut().find(|(size, _)| *size == sheet.size) {
-                Some((_, count)) => *count += 1,
-                None => purchases.push((sheet.size, 1)),
+    fn is_of(&self, job: &Job) -> bool {
+        (&self.group, &self.stock, &self.by_hand) == (&job.group, &job.stock, &job.by_hand)
+    }
+
+    /// What to cut from each sheet in turn.
+    fn cuts(&self) -> impl Iterator<Item = (&Sheet, Vec<Cut<'_>>)> {
+        let sheets = self.layout.sheets.iter().zip(&self.parts);
+        sheets.map(|(sheet, parts)| {
+            let cuts = sheet.pieces.iter().zip(parts);
+            let cuts = cuts.map(|(&(row, place), index)| {
+                let (at, name) = &self.group.rows[row].parts[*index];
+                Cut {
+                    parts: vec![(*at, name.as_str())],
+                    place,
+                    is_moved: self.moved.contains(at),
+                }
+            });
+            (sheet, cuts.collect())
+        })
+    }
+
+    /// Every sheet, or every different way that a length is cut, followed by those that are not cut
+    /// into: as many as it takes to make up the number of them that the user wants, and one more of
+    /// each size with none of those, if there is any to be had.
+    pub fn drawings(&self, supply: &Supply) -> Vec<Drawing<'_>> {
+        let mut drawings: Vec<Drawing<'_>> = Vec::new();
+        for (index, (sheet, cuts)) in self.cuts().enumerate() {
+            let is_alike =
+                |own: &&mut Drawing<'_>| self.group.kind.is_length() && *own.sheet == *sheet;
+            if let Some(own) = drawings.iter_mut().find(is_alike) {
+                own.count += 1;
+                for (own, cut) in own.cuts.iter_mut().zip(cuts) {
+                    own.parts.extend(cut.parts);
+                    own.is_moved |= cut.is_moved;
+                }
+            } else {
+                drawings.push(Drawing {
+                    sheet: Cow::Borrowed(sheet),
+                    count: 1,
+                    cuts,
+                    target: Target::Used(index),
+                    is_extra: false,
+                });
             }
         }
-        purchases
+        if !drawings.is_empty() {
+            drawings.extend(self.blanks(supply));
+        }
+        drawings
     }
 
-    /// How many to buy of one size, or `None` while that is still being worked out.
-    pub fn needed(&self, sheets: &Pile) -> Option<usize> {
-        let size = sheets.to_size();
-        let mut piles = self.stock.piles.iter();
-        piles.find(|pile| pile.size == size && pile.count.is_none())?;
-        let purchases = self.purchases().into_iter();
-        let mut counts = purchases.filter(|(own, _)| *own == size);
-        Some(counts.next().map_or(0, |(_, count)| count))
+    fn blanks(&self, supply: &Supply) -> Vec<Drawing<'_>> {
+        let needed = self.needed();
+        let mut blanks = Vec::new();
+        for (size, own) in supply.sized() {
+            let used = needed.iter().find(|needed| needed.size == size);
+            let (from_stock, bought) = used.map_or((0, 0), |own| (own.from_stock, own.bought));
+            let left = (own.number as usize).saturating_sub(from_stock + bought);
+            let is_bought = own.in_stock as usize <= from_stock;
+            let is_extra = left == 0;
+            let mut piles = self.stock.piles.iter();
+            let can_buy = piles.any(|pile| pile.size == size && pile.count.is_none());
+            if is_extra && is_bought && !can_buy {
+                continue;
+            }
+            blanks.push(Drawing {
+                sheet: Cow::Owned(Sheet {
+                    size,
+                    is_bought,
+                    pieces: Vec::new(),
+                    left_over: Vec::new(),
+                }),
+                count: left.max(1),
+                cuts: Vec::new(),
+                target: Target::Another(size),
+                is_extra,
+            });
+        }
+        // Those only appear now and then, below the others.
+        blanks.sort_by_key(|own| own.is_extra);
+        blanks
+    }
+
+    /// Where a part goes that is moved as close to `wish` as there is room, or why it cannot.
+    pub fn spot_for(&self, part: Whereabouts, target: Target, wish: Size) -> Result<Place, Reason> {
+        let mut rows = self.group.rows.iter();
+        let row = rows.position(|row| row.parts.iter().any(|(at, _)| *at == part));
+        let piece = row.map(|row| self.group.pieces()[row]);
+        let piece = piece.ok_or(Reason::NoRoom)?;
+        let mut now = None;
+        let mut others = Vec::new();
+        let mut size = None;
+        for (index, (sheet, cuts)) in self.cuts().enumerate() {
+            let is_target = target == Target::Used(index);
+            size = size.or(is_target.then_some(sheet.size));
+            for cut in cuts {
+                if cut.parts[0].0 == part {
+                    now = Some(cut.place.size);
+                } else if is_target {
+                    others.push(cut.place);
+                }
+            }
+        }
+        if let Target::Another(own) = target {
+            size = Some(own);
+        }
+        let sheet = size.ok_or(Reason::NoRoom)?;
+        // It stays the way round that it is if possible.
+        let ways = now.into_iter().chain(piece.ways());
+        let blade = self.stock.blade;
+        let mut spots = ways.filter_map(|size| nearest_spot(sheet, &others, size, wish, blade));
+        let reason = || layout::objection_to(sheet, piece).unwrap_or(Reason::NoRoom);
+        spots.next().ok_or_else(reason)
+    }
+
+    /// Everything as it is now, but for one part that is moved.
+    pub fn with_moved(&self, part: Whereabouts, target: Target, place: Place) -> Arrangement {
+        let own = Put {
+            part,
+            place,
+            is_moved: true,
+        };
+        let sheets = self.cuts().enumerate().map(|(index, (sheet, cuts))| {
+            let others = cuts.into_iter().map(|cut| Put {
+                part: cut.parts[0].0,
+                place: cut.place,
+                is_moved: cut.is_moved,
+            });
+            let others = others.filter(|put| put.part != part);
+            let own = (target == Target::Used(index)).then_some(own);
+            Filled {
+                size: sheet.size,
+                parts: others.chain(own).collect(),
+            }
+        });
+        let another = match target {
+            Target::Another(size) => Some(Filled {
+                size,
+                parts: vec![own],
+            }),
+            Target::Used(_) => None,
+        };
+        let sheets = sheets.chain(another);
+        Arrangement {
+            sheets: sheets.filter(|sheet| !sheet.parts.is_empty()).collect(),
+        }
+    }
+
+    /// Whether the user has moved anything, even if it could not stay there since.
+    pub fn is_by_hand(&self) -> bool {
+        self.by_hand.is_some()
+    }
+
+    /// Each size that is cut into, and how many of it.
+    pub fn needed(&self) -> Vec<Needed> {
+        let mut all: Vec<Needed> = Vec::new();
+        for sheet in &self.layout.sheets {
+            let (from_stock, bought) = (!sheet.is_bought, sheet.is_bought);
+            let (from_stock, bought) = (usize::from(from_stock), usize::from(bought));
+            if let Some(own) = all.iter_mut().find(|own| own.size == sheet.size) {
+                own.from_stock += from_stock;
+                own.bought += bought;
+            } else {
+                all.push(Needed {
+                    size: sheet.size,
+                    from_stock,
+                    bought,
+                });
+            }
+        }
+        all
     }
 
     /// How many parts of a row are not on any sheet, and why.
@@ -115,9 +322,9 @@ pub struct CutList {
     pub scope: Scope,
     /// What it was last made of, unless that has changed since.
     made_of: Option<Vec<BodyId>>,
-    groups: Vec<Group>,
-    /// What those were last to be cut from.
-    cut_from: Cuts,
+    parts: Vec<Part>,
+    /// What those were last to be cut from, and for which objects.
+    cut_from: (Cuts, Scope),
     wanted: Vec<Job>,
     plans: Vec<Plan>,
     running: Option<Receiver<Vec<Plan>>>,
@@ -130,8 +337,8 @@ impl CutList {
         Self {
             scope: Scope::default(),
             made_of: None,
-            groups: Vec::new(),
-            cut_from: Cuts::default(),
+            parts: Vec::new(),
+            cut_from: (Cuts::default(), Scope::default()),
             wanted: Vec::new(),
             plans: Vec::new(),
             running: None,
@@ -151,7 +358,7 @@ impl CutList {
 
     /// Whether there is nothing to cut at all.
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.parts.is_empty()
     }
 
     /// Keeps up with the parts of `bodies`, which are only looked up if those may be different, and
@@ -163,15 +370,16 @@ impl CutList {
         parts: impl FnOnce(&[BodyId]) -> Vec<Part>,
     ) {
         let has_same_parts = self.made_of.as_deref() == Some(bodies);
-        if has_same_parts && self.cut_from == *cuts {
+        if has_same_parts && self.cut_from.0 == *cuts && self.cut_from.1 == self.scope {
             return;
         }
         if !has_same_parts {
-            self.groups = grouped(parts(bodies));
+            self.parts = parts(bodies);
             self.made_of = Some(bodies.to_vec());
         }
-        self.cut_from = cuts.clone();
-        let jobs = self.groups.iter().map(|group| Job::of(group, cuts));
+        self.cut_from = (cuts.clone(), self.scope);
+        let groups = grouped(&self.parts, cuts).into_iter();
+        let jobs = groups.map(|group| Job::of(group, cuts, self.scope));
         let jobs: Vec<_> = jobs.collect();
         if jobs == self.wanted {
             return;
@@ -197,9 +405,9 @@ impl CutList {
             }
         }
         self.running = None;
-        let shown = self.plans.iter().map(|plan| (&plan.group, &plan.stock));
-        let wanted = self.wanted.iter().map(|job| (&job.group, &job.stock));
-        if !shown.eq(wanted) {
+        let is_shown = |(plan, job): (&Plan, &Job)| plan.is_of(job);
+        let mut shown = self.plans.iter().zip(&self.wanted);
+        if self.plans.len() != self.wanted.len() || !shown.all(is_shown) {
             self.start();
         }
         true
@@ -207,24 +415,13 @@ impl CutList {
 
     /// Works out what is wanted, but for what is known already.
     fn start(&mut self) {
-        let known = |job: &Job| {
-            let pieces = job.group.pieces();
-            let mut plans = self.plans.iter();
-            let same = plans.find(|plan| plan.stock == job.stock && plan.group.pieces() == pieces);
-            same.map(|plan| plan.layout.clone())
-        };
-        let jobs = self.wanted.iter().map(|job| (job.clone(), known(job)));
+        let jobs = self.wanted.iter();
+        let jobs = jobs.map(|job| (job.clone(), Plan::at_once(job, &self.plans)));
         let jobs: Vec<_> = jobs.collect();
         let is_known = jobs.iter().all(|(_, known)| known.is_some());
         let work = move || {
-            let plans = jobs.into_iter().map(|(job, known)| match known {
-                Some(layout) => Plan {
-                    group: job.group,
-                    stock: job.stock,
-                    layout,
-                },
-                None => Plan::of(job),
-            });
+            let plans = jobs.into_iter();
+            let plans = plans.map(|(job, known)| known.unwrap_or_else(|| Plan::of(job)));
             plans.collect()
         };
         if is_known {
@@ -251,9 +448,16 @@ mod tests {
 
     use glam::{DVec2, DVec3};
 
+    use super::super::kind::Kind;
     use super::*;
     use crate::viewport::axes::Axis;
     use crate::viewport::finish::Material;
+
+    const OAK: Kind = Kind {
+        material: Some(Material::Oak),
+        thickness: 18.0,
+        across: None,
+    };
 
     struct Rig {
         list: CutList,
@@ -267,9 +471,10 @@ mod tests {
         fn new() -> Self {
             let (wake, woken) = crossbeam_channel::unbounded();
             let mut cuts = Cuts::default();
-            let mut sheets = cuts.sheets_for(Some(Material::Oak), 18.0);
+            let mut sheets = cuts.supply_of(OAK);
             sheets.add_own();
             sheets.own[0].size = DVec2::new(2440.0, 1220.0);
+            sheets.own[0].in_stock = 0;
             cuts.change(sheets);
             Self {
                 list: CutList::new(move || wake.send(()).expect("still there")),
@@ -290,6 +495,7 @@ mod tests {
                     at: Whereabouts { body, board: None },
                     name: format!("Shelf {}", body.0),
                     size: DVec3::new(800.0, width, 18.0),
+                    round_about: None,
                     made_of: Some((Material::Oak, Axis::X)),
                 };
                 bodies.iter().map(shelf).collect()
@@ -302,21 +508,65 @@ mod tests {
             assert!(self.list.take());
         }
 
+        fn drawings(&self) -> Vec<Drawing<'_>> {
+            let plan = &self.list.plans()[0];
+            plan.drawings(&self.cuts.supply_of(plan.group.kind))
+        }
+
         fn names(&self) -> Vec<&str> {
-            let cuts = self.list.plans()[0].cuts();
-            cuts.into_iter().flatten().map(|cut| cut.name).collect()
+            let drawings = self.drawings().into_iter();
+            let parts = drawings.flat_map(|own| own.cuts).flat_map(|cut| cut.parts);
+            parts.map(|(_, name)| name).collect()
         }
     }
 
     #[test]
-    fn purchases_are_counted_by_size() {
+    fn what_is_needed_is_counted_by_size() {
         let mut rig = Rig::new();
         rig.width = 1200.0;
         rig.follow(&[1, 2, 3, 4, 5, 6, 7]);
         rig.wait();
         let plywood = Size::new(2_440_000, 1_220_000);
         // Three of these go on each.
-        assert_eq!(rig.list.plans()[0].purchases(), [(plywood, 3)]);
+        let needed = |from_stock, bought| Needed {
+            size: plywood,
+            from_stock,
+            bought,
+        };
+        assert_eq!(rig.list.plans()[0].needed(), [needed(0, 3)]);
+
+        for (count, expected) in [(1, needed(1, 2)), (5, needed(3, 0))] {
+            let mut sheets = rig.cuts.supply_of(OAK);
+            sheets.own[0].in_stock = count;
+            rig.cuts.change(sheets);
+            rig.follow(&[1, 2, 3, 4, 5, 6, 7]);
+            rig.wait();
+            assert_eq!(rig.list.plans()[0].needed(), [expected]);
+        }
+    }
+
+    #[test]
+    fn lengths_that_are_cut_alike_share_one_drawing() {
+        let mut rig = Rig::new();
+        rig.width = 60.0;
+        rig.follow(&[1, 2, 3, 4, 5]);
+        rig.wait();
+        let kind = rig.list.plans()[0].group.kind;
+        assert!(kind.is_length());
+        let mut supply = rig.cuts.supply_of(kind);
+        supply.add_own();
+        supply.own[0].size.x = 1700.0;
+        rig.cuts.change(supply);
+        rig.follow(&[1, 2, 3, 4, 5]);
+        rig.wait();
+        // Two of them on each length, and the last one alone.
+        let plan = &rig.list.plans()[0];
+        let drawings = rig.drawings();
+        let found = drawings.iter().map(|own| (own.count, own.cuts.len()));
+        assert_eq!(found.collect::<Vec<_>>(), [(2, 2), (1, 1), (1, 0)]);
+        assert_eq!(drawings[0].cuts[0].parts.len(), 2);
+        assert_eq!(plan.needed()[0].bought, 3);
+        assert_eq!(rig.names().len(), 5);
     }
 
     #[test]
@@ -350,7 +600,7 @@ mod tests {
         assert!(!rig.list.take(), "nothing more to come");
 
         // Unless the grain does not matter.
-        let mut sheets = rig.cuts.sheets_for(Some(Material::Oak), 18.0);
+        let mut sheets = rig.cuts.supply_of(OAK);
         sheets.keep_grain = false;
         rig.cuts.change(sheets);
         rig.follow(&[3, 4]);
@@ -360,5 +610,118 @@ mod tests {
 
         rig.follow(&[]);
         assert!(rig.list.is_empty() && rig.list.plans().is_empty());
+    }
+
+    const PLYWOOD: Size = Size::new(2_440_000, 1_220_000);
+
+    #[test]
+    fn whatever_is_not_cut_into_is_drawn_blank() {
+        let mut rig = Rig::new();
+        // How many there are, how many to draw, and what is drawn blank: whether that would be bought,
+        // how many, and whether they are only there to move something to.
+        for (in_stock, number, blank) in [
+            (0, 1, (true, 1, true)),
+            (0, 3, (true, 2, false)),
+            (1, 1, (true, 1, true)),
+            (5, 0, (false, 1, true)),
+            (5, 2, (false, 1, false)),
+            (1, 3, (true, 2, false)),
+        ] {
+            let mut sheets = rig.cuts.supply_of(OAK);
+            (sheets.own[0].in_stock, sheets.own[0].number) = (in_stock, number);
+            rig.cuts.change(sheets);
+            rig.follow(&[1, 2]);
+            if rig.list.running.is_some() {
+                rig.wait();
+            }
+            let drawings = rig.drawings();
+            assert!(!drawings[0].is_blank());
+            let found = drawings[1..].iter();
+            assert!(found.clone().all(Drawing::is_blank));
+            let found = found.map(|own| (own.sheet.is_bought, own.count, own.is_extra));
+            assert_eq!(found.collect::<Vec<_>>(), [blank], "{in_stock}, {number}");
+        }
+    }
+
+    #[test]
+    fn a_part_is_moved_and_the_others_stay_until_that_is_dropped() {
+        let mut rig = Rig::new();
+        let shelves = [1, 2, 3];
+        rig.follow(&shelves);
+        rig.wait();
+        let before = rig.list.plans()[0].clone();
+        let first = |rig: &Rig| rig.drawings()[0].cuts[0].parts[0].0;
+        let part = first(&rig);
+        let another = Target::Another(PLYWOOD);
+        let place = before.spot_for(part, another, Size::new(9_000, 9_000));
+        let place = place.expect("nothing else is there");
+        assert_eq!(place.at, Size::default());
+
+        let by_hand = |rig: &mut Rig, by_hand: Option<Arrangement>| {
+            let mut sheets = rig.cuts.supply_of(OAK);
+            sheets.by_hand = by_hand;
+            rig.cuts.change(sheets);
+            rig.follow(&shelves);
+        };
+        by_hand(&mut rig, Some(before.with_moved(part, another, place)));
+        assert!(rig.list.running.is_none(), "it is there at once");
+        let plan = rig.list.plans()[0].clone();
+        let drawings = rig.drawings();
+        let names = |index: usize| {
+            let cuts = drawings[index].cuts.iter();
+            let names = cuts.map(|cut| (cut.parts[0].1, cut.place.at, cut.is_moved));
+            names.collect::<Vec<_>>()
+        };
+        // The very one that was moved, though all of them are the same size.
+        assert_eq!(names(1), [("Shelf 1", Size::default(), true)]);
+        let stayed = before.drawings(&rig.cuts.supply_of(OAK))[0].cuts[1..].to_vec();
+        let stayed = stayed
+            .iter()
+            .map(|cut| (cut.parts[0].1, cut.place.at, false));
+        assert_eq!(names(0), stayed.collect::<Vec<_>>());
+        assert_eq!(plan.needed()[0].bought, 2);
+        assert_eq!(plan.moved, [part]);
+
+        // Back to where it came from, after which the other sheet is not needed.
+        let back = Target::Used(0);
+        let place = plan.spot_for(part, back, Size::default()).expect("room");
+        by_hand(&mut rig, Some(plan.with_moved(part, back, place)));
+        assert_eq!(rig.list.plans()[0].needed()[0].bought, 1);
+
+        // With only some of the parts there is nothing to go by.
+        rig.list.scope = Scope::Selected;
+        rig.follow(&shelves);
+        rig.wait();
+        assert!(!rig.list.plans()[0].is_by_hand());
+        rig.list.scope = Scope::All;
+        rig.follow(&shelves);
+        assert!(rig.list.plans()[0].is_by_hand());
+        by_hand(&mut rig, None);
+        rig.wait();
+        assert_eq!(rig.list.plans()[0], before);
+    }
+
+    #[test]
+    fn a_part_that_does_not_fit_says_why() {
+        let mut rig = Rig::new();
+        rig.width = 1200.0;
+        rig.follow(&[1, 2, 3, 4]);
+        rig.wait();
+        let plan = &rig.list.plans()[0];
+        let last = rig.drawings()[1].cuts[0].parts[0].0;
+        for (target, reason) in [
+            (Target::Used(0), Reason::NoRoom),
+            (
+                Target::Another(Size::new(700_000, 1_220_000)),
+                Reason::TooLong,
+            ),
+            (
+                Target::Another(Size::new(2_440_000, 600_000)),
+                Reason::TooWide,
+            ),
+        ] {
+            let found = plan.spot_for(last, target, Size::default());
+            assert_eq!(found, Err(reason));
+        }
     }
 }

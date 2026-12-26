@@ -595,6 +595,8 @@ pub struct Board {
     pub given: Option<String>,
     /// Along its own axes.
     pub size: DVec3,
+    /// Which of those it is round about, if it is.
+    pub round_about: Option<Axis>,
     /// What it is made of and which of its own axes the grain goes along, unless that is mixed.
     pub made_of: Option<(Material, Axis)>,
     /// Its edges, where they are now.

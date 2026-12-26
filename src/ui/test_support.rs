@@ -114,6 +114,20 @@ impl Screen {
         self.settle(ui);
     }
 
+    pub fn right_click_at(&mut self, at: Pos2, ui: &mut dyn FnMut(&Context)) {
+        self.frame(vec![Event::PointerMoved(at)], ui);
+        for pressed in [true, false] {
+            let press = Event::PointerButton {
+                pos: at,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            self.frame(vec![press], ui);
+        }
+        self.settle(ui);
+    }
+
     pub fn click(&mut self, words: &str, index: usize, ui: &mut dyn FnMut(&Context)) {
         self.click_at(self.find(words, index), ui);
     }

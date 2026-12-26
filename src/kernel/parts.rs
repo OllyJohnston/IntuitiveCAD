@@ -13,7 +13,7 @@ use crate::viewport::axes::Axis;
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::Part;
-use crate::viewport::sizes::Sizes;
+use crate::viewport::sizes::{Sizes, round_about};
 
 /// An edit that is in effect, with the bodies that it was worked out from and what came of it.
 pub struct Edit<'a> {
@@ -86,6 +86,7 @@ impl Piece {
             body: self.id.body,
             given: self.given.clone(),
             size: own.reach[1] - own.reach[0],
+            round_about: round_about(mesh, contact, &own),
             made_of: since.or_else(|| Coat::on(mesh, &own).map(|coat| (coat.material, coat.along))),
             outline: self.outline(),
         }

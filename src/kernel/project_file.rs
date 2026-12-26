@@ -5,6 +5,7 @@ use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::shape::Outcome;
 use super::timeline::Timeline;
@@ -14,7 +15,9 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever files from before could no longer be read as they are.
-const VERSION: u32 = 7;
+const VERSION: u32 = 9;
+/// The first with how many there are of each size in stock, even if that is none.
+const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
 const NEWER: &str = "It was made with a newer version of IntuitiveCAD.";
 const UNWRITABLE: &str = "Something in the project cannot be put in a file.";
@@ -170,11 +173,33 @@ fn parse(file: &[u8]) -> Outcome<Copied> {
     if heading.version > VERSION {
         return Err(NEWER.into());
     }
-    let copied: Copied = serde_json::from_slice(file).map_err(damaged)?;
+    let copied: Copied = if heading.version < COUNTED {
+        parse_uncounted(file)
+    } else {
+        serde_json::from_slice(file)
+    }
+    .map_err(damaged)?;
     let history = copied.history.revived();
     let history = history.filter(|_| copied.sheet.is_usable() && copied.cuts.is_usable());
     let history = history.ok_or(UNREADABLE)?;
     Ok(Copied { history, ..copied })
+}
+
+/// Reads a file from when each size was either in stock or to be bought. Its count meant nothing if it
+/// was to be bought, and it may have been listed twice.
+fn parse_uncounted(file: &[u8]) -> serde_json::Result<Copied> {
+    let mut file: Value = serde_json::from_slice(file)?;
+    let supplies = file.pointer_mut("/cuts/sheets");
+    let supplies = supplies.and_then(Value::as_array_mut).into_iter().flatten();
+    let own = supplies.filter_map(|supply| supply.get_mut("own")?.as_array_mut());
+    for pile in own.flatten() {
+        if pile.get("to_buy") == Some(&Value::Bool(true)) {
+            pile["count"] = 0.into();
+        }
+    }
+    let mut copied: Copied = serde_json::from_value(file)?;
+    copied.cuts.join_alike();
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -183,6 +208,10 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use crate::cut_list::by_hand::{Arrangement, Filled, Put};
+    use crate::cut_list::kind::{Across, Kind};
+    use crate::cut_list::layout::{self, Place};
+    use crate::cut_list::parts::Whereabouts;
     use crate::cut_list::stock::Pile;
     use crate::grid::Grid;
     use crate::kernel::protocol::{BodyId, Boolean, KernelCommand};
@@ -203,16 +232,66 @@ mod tests {
         keep_proportions: true,
     };
 
+    const SHEETS: Kind = Kind {
+        material: Some(Material::Oak),
+        thickness: 0.1 + 0.2,
+        across: None,
+    };
+
     /// With a blade and sheets that nobody has by default.
     fn cuts() -> Cuts {
+        let mut cuts = eighth_cuts();
+        let mut sheets = cuts.supply_of(SHEETS);
+        sheets.own[0].number = 5;
+        let put = |board, is_moved| Put {
+            part: Whereabouts {
+                body: BodyId(3),
+                board,
+            },
+            place: Place {
+                at: layout::Size::new(0, 12_345),
+                size: layout::Size::new(700_000, 20_000),
+            },
+            is_moved,
+        };
+        sheets.by_hand = Some(Arrangement {
+            sheets: vec![Filled {
+                size: layout::Size::new(1_250_500, 33_333),
+                parts: vec![put(None, false), put(Some(2), true)],
+            }],
+        });
+        cuts.change(sheets);
+        cuts
+    }
+
+    /// Those of the eighth version, in which nobody could move a part.
+    fn eighth_cuts() -> Cuts {
+        let mut cuts = seventh_cuts();
+        let batten = Kind {
+            material: Some(Material::Pine),
+            thickness: 45.0,
+            across: Some(Across::Flat(100.0 / 3.0)),
+        };
+        let mut lengths = cuts.supply_of(batten);
+        lengths.add_own();
+        lengths.own[0].size.x = 2400.5;
+        cuts.change(lengths);
+        cuts.cut_from_lengths(batten, true);
+        let across = Some(Across::Round);
+        cuts.cut_from_lengths(Kind { across, ..batten }, false);
+        cuts
+    }
+
+    /// Those of the seventh version, in which everything came from sheets.
+    fn seventh_cuts() -> Cuts {
         let mut cuts = Cuts::default();
         cuts.blade = 3.2;
-        for (material, count) in [(Some(Material::Oak), 3), (None, 1)] {
-            let mut sheets = cuts.sheets_for(material, 0.1 + 0.2);
+        for (material, count) in [(SHEETS.material, 3), (None, 0)] {
+            let mut sheets = cuts.supply_of(Kind { material, ..SHEETS });
             sheets.own.push(Pile {
                 size: DVec2::new(1250.5, 100.0 / 3.0),
-                count,
-                to_buy: material.is_none(),
+                in_stock: count,
+                number: 1,
             });
             sheets.keep_grain = material.is_some();
             cuts.change(sheets);
@@ -458,7 +537,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 7] = [
+        let versions: [(&[u8], _); 9] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -466,14 +545,20 @@ mod tests {
             (include_bytes!("testdata/version_5.icad"), fifth_edits()),
             (include_bytes!("testdata/version_6.icad"), every_edit()),
             (include_bytes!("testdata/version_7.icad"), every_edit()),
+            (include_bytes!("testdata/version_8.icad"), every_edit()),
+            (include_bytes!("testdata/version_9.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();
             fs::write(&path, file).expect("written");
             let (setup, read) = read(&path).expect("read");
             assert_eq!(setup.sheet, SHEET);
-            let has_cuts = index + 1 >= 7;
-            let cuts = if has_cuts { cuts() } else { Cuts::default() };
+            let cuts = match index + 1 {
+                ..7 => Cuts::default(),
+                7 => seventh_cuts(),
+                8 => eighth_cuts(),
+                _ => cuts(),
+            };
             assert_eq!(setup.cuts, cuts);
             assert_eq!(read.past(), history_of(edits).past());
         }
@@ -542,7 +627,7 @@ mod tests {
             // Two steps with one number, and a number with none after it.
             changed(r#""id":2"#, r#""id":1"#),
             changed(r#""id":2"#, r#""id":4294967295"#),
-            changed(r#""body":3"#, r#""body":4294967295"#),
+            changed(r#""body":3,"name""#, r#""body":4294967295,"name""#),
             changed(r#""Edit":2"#, r#""Edit":99"#),
             changed(r#""here":"#, r#""here":9"#),
             // Sheets that could not be drawn.
@@ -555,7 +640,7 @@ mod tests {
         ] {
             assert_eq!(damaged.as_deref(), Some(UNREADABLE));
         }
-        let newer = changed(r#""version":7"#, r#""extra":[],"version":8"#);
+        let newer = changed(r#""version":9"#, r#""extra":[],"version":10"#);
         assert_eq!(newer.as_deref(), Some(NEWER));
     }
 }
