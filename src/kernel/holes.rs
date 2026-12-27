@@ -183,6 +183,7 @@ mod tests {
             from,
             clearance,
             drawn: None,
+            is_separate: false,
             reshaped: Vec::new(),
             rows: Vec::new(),
         };
@@ -878,6 +879,7 @@ mod tests {
             from: sites[..1].to_vec(),
             clearance: None,
             drawn: None,
+            is_separate: false,
             reshaped: Vec::new(),
             rows: Vec::new(),
         };

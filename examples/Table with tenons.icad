@@ -1,0 +1,1356 @@
+{
+ "format": "IntuitiveCAD project",
+ "version": 17,
+ "sheet": {
+  "size": [
+   2000.0,
+   2000.0
+  ],
+  "unit": "Millimetre",
+  "grid": "FollowsZoom",
+  "keep_proportions": false
+ },
+ "cuts": {
+  "blade": 3.0,
+  "sheets": []
+ },
+ "history": {
+  "steps": [
+   {
+    "id": 0,
+    "command": {
+     "CreateBox": {
+      "body": 0,
+      "min": [
+       -500.0,
+       -350.0,
+       700.0
+      ],
+      "size": [
+       1000.0,
+       700.0,
+       25.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 1,
+    "command": {
+     "SetMaterial": {
+      "body": 0,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 2,
+    "command": {
+     "RenameBody": {
+      "body": 0,
+      "name": "Table top"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 3,
+    "command": {
+     "CreateBox": {
+      "body": 1,
+      "min": [
+       -450.0,
+       -300.0,
+       0.0
+      ],
+      "size": [
+       50.0,
+       50.0,
+       700.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 4,
+    "command": {
+     "SetMaterial": {
+      "body": 1,
+      "coat": {
+       "material": "Oak",
+       "along": "Z",
+       "called": "Z"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 5,
+    "command": {
+     "RenameBody": {
+      "body": 1,
+      "name": "Left front leg"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 6,
+    "command": {
+     "CreateBox": {
+      "body": 2,
+      "min": [
+       -450.0,
+       250.0,
+       0.0
+      ],
+      "size": [
+       50.0,
+       50.0,
+       700.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 7,
+    "command": {
+     "SetMaterial": {
+      "body": 2,
+      "coat": {
+       "material": "Oak",
+       "along": "Z",
+       "called": "Z"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 8,
+    "command": {
+     "RenameBody": {
+      "body": 2,
+      "name": "Left back leg"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 9,
+    "command": {
+     "CreateBox": {
+      "body": 3,
+      "min": [
+       400.0,
+       -300.0,
+       0.0
+      ],
+      "size": [
+       50.0,
+       50.0,
+       700.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 10,
+    "command": {
+     "SetMaterial": {
+      "body": 3,
+      "coat": {
+       "material": "Oak",
+       "along": "Z",
+       "called": "Z"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 11,
+    "command": {
+     "RenameBody": {
+      "body": 3,
+      "name": "Right front leg"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 12,
+    "command": {
+     "CreateBox": {
+      "body": 4,
+      "min": [
+       400.0,
+       250.0,
+       0.0
+      ],
+      "size": [
+       50.0,
+       50.0,
+       700.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 13,
+    "command": {
+     "SetMaterial": {
+      "body": 4,
+      "coat": {
+       "material": "Oak",
+       "along": "Z",
+       "called": "Z"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 14,
+    "command": {
+     "RenameBody": {
+      "body": 4,
+      "name": "Right back leg"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 15,
+    "command": {
+     "CreateBox": {
+      "body": 5,
+      "min": [
+       -400.0,
+       -286.0,
+       610.0
+      ],
+      "size": [
+       800.0,
+       22.0,
+       90.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 16,
+    "command": {
+     "SetMaterial": {
+      "body": 5,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 17,
+    "command": {
+     "RenameBody": {
+      "body": 5,
+      "name": "Front rail"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 18,
+    "command": {
+     "CreateBox": {
+      "body": 6,
+      "min": [
+       -400.0,
+       264.0,
+       610.0
+      ],
+      "size": [
+       800.0,
+       22.0,
+       90.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 19,
+    "command": {
+     "SetMaterial": {
+      "body": 6,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 20,
+    "command": {
+     "RenameBody": {
+      "body": 6,
+      "name": "Back rail"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 21,
+    "command": {
+     "CreateBox": {
+      "body": 7,
+      "min": [
+       -436.0,
+       -250.0,
+       610.0
+      ],
+      "size": [
+       22.0,
+       500.0,
+       90.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 22,
+    "command": {
+     "SetMaterial": {
+      "body": 7,
+      "coat": {
+       "material": "Oak",
+       "along": "Y",
+       "called": "Y"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 23,
+    "command": {
+     "RenameBody": {
+      "body": 7,
+      "name": "Left rail"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 24,
+    "command": {
+     "CreateBox": {
+      "body": 8,
+      "min": [
+       414.0,
+       -250.0,
+       610.0
+      ],
+      "size": [
+       22.0,
+       500.0,
+       90.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 25,
+    "command": {
+     "SetMaterial": {
+      "body": 8,
+      "coat": {
+       "material": "Oak",
+       "along": "Y",
+       "called": "Y"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 26,
+    "command": {
+     "RenameBody": {
+      "body": 8,
+      "name": "Right rail"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 27,
+    "command": {
+     "CutWith": {
+      "cutter": 9,
+      "from": [
+       {
+        "body": 5,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        400.0,
+        -275.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 28,
+    "command": {
+     "CutWith": {
+      "cutter": 10,
+      "from": [
+       {
+        "body": 5,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         -1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         -1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -400.0,
+        -275.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 29,
+    "command": {
+     "CutWith": {
+      "cutter": 11,
+      "from": [
+       {
+        "body": 6,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        400.0,
+        275.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 30,
+    "command": {
+     "CutWith": {
+      "cutter": 12,
+      "from": [
+       {
+        "body": 6,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         -1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         -1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -400.0,
+        275.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 31,
+    "command": {
+     "CutWith": {
+      "cutter": 13,
+      "from": [
+       {
+        "body": 7,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         -1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -425.0,
+        250.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 32,
+    "command": {
+     "CutWith": {
+      "cutter": 14,
+      "from": [
+       {
+        "body": 7,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -425.0,
+        -250.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 33,
+    "command": {
+     "CutWith": {
+      "cutter": 15,
+      "from": [
+       {
+        "body": 8,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         -1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        425.0,
+        250.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 34,
+    "command": {
+     "CutWith": {
+      "cutter": 16,
+      "from": [
+       {
+        "body": 8,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        425.0,
+        -250.0,
+        650.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 18.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 35,
+    "command": {
+     "CutWith": {
+      "cutter": 5,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       },
+       {
+        "body": 3,
+        "board": null
+       }
+      ],
+      "clearance": 0.2
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 36,
+    "command": {
+     "CutWith": {
+      "cutter": 6,
+      "from": [
+       {
+        "body": 2,
+        "board": null
+       },
+       {
+        "body": 4,
+        "board": null
+       }
+      ],
+      "clearance": 0.2
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 37,
+    "command": {
+     "CutWith": {
+      "cutter": 7,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       },
+       {
+        "body": 2,
+        "board": null
+       }
+      ],
+      "clearance": 0.2
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 38,
+    "command": {
+     "CutWith": {
+      "cutter": 8,
+      "from": [
+       {
+        "body": 3,
+        "board": null
+       },
+       {
+        "body": 4,
+        "board": null
+       }
+      ],
+      "clearance": 0.2
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 39,
+    "command": {
+     "CutWith": {
+      "cutter": 17,
+      "from": [
+       {
+        "body": 5,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         -1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -250.0,
+        -264.0,
+        690.0
+       ],
+       "figure": {
+        "Rectangle": [
+         60.0,
+         20.0
+        ]
+       },
+       "pull": {
+        "By": 30.0
+       }
+      },
+      "is_separate": true
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 40,
+    "command": {
+     "CutWith": {
+      "cutter": 18,
+      "from": [
+       {
+        "body": 5,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         -1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        250.0,
+        -264.0,
+        690.0
+       ],
+       "figure": {
+        "Rectangle": [
+         60.0,
+         20.0
+        ]
+       },
+       "pull": {
+        "By": 30.0
+       }
+      },
+      "is_separate": true
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 41,
+    "command": {
+     "CutWith": {
+      "cutter": 19,
+      "from": [
+       {
+        "body": 6,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -250.0,
+        264.0,
+        690.0
+       ],
+       "figure": {
+        "Rectangle": [
+         60.0,
+         20.0
+        ]
+       },
+       "pull": {
+        "By": 30.0
+       }
+      },
+      "is_separate": true
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 42,
+    "command": {
+     "CutWith": {
+      "cutter": 20,
+      "from": [
+       {
+        "body": 6,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        250.0,
+        264.0,
+        690.0
+       ],
+       "figure": {
+        "Rectangle": [
+         60.0,
+         20.0
+        ]
+       },
+       "pull": {
+        "By": 30.0
+       }
+      },
+      "is_separate": true
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 43,
+    "command": {
+     "RenameBody": {
+      "body": 17,
+      "name": "Front left block"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 44,
+    "command": {
+     "RenameBody": {
+      "body": 18,
+      "name": "Front right block"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 45,
+    "command": {
+     "RenameBody": {
+      "body": 19,
+      "name": "Back left block"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 46,
+    "command": {
+     "RenameBody": {
+      "body": 20,
+      "name": "Back right block"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   }
+  ],
+  "turns": [
+   {
+    "Edit": 0
+   },
+   {
+    "Edit": 1
+   },
+   {
+    "Edit": 2
+   },
+   {
+    "Edit": 3
+   },
+   {
+    "Edit": 4
+   },
+   {
+    "Edit": 5
+   },
+   {
+    "Edit": 6
+   },
+   {
+    "Edit": 7
+   },
+   {
+    "Edit": 8
+   },
+   {
+    "Edit": 9
+   },
+   {
+    "Edit": 10
+   },
+   {
+    "Edit": 11
+   },
+   {
+    "Edit": 12
+   },
+   {
+    "Edit": 13
+   },
+   {
+    "Edit": 14
+   },
+   {
+    "Edit": 15
+   },
+   {
+    "Edit": 16
+   },
+   {
+    "Edit": 17
+   },
+   {
+    "Edit": 18
+   },
+   {
+    "Edit": 19
+   },
+   {
+    "Edit": 20
+   },
+   {
+    "Edit": 21
+   },
+   {
+    "Edit": 22
+   },
+   {
+    "Edit": 23
+   },
+   {
+    "Edit": 24
+   },
+   {
+    "Edit": 25
+   },
+   {
+    "Edit": 26
+   },
+   {
+    "Edit": 27
+   },
+   {
+    "Edit": 28
+   },
+   {
+    "Edit": 29
+   },
+   {
+    "Edit": 30
+   },
+   {
+    "Edit": 31
+   },
+   {
+    "Edit": 32
+   },
+   {
+    "Edit": 33
+   },
+   {
+    "Edit": 34
+   },
+   {
+    "Edit": 35
+   },
+   {
+    "Edit": 36
+   },
+   {
+    "Edit": 37
+   },
+   {
+    "Edit": 38
+   },
+   {
+    "Edit": 39
+   },
+   {
+    "Edit": 40
+   },
+   {
+    "Edit": 41
+   },
+   {
+    "Edit": 42
+   },
+   {
+    "Edit": 43
+   },
+   {
+    "Edit": 44
+   },
+   {
+    "Edit": 45
+   },
+   {
+    "Edit": 46
+   }
+  ],
+  "here": 47
+ }
+}

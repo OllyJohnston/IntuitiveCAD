@@ -1,6 +1,6 @@
 //! The strip above the toolbar while a shape is being drawn on a side of a body.
 
-use egui::{Align, Button, Color32, Id, Layout, Rect, Response, RichText, Ui, Vec2};
+use egui::{Button, Color32, Id, Rect, Response, RichText, Ui};
 
 use super::join_marks::{green, yellow};
 use super::length_box;
@@ -8,12 +8,9 @@ use super::move_strip::{takes_typing, type_in_next};
 use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use super::to_color;
 use crate::digging::Number;
-use crate::sketching::{Behind, Kind, Manner, Sketching};
+use crate::sketching::{Behind, Growth, Kind, Manner, Sketching};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
-
-/// Room for the way that it goes, now and once that can be out as well.
-const WAY: Vec2 = Vec2::new(66.0, 22.0);
 
 fn strip_id() -> Id {
     Id::unique("draw strip")
@@ -42,6 +39,12 @@ pub struct Shown {
     pub centred: Vec<Axis>,
     pub behind: Behind,
     pub is_wood: bool,
+    /// Whether it stands out instead of going in.
+    pub is_out: bool,
+    /// Whether that is a piece of its own.
+    pub is_separate: bool,
+    /// What becomes of what it is drawn on, if it is not.
+    pub growth: Option<Growth>,
     /// Its sizes and then its distances.
     pub values: Vec<Value>,
     pub depth: f64,
@@ -59,6 +62,8 @@ pub struct Entered {
     pub manner: Option<Manner>,
     pub typed: Option<(Number, f64)>,
     pub depth: Option<f64>,
+    pub is_out: Option<bool>,
+    pub is_separate: Option<bool>,
     pub goes_through: bool,
     pub looks_straight: bool,
     pub is_done: bool,
@@ -76,6 +81,12 @@ impl Entered {
         }
         if let Some(depth) = self.depth {
             drawn.set_depth(depth);
+        }
+        if let Some(is_out) = self.is_out {
+            drawn.set_out(is_out);
+        }
+        if let Some(is_separate) = self.is_separate {
+            drawn.is_separate = is_separate;
         }
         if self.goes_through {
             drawn.go_through();
@@ -135,7 +146,7 @@ struct Form<'a> {
 }
 
 impl Form<'_> {
-    fn tell(&self, ui: &mut Ui) {
+    fn tell(&mut self, ui: &mut Ui) {
         let shown = self.shown;
         ui.strong(format!("Draw on {}", shown.body));
         ui.add_space(PART_GAP);
@@ -146,14 +157,47 @@ impl Form<'_> {
             ui.label(RichText::new("Click another board to cut that too").weak());
             ui.add_space(PART_GAP);
         }
-        if let Some(centred) = centred(&shown.centred) {
-            ui.colored_label(green(), centred);
-            ui.add_space(PART_GAP);
-        }
         match told(shown, self.unit) {
             Told::Result(words, color) => ui.colored_label(color, words),
             Told::Next(words) => ui.label(RichText::new(words).weak()),
         };
+        if shown.has_shape && shown.is_out {
+            ui.add_space(PART_GAP);
+            self.piece(ui);
+        }
+        if let Some(growth) = shown.growth {
+            ui.add_space(PART_GAP);
+            let grown = becomes(growth, self.unit);
+            ui.label(grown).on_hover_text("As it is in the cut list.");
+        }
+        // The lines on the face show that as well, for when there is no room to say it.
+        let is_long = matches!(shown.growth, Some(Growth::Sizes(_)));
+        if let Some(centred) = centred(&shown.centred, shown.is_out).filter(|_| !is_long) {
+            ui.add_space(PART_GAP);
+            ui.colored_label(green(), centred);
+        }
+    }
+
+    /// Whether what stands out is part of the same piece.
+    fn piece(&mut self, ui: &mut Ui) {
+        for (is_separate, name, hint) in [
+            (
+                false,
+                "Same piece",
+                "Part of what it is drawn on, like a tenon. That is cut from a larger piece.",
+            ),
+            (
+                true,
+                "Separate piece",
+                "An object of its own that stands against this one. Merge them to fix it on.",
+            ),
+        ] {
+            let is_it = self.shown.is_separate == is_separate;
+            let button = ui.add(Button::selectable(is_it, name)).on_hover_text(hint);
+            if button.clicked() && !is_it {
+                self.entered.is_separate = Some(is_separate);
+            }
+        }
     }
 
     fn manner(&mut self, ui: &mut Ui) {
@@ -233,22 +277,44 @@ impl Form<'_> {
     /// How far it goes, and which way.
     fn push(&mut self, ui: &mut Ui, enter: &mut bool) {
         let shown = self.shown;
-        let layout = Layout::left_to_right(Align::Center);
-        let way = ui.allocate_ui_with_layout(WAY, layout, |ui| {
-            ui.set_min_size(WAY);
-            ui.add(Button::selectable(true, "In"))
-        });
-        let hint = "How far it goes into the face. The arrow does that too.";
-        let way = way.inner.on_hover_text(hint);
+        let hint = if shown.is_out {
+            "How far it stands out of the face. The arrow does that too."
+        } else {
+            "How far it goes into the face. The arrow does that too."
+        };
+        let mut name = None;
+        for (is_out, way, hint) in [
+            (false, "In", "Into the face, to cut a pocket or a hole."),
+            (true, "Out", "Out of the face, to add a tenon or a tab."),
+        ] {
+            let is_it = shown.is_out == is_out;
+            let button = ui.add_enabled(shown.has_shape, Button::selectable(is_it, way));
+            let button = button.on_hover_text(hint);
+            if button.clicked() && !is_it {
+                self.entered.is_out = Some(is_out);
+            }
+            name = name.or(is_it.then_some(button.id));
+        }
         let is_to_type = shown.has_shape && takes_typing(ui, enter);
         let depth = (shown.depth, shown.depth_limits);
         let (response, typed) = self.number(ui, depth, hint, is_to_type);
         self.entered.depth = typed;
-        self.note(response.labelled_by(way.id));
+        // Next comes how far. A click on something else would end typing that at once.
+        *enter |= self.entered.is_out.is_some();
+        self.note(match name {
+            Some(name) => response.labelled_by(name),
+            None => response,
+        });
         let through = Button::selectable(shown.behind == Behind::Through, "Right through");
         let through = ui.add_enabled(shown.can_go_through, through);
         let hint = "All the way out on the other side, however thick it is.";
-        self.entered.goes_through = through.on_hover_text(hint).clicked();
+        let through = through.on_hover_text(hint);
+        let through = through.on_disabled_hover_text(if shown.is_out {
+            "It can only go through the way in."
+        } else {
+            "There is nothing behind it to go through."
+        });
+        self.entered.goes_through = through.clicked();
     }
 
     fn finish(&mut self, ui: &mut Ui) {
@@ -308,9 +374,21 @@ fn told(shown: &Shown, unit: LengthUnit) -> Told {
             } => "Drag on the face, from the middle of the rectangle outwards",
             _ => "Drag on the face, from one corner to the other",
         }),
+        _ if shown.is_out && shown.depth > 0.0 => {
+            let out = format!("Stands {} out", unit.describe(shown.depth));
+            Told::Result(out, Color32::WHITE)
+        }
+        Behind::Untouched if shown.is_out && shown.has_arrow => {
+            Told::Next("Drag the arrow out, or type how far")
+        }
+        Behind::Untouched if shown.is_out => {
+            Told::Next("Type how far, or turn the view for the arrow")
+        }
         Behind::Untouched if !shown.can_go_through => Told::Next("There is nothing behind it"),
-        Behind::Untouched if shown.has_arrow => Told::Next("Drag the arrow in, or type how deep"),
-        Behind::Untouched => Told::Next("Type how deep, or turn the view for the arrow"),
+        Behind::Untouched if shown.has_arrow => {
+            Told::Next("Drag the arrow in or out, or type how far")
+        }
+        Behind::Untouched => Told::Next("Type how far, or turn the view for the arrow"),
         Behind::Leaves(left) => {
             let of = if shown.is_wood { " of wood" } else { "" };
             let left = format!("Leaves {}{of} behind it", unit.describe(left));
@@ -321,10 +399,25 @@ fn told(shown: &Shown, unit: LengthUnit) -> Told {
     }
 }
 
-fn centred(ways: &[Axis]) -> Option<String> {
+/// What becomes of the size of what it is drawn on.
+fn becomes(growth: Growth, unit: LengthUnit) -> String {
+    match growth {
+        Growth::None => "Keeps its size".to_owned(),
+        Growth::Length(length) => format!("Becomes {} long", unit.describe(length)),
+        Growth::Width(length) => format!("Becomes {} wide", unit.describe(length)),
+        Growth::Thickness(length) => format!("Becomes {} thick", unit.describe(length)),
+        Growth::Sizes(sizes) => {
+            let sizes = sizes.map(|size| unit.figure(size)).join(" × ");
+            format!("Becomes {sizes} {}", unit.symbol())
+        }
+    }
+}
+
+fn centred(ways: &[Axis], is_short: bool) -> Option<String> {
     match ways {
         [] => None,
         [way] => Some(format!("Centred along {}", way.name())),
+        _ if is_short => Some("Centred".into()),
         _ => Some("Centred on the face".into()),
     }
 }
@@ -353,6 +446,9 @@ mod tests {
             centred: vec![Axis::Y, Axis::Z],
             behind: Behind::Leaves(6.0),
             is_wood: true,
+            is_out: false,
+            is_separate: false,
+            growth: None,
             values: vec![
                 value(Number::Size(Axis::Y), 1234.56),
                 value(Number::Size(Axis::Z), 1234.56),
@@ -428,6 +524,35 @@ mod tests {
         };
         let space = Rig::new(flat).space;
         assert!(window.contains_rect(space), "{space}");
+        let out = Shown {
+            body: "Middle shelf divider".into(),
+            also: None,
+            behind: Behind::Untouched,
+            is_out: true,
+            ..shown()
+        };
+        let growths = [
+            Growth::Sizes([1234.56; 3]),
+            Growth::Thickness(1234.56),
+            Growth::None,
+        ];
+        let growths = growths.map(Some).into_iter().chain([None]);
+        for (growth, depth) in growths.flat_map(|growth| [(growth, 1234.56), (None, 0.0)]) {
+            let out = Shown {
+                growth,
+                depth,
+                has_arrow: false,
+                ..out.clone()
+            };
+            for centred in [vec![Axis::Z], out.centred.clone()] {
+                let out = Shown {
+                    centred,
+                    ..out.clone()
+                };
+                let space = Rig::new(out).space;
+                assert!(window.contains_rect(space), "{growth:?}, {depth}: {space}");
+            }
+        }
         for words in [
             "Draw on Left side",
             "Centred on the face",
@@ -461,6 +586,41 @@ mod tests {
         rig.click("Right through");
         let last = rig.entered.split_off(rig.entered.len() - 2);
         assert!(last[0].looks_straight && last[1].goes_through);
+    }
+
+    #[test]
+    fn it_can_stand_out_as_part_of_the_piece_or_as_one_of_its_own() {
+        let mut rig = Rig::new(shown());
+        assert!(!rig.screen.shows("Same piece"));
+        rig.click("In");
+        rig.click("Out");
+        let is_out = Entered {
+            is_out: Some(true),
+            ..Entered::default()
+        };
+        assert_eq!(rig.entered, [is_out]);
+        // Then the number can be typed right away.
+        rig.with(|screen, ui| screen.frame(vec![Event::Text("9".into())], ui));
+        assert_eq!(rig.shown.depth, 9.0);
+        let out = Shown {
+            is_out: true,
+            growth: Some(Growth::Length(1050.0)),
+            also: None,
+            behind: Behind::Untouched,
+            can_go_through: false,
+            depth: 30.0,
+            depth_limits: (0.001, 5000.0),
+            ..shown()
+        };
+        let mut rig = Rig::new(out);
+        for words in ["Stands 30 mm out", "Becomes 1050 mm long"] {
+            assert!(rig.screen.shows(words), "{words}");
+        }
+        rig.click("Right through");
+        rig.click("Same piece");
+        assert_eq!(rig.entered, [], "as it is already");
+        rig.click("Separate piece");
+        assert_eq!(rig.entered[0].is_separate, Some(true));
     }
 
     #[test]

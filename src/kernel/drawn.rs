@@ -1,4 +1,4 @@
-//! What a shape that was drawn on a side of a body cuts with.
+//! What a shape that was drawn on a side of a body cuts with, or adds to it.
 
 use glam::{DMat3, DVec3, Vec3};
 
@@ -11,32 +11,34 @@ const ROUNDED: (f64, f64) = (0.01, 1e-5);
 /// How far something that goes right through comes out at the other side, in millimetres.
 const BEYOND: f64 = 1.0;
 
-const NOT_INWARDS: &str = "The shape has to go into the object.";
+const FLAT: &str = "The shape has to go into the object or stand out of it.";
 const NOT_SQUARE: &str = "The shape does not lie on a side of the object.";
 
-/// Makes what takes the room of a drawing out of these, the first of which it is drawn on.
+/// Makes what has the room of a drawing, given what that is about, the first of which it is drawn on.
 pub fn tool(drawing: &Drawing, from: &[&Shape]) -> Outcome<Shape> {
     let (turn, middle) = seat(drawing, from.first().copied())?;
-    let depth = match drawing.pull {
-        Pull::By(by) if by < 0.0 => -by,
-        Pull::By(_) => return Err(NOT_INWARDS.into()),
-        Pull::Through => depth_of(from, middle, -turn.z_axis) + BEYOND,
+    let out = match drawing.pull {
+        Pull::By(0.0) => return Err(FLAT.into()),
+        Pull::By(by) => by,
+        Pull::Through => -(depth_of(from, middle, -turn.z_axis) + BEYOND),
     };
-    let down = -DVec3::Z * depth;
+    let foot = DVec3::Z * out.min(0.0);
+    let height = out.abs();
     // It goes by the looks of what it is cut out of.
     let color = Vec3::ONE;
     let own = match drawing.figure {
         Figure::Rectangle([x, y]) => {
-            let size = DVec3::new(x, y, depth);
-            Shape::cuboid(down - size.with_z(0.0) / 2.0, size, color)?
+            let size = DVec3::new(x, y, height);
+            Shape::cuboid(foot - size.with_z(0.0) / 2.0, size, color)?
         }
-        Figure::Circle { radius } => Shape::cylinder(down, -down, radius, color)?,
+        Figure::Circle { radius } => Shape::cylinder(foot, DVec3::Z * height, radius, color)?,
     };
     Ok(own.carried(turn, middle))
 }
 
 /// How to turn a drawing and where to put its middle, for it to lie exactly on the side that it was
-/// drawn on. Any lower down would leave a skin over the hole.
+/// drawn on. Any lower down would leave a skin over a hole, and any higher up a gap. What stands out
+/// goes along with that side if it is further in or out by now.
 fn seat(drawing: &Drawing, on: Option<&Shape>) -> Outcome<(DMat3, DVec3)> {
     let Drawing { ways, middle, .. } = *drawing;
     check_point(middle)?;
@@ -50,12 +52,21 @@ fn seat(drawing: &Drawing, on: Option<&Shape>) -> Outcome<(DMat3, DVec3)> {
     let faces = faces.filter_map(|face| {
         let (at, normal) = face.project(middle);
         let off = (at - middle).dot(out);
-        let is_it = normal.abs_diff_eq(out, ROUNDED.1) && off.abs() <= ROUNDED.0;
+        let beside = (at - middle - out * off).length();
+        let is_it = if matches!(drawing.pull, Pull::By(by) if by > 0.0) {
+            off.abs() <= ROUNDED.0 || beside < drawing.figure.reach()
+        } else {
+            off.abs() <= ROUNDED.0
+        };
+        let is_it = is_it && normal.abs_diff_eq(out, ROUNDED.1);
         is_it.then_some((off, normal, at))
     });
-    let nearest = faces.min_by(|(_, _, a), (_, _, b)| {
+    // One that it lies on already comes before any other.
+    let nearest = faces.min_by(|(a, _, one), (b, _, other)| {
+        let is_off = |off: f64| off.abs() > ROUNDED.0;
         let distance = |at: &DVec3| at.distance_squared(middle);
-        distance(a).total_cmp(&distance(b))
+        let nearer = distance(one).total_cmp(&distance(other));
+        is_off(*a).cmp(&is_off(*b)).then(nearer)
     });
     let Some((_, out, at)) = nearest else {
         return Ok((turn, middle));
@@ -83,7 +94,7 @@ mod tests {
 
     use super::super::modeler::Modeler;
     use super::super::protocol::{
-        BodyId, Boolean, CutOut, CutSite, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand,
+        Boards, BodyId, Boolean, CutOut, CutSite, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand,
         KernelResult, Reshape,
     };
     use super::*;
@@ -150,6 +161,7 @@ mod tests {
             from: vec![site],
             clearance: None,
             drawn: Some(drawing.into()),
+            is_separate: false,
             reshaped: Vec::new(),
             rows: Vec::new(),
         })
@@ -303,8 +315,8 @@ mod tests {
         };
         let missed = refused(&mut modeler, DVec3::X * 80.0, Pull::Through);
         assert_eq!(missed, (Some(FIRST), MISSED.into()));
-        let out = refused(&mut modeler, DVec3::ZERO, Pull::By(5.0));
-        assert_eq!(out, (Some(FIRST), NOT_INWARDS.into()));
+        let flat = refused(&mut modeler, DVec3::ZERO, Pull::By(0.0));
+        assert_eq!(flat, (Some(FIRST), FLAT.into()));
     }
 
     const MISSED: &str = "The shape misses the object.";
@@ -340,7 +352,7 @@ mod tests {
         let drawing = on_top(&modeler, DVec3::X * 60.0, circle, Pull::Through);
         do_all(&mut modeler, [join]);
         let found = modeler.execute(KernelCommand::FindBoards { body: FIRST });
-        let KernelResult::BoardsFound(FIRST, planks) = found else {
+        let KernelResult::BoardsFound(FIRST, Boards { planks, .. }) = found else {
             panic!("{found:?}");
         };
         let named: Vec<_> = planks.iter().map(|plank| plank.named.0).collect();

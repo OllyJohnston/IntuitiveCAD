@@ -93,6 +93,13 @@ impl Selection {
             .map(|(body, _)| body)
     }
 
+    /// The body that is being put somewhere else, so that how high it is matters even if it is held up.
+    pub fn lifted(&self) -> Option<BodyId> {
+        self.edited()
+            .filter(|(_, edit)| matches!(edit, Edit::Move | Edit::Rotate | Edit::Size))
+            .map(|(body, _)| body)
+    }
+
     pub fn start_edit(&mut self, body: BodyId, edit: Edit) {
         self.select_body(body);
         self.edit = Some(edit);
@@ -270,6 +277,24 @@ mod tests {
         selection.start_edit(BodyId(1), Edit::Move);
         with_ctrl(&mut selection, &[OTHER]);
         assert_eq!(selection.edited(), None);
+    }
+
+    #[test]
+    fn how_high_a_body_is_matters_only_while_that_can_change() {
+        let mut selection = Selection::default();
+        selection.select_body(BodyId(1));
+        assert_eq!(selection.lifted(), None, "it is only selected");
+        for (edit, matters) in [
+            (Edit::Move, true),
+            (Edit::Rotate, true),
+            (Edit::Size, true),
+            (Edit::Repeat, false),
+            (Edit::Cut, false),
+        ] {
+            selection.start_edit(BodyId(1), edit);
+            let expected = matters.then_some(BodyId(1));
+            assert_eq!(selection.lifted(), expected, "{edit:?}");
+        }
     }
 
     #[test]

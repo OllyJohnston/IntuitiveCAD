@@ -1,12 +1,12 @@
-//! Drawing a shape on a flat side of a body and pushing it in, from asking for that until it is kept
-//! or given up.
+//! Drawing a shape on a flat side of a body and pushing it in or pulling it out, from asking for that
+//! until it is kept or given up.
 
 use std::f64::consts::TAU;
 
 use glam::{DVec2, DVec3};
 
 use crate::digging::{Number, Outline};
-use crate::kernel::protocol::{BodyId, CutOut, CutSite, KernelCommand, Plank};
+use crate::kernel::protocol::{Boards, BodyId, CutOut, CutSite, KernelCommand, Plank};
 use crate::shape_maker::SIZE_LIMITS;
 use crate::snap::Snap;
 use crate::units::LengthUnit;
@@ -18,6 +18,7 @@ use crate::viewport::measure::Measure;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::Ray;
 use crate::viewport::side::Side;
+use crate::viewport::stock::Stock;
 
 /// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
 const CLOSE: f64 = 1e-3;
@@ -58,6 +59,19 @@ pub enum Behind {
     Through,
 }
 
+/// What becomes of the size of a piece that a shape stands out of, in millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Growth {
+    /// It takes no larger piece than before.
+    None,
+    /// Only this has changed.
+    Length(f64),
+    Width(f64),
+    Thickness(f64),
+    /// More than one has: all of them, with the longest first.
+    Sizes([f64; 3]),
+}
+
 /// A corner of the box around a shape, or for a circle anywhere on it.
 type Corner = [End; 2];
 
@@ -75,6 +89,9 @@ pub enum Touch {
 #[derive(Clone, Debug)]
 struct Held {
     by: Hold,
+    /// How far out from the side that was taken hold of, for what stands out to stay under the
+    /// pointer.
+    up: f64,
     before: State,
     /// What was cut then.
     chosen: Vec<CutSite>,
@@ -94,6 +111,18 @@ enum Hold {
     Arrow(f64),
 }
 
+/// Where a ray meets the side, or what stands out of it.
+#[derive(Clone, Copy, Debug)]
+struct Met {
+    /// What can be taken hold of there, unless that is where a new shape would start.
+    hold: Option<Hold>,
+    at: DVec2,
+    /// How far out from the side that is.
+    up: f64,
+    /// How far along the ray.
+    distance: f64,
+}
+
 /// All that is there to be changed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct State {
@@ -101,6 +130,8 @@ struct State {
     shape: Option<[DVec2; 2]>,
     /// How far it goes out from the side, which is less than nothing into the body.
     pull: f64,
+    /// Whether it is to stand out, as `pull` does not say that while there is none.
+    is_out: bool,
     /// Whether it goes right through instead, however thick the body is there.
     is_through: bool,
     /// The edges that it is measured from.
@@ -121,8 +152,12 @@ pub struct Sketching {
     pub made_of: Option<Material>,
     /// The boards that it was merged from, once the kernel has said.
     planks: Option<Vec<Plank>>,
+    /// The piece that all of it takes, once it has said that too.
+    stock: Option<Stock>,
     /// Those that are cut, starting with the one that is drawn on.
     chosen: Vec<CutSite>,
+    /// Whether what stands out is a piece of its own.
+    pub is_separate: bool,
     /// Where drawing began, or the menu was opened.
     near: DVec2,
     manner: Manner,
@@ -154,11 +189,14 @@ impl Sketching {
             whole,
             made_of,
             planks: None,
+            stock: None,
             chosen: Vec::new(),
+            is_separate: false,
             manner,
             state: State {
                 shape: None,
                 pull: 0.0,
+                is_out: false,
                 is_through: false,
                 edges: [End::Min; 2],
             },
@@ -177,9 +215,10 @@ impl Sketching {
         &self.side
     }
 
-    /// Takes note of the boards that the body was merged from.
-    pub fn hear(&mut self, planks: Vec<Plank>) {
-        self.planks = Some(planks);
+    /// Takes note of what the body was made from.
+    pub fn hear(&mut self, boards: Boards) {
+        self.stock = Some(boards.stock);
+        self.planks = Some(boards.planks);
         self.choose_plank_at(self.near);
     }
 
@@ -223,8 +262,17 @@ impl Sketching {
         first.map(|(plank, _)| plank)
     }
 
+    /// The boards that this is for. What stands out does so of only one.
+    fn worked_on(&self) -> &[CutSite] {
+        let count = if self.is_out() { 1 } else { usize::MAX };
+        &self.chosen[..self.chosen.len().min(count)]
+    }
+
     /// Cuts the board that a ray meets as well, or no longer does. The one drawn on stays.
     pub fn toggle(&mut self, ray: Ray) {
+        if self.is_out() {
+            return;
+        }
         let Some(site) = self.plank_under(ray).map(|plank| plank.site) else {
             return;
         };
@@ -236,10 +284,10 @@ impl Sketching {
         self.look_behind();
     }
 
-    /// What the boards that are cut were made as, starting with the one drawn on. There are none unless
+    /// What the boards that this is for were made as, starting with the one drawn on. There are none unless
     /// the body was merged.
     pub fn named(&self) -> impl Iterator<Item = &(BodyId, Option<String>)> {
-        self.chosen.iter().filter_map(|site| {
+        self.worked_on().iter().filter_map(|site| {
             let mut planks = self.planks.iter().flatten();
             Some(&planks.find(|plank| plank.site == *site)?.named)
         })
@@ -255,7 +303,7 @@ impl Sketching {
             vec![&self.whole]
         } else {
             let planks = self.planks.iter().flatten();
-            let planks = planks.filter(|plank| self.chosen.contains(&plank.site));
+            let planks = planks.filter(|plank| self.worked_on().contains(&plank.site));
             planks.flat_map(|plank| &plank.meshes).collect()
         };
         // What is cut may be much narrower than the shape.
@@ -293,7 +341,8 @@ impl Sketching {
 
     pub fn behind(&self) -> Behind {
         let depth = self.depth();
-        let Some(thickness) = self.thickness().filter(|_| depth > 0.0) else {
+        let is_in = !self.is_out() && depth > 0.0;
+        let Some(thickness) = self.thickness().filter(|_| is_in) else {
             return Behind::Untouched;
         };
         if depth + CLOSE >= thickness {
@@ -379,20 +428,61 @@ impl Sketching {
         sizes.into_iter().chain(distances).collect()
     }
 
-    /// How deep it goes, as a number by itself. That is never further than there is anything to cut.
+    /// Whether it is to stand out of the side instead of going into it.
+    pub fn is_out(&self) -> bool {
+        self.state.is_out
+    }
+
+    /// Has it go the other way, as far as it did this way if there is so much to go into.
+    pub fn set_out(&mut self, is_out: bool) {
+        if is_out != self.is_out() {
+            let depth = self.depth();
+            self.turn(is_out);
+            let deepest = self.depth_limits().1;
+            self.set_depth(depth.min(deepest));
+        }
+    }
+
+    /// Goes one way or the other from now on, starting level with the side.
+    fn turn(&mut self, is_out: bool) {
+        self.state = State {
+            pull: 0.0,
+            is_out,
+            is_through: false,
+            ..self.state
+        };
+        self.look_behind();
+    }
+
+    /// How far it goes the way that it does, as a number by itself. Inwards that is never further than
+    /// there is anything to cut.
     pub fn depth(&self) -> f64 {
-        let depth = -self.state.pull;
-        match self.thickness() {
+        let depth = self.state.pull.abs();
+        match self.thickness().filter(|_| !self.is_out()) {
             Some(thickness) if self.state.is_through || depth > thickness => thickness,
             _ => depth,
         }
     }
 
+    /// The same, but less than nothing into the body.
+    fn out(&self) -> f64 {
+        if self.is_out() {
+            self.depth()
+        } else {
+            -self.depth()
+        }
+    }
+
     pub fn depth_limits(&self) -> (f64, f64) {
-        (SIZE_LIMITS.0, self.thickness().unwrap_or(SIZE_LIMITS.1))
+        let thickness = self.thickness().filter(|_| !self.is_out());
+        (SIZE_LIMITS.0, thickness.unwrap_or(SIZE_LIMITS.1))
     }
 
     pub fn set_depth(&mut self, depth: f64) {
+        if self.is_out() {
+            self.state.pull = depth;
+            return;
+        }
         self.state.pull = -depth;
         self.state.is_through = self
             .thickness()
@@ -401,13 +491,39 @@ impl Sketching {
 
     /// Whether there is anything for it to go through.
     pub fn can_go_through(&self) -> bool {
-        self.thickness().is_some()
+        !self.is_out() && self.thickness().is_some()
     }
 
     pub fn go_through(&mut self) {
-        if let Some(thickness) = self.thickness() {
+        if let Some(thickness) = self.thickness().filter(|_| !self.is_out()) {
             self.set_depth(thickness);
         }
+    }
+
+    /// What becomes of the size of what it is drawn on, if it stands out as part of that.
+    pub fn growth(&self) -> Option<Growth> {
+        let drawing = self
+            .drawing()
+            .filter(|_| self.is_out() && !self.is_separate)?;
+        let [on] = self.worked_on() else {
+            return None;
+        };
+        let mut planks = self.planks.iter().flatten();
+        let plank = planks.find(|plank| plank.site == *on);
+        let stock = plank.map(|plank| plank.stock).or(self.stock)?;
+        let [before, after] = [stock, stock.with(&drawing)].map(|stock| {
+            let mut size = stock.size().to_array();
+            size.sort_by(|a, b| b.total_cmp(a));
+            size
+        });
+        let has_grown = |way: usize| after[way] - before[way] > CLOSE;
+        Some(match [0, 1, 2].map(has_grown) {
+            [false, false, false] => Growth::None,
+            [true, false, false] => Growth::Length(after[0]),
+            [false, true, false] => Growth::Width(after[1]),
+            [false, false, true] => Growth::Thickness(after[2]),
+            _ => Growth::Sizes(after),
+        })
     }
 
     fn way(&self, called: Axis) -> usize {
@@ -495,14 +611,76 @@ impl Sketching {
         self.look_behind();
     }
 
-    /// Where the ray meets the side, if that is where anything can be taken hold of.
-    fn under(&self, ray: Ray) -> Option<(Option<Hold>, DVec2, f64)> {
+    /// Where the ray meets the side or what stands out of it, if that is where anything can be taken
+    /// hold of.
+    fn under(&self, ray: Ray) -> Option<Met> {
+        let raised = self.state.shape.filter(|_| self.is_out());
+        if let Some(met) = raised.and_then(|shape| self.raised_under(shape, ray)) {
+            return Some(met);
+        }
         let (at, distance) = self.side.met(ray)?;
         let hold = self.state.shape.and_then(|shape| {
             let corner = self.corner_at(shape, at).map(Hold::Corner);
             corner.or_else(|| self.is_in(shape, at).then_some(Hold::Shape(at)))
         });
-        (hold.is_some() || self.side.has(at)).then_some((hold, at, distance))
+        (hold.is_some() || self.side.has(at)).then_some(Met {
+            hold,
+            at,
+            up: 0.0,
+            distance,
+        })
+    }
+
+    /// Where the ray first meets a shape that stands out.
+    fn raised_under(&self, shape: [DVec2; 2], ray: Ray) -> Option<Met> {
+        let top = self.depth();
+        let (over, distance) = self.met_at(ray, top)?;
+        if let Some(corner) = self.corner_at(shape, over) {
+            return Some(Met {
+                hold: Some(Hold::Corner(corner)),
+                at: over,
+                up: top,
+                distance,
+            });
+        }
+        let (foot, _) = self.side.met(ray)?;
+        let up = top * (1.0 - self.enters(shape, [over, foot])?);
+        let (at, distance) = self.met_at(ray, up)?;
+        Some(Met {
+            hold: Some(Hold::Shape(at)),
+            at,
+            up,
+            distance,
+        })
+    }
+
+    /// Where the ray meets what is level with the side, but this far out, and how far along that is.
+    fn met_at(&self, ray: Ray, up: f64) -> Option<(DVec2, f64)> {
+        let origin = ray.origin - self.side.out() * up;
+        self.side.met(Ray { origin, ..ray })
+    }
+
+    /// How much of the way from one place to another there is before the shape, if that is met at all.
+    fn enters(&self, [min, max]: [DVec2; 2], [from, to]: [DVec2; 2]) -> Option<f64> {
+        if self.is_in([min, max], from) {
+            return Some(0.0);
+        }
+        let along = to - from;
+        let (enter, leave) = match self.manner.kind {
+            Kind::Rectangle => {
+                let [one, other] = [(min - from) / along, (max - from) / along];
+                let (enter, leave) = (one.min(other), one.max(other));
+                (enter.max_element(), leave.min_element())
+            }
+            Kind::Circle => {
+                let off = from - min.midpoint(max);
+                let radius = (max - min).x / 2.0;
+                let (a, b) = (along.length_squared(), off.dot(along));
+                let root = (b * b - a * (off.length_squared() - radius * radius)).sqrt();
+                ((-b - root) / a, (-b + root) / a)
+            }
+        };
+        (enter <= leave && (0.0..=1.0).contains(&enter)).then_some(enter)
     }
 
     fn is_in(&self, [min, max]: [DVec2; 2], at: DVec2) -> bool {
@@ -534,16 +712,16 @@ impl Sketching {
 
     /// How far along the ray there is something to take hold of, or to draw on.
     pub fn grip_under(&self, ray: Ray) -> Option<f64> {
-        self.under(ray).map(|(_, _, distance)| distance)
+        self.under(ray).map(|met| met.distance)
     }
 
     /// What the pointer would take hold of there.
     pub fn touched(&self, ray: Ray) -> Option<Touch> {
-        let (hold, at, _) = self.under(ray)?;
+        let Met { hold, at, up, .. } = self.under(ray)?;
         let middle = self.state.shape.map(|[min, max]| min.midpoint(max));
         Some(match hold.zip(middle) {
             Some((Hold::Corner(_), middle)) => {
-                Touch::Corner(self.side.place(at, 0.0), self.side.place(middle, 0.0))
+                Touch::Corner(self.side.place(at, up), self.side.place(middle, up))
             }
             Some(_) => Touch::Shape,
             None => Touch::Blank,
@@ -553,18 +731,20 @@ impl Sketching {
     /// Takes hold of the shape or its arrow, or starts a new one.
     pub fn grab(&mut self, ray: Ray, is_on_arrow: bool, snap: Snap, unit: LengthUnit) {
         let by = if is_on_arrow {
-            self.out_at(ray).map(Hold::Arrow)
+            self.out_at(ray).map(|out| (Hold::Arrow(out), 0.0))
         } else {
-            self.under(ray).map(|(hold, pressed, _)| {
-                hold.unwrap_or_else(|| Hold::New {
-                    from: self.start_at(pressed, snap, unit),
-                    pressed,
-                })
+            self.under(ray).map(|Met { hold, at, up, .. }| {
+                let new = || Hold::New {
+                    from: self.start_at(at, snap, unit),
+                    pressed: at,
+                };
+                (hold.unwrap_or_else(new), up)
             })
         };
-        self.state.pull = -self.depth();
-        self.held = by.map(|by| Held {
+        self.state.pull = self.out();
+        self.held = by.map(|(by, up)| Held {
             by,
+            up,
             before: self.state,
             chosen: self.chosen.clone(),
         });
@@ -634,7 +814,7 @@ impl Sketching {
 
     /// Follows the pointer.
     pub fn drag(&mut self, ray: Ray, snap: Snap, unit: LengthUnit) {
-        let Some(&Held { by, before, .. }) = self.held.as_ref() else {
+        let Some(&Held { by, up, before, .. }) = self.held.as_ref() else {
             return;
         };
         if let Hold::Arrow(from) = by {
@@ -643,7 +823,7 @@ impl Sketching {
             }
             return;
         }
-        let Some((at, _)) = self.side.met(ray) else {
+        let Some((at, _)) = self.met_at(ray, up) else {
             return;
         };
         let shape = match (by, before.shape) {
@@ -671,7 +851,7 @@ impl Sketching {
         self.measure_from_nearest();
         match by {
             // It may be another board that it is on now.
-            Hold::New { pressed, .. } if self.chosen.len() < 2 => {
+            Hold::New { pressed, .. } if self.worked_on().len() < 2 => {
                 self.near = pressed;
                 self.choose_plank_at(pressed);
             }
@@ -679,13 +859,17 @@ impl Sketching {
         }
     }
 
+    /// Has it go this far out, or in if that is less than nothing.
     fn pull_to(&mut self, out: f64, snap: Snap, unit: LengthUnit) {
-        let deepest = self.depth_limits().1;
-        let depth = -out;
-        let through = self.pulled(depth, &[deepest], snap);
-        let depth = through.unwrap_or_else(|| snap.round(depth, unit));
-        // It stops level with the side, as there is nothing to pull it out for yet.
-        self.set_depth(depth.clamp(0.0, deepest));
+        let by = snap.round(out, unit);
+        if by != 0.0 && (by > 0.0) != self.is_out() {
+            self.turn(by > 0.0);
+        }
+        let farthest = self.depth_limits().1;
+        let depth = if self.is_out() { out } else { -out };
+        let through = self.pulled(depth, &[farthest], snap);
+        let depth = through.unwrap_or(if self.is_out() { by } else { -by });
+        self.set_depth(depth.clamp(0.0, farthest));
     }
 
     /// A shape from one of its corners, or its middle, to where the pointer is. There is none of it if
@@ -776,13 +960,13 @@ impl Sketching {
         }
     }
 
-    /// The shape as it is to be cut, once it goes in at all.
+    /// The shape as it is to be cut or added, once it goes anywhere at all.
     fn drawing(&self) -> Option<Drawing> {
         let [min, max] = self.state.shape?;
         let depth = self.depth();
         let pull = match self.behind() {
             Behind::Through => Pull::Through,
-            _ if depth >= SIZE_LIMITS.0 => Pull::By(-depth),
+            _ if depth >= SIZE_LIMITS.0 => Pull::By(self.out()),
             _ => return None,
         };
         Some(Drawing {
@@ -798,16 +982,17 @@ impl Sketching {
         })
     }
 
-    /// What to ask of the kernel to have it cut, as soon as there is anything to cut.
+    /// What to ask of the kernel to have it cut or added, as soon as there is anything of it.
     pub fn command(&self) -> Option<KernelCommand> {
         if self.chosen.is_empty() {
             return None;
         }
         Some(KernelCommand::CutWith(CutOut {
             cutter: self.cutter,
-            from: self.chosen.clone(),
+            from: self.worked_on().to_vec(),
             clearance: None,
             drawn: Some(self.drawing()?.into()),
+            is_separate: self.is_out() && self.is_separate,
             reshaped: Vec::new(),
             rows: Vec::new(),
         }))
@@ -820,7 +1005,7 @@ impl Sketching {
         let out = self.side.out();
         let across = Axis::ALL.into_iter();
         let mut across = across.filter(|axis| !self.side.called.contains(axis));
-        let foot = self.side.place(min.midpoint(max), -self.depth());
+        let foot = self.side.place(min.midpoint(max), self.out());
         Some((foot, out, across.next()?))
     }
 
@@ -871,7 +1056,7 @@ impl Sketching {
         left.map(|ends| ends.map(at)).collect()
     }
 
-    /// The edges of the shape, and of all that it goes into.
+    /// The edges of the shape, and of all that it goes into or that stands out.
     pub fn outline(&self, eye: DVec3) -> Outline {
         let Some(shape) = self.state.shape else {
             return Outline::default();
@@ -894,11 +1079,17 @@ impl Sketching {
             from.zip(to).map(|(from, to)| [from, to]).collect()
         };
         let near = round(0.0);
-        let pull = -self.depth();
+        let pull = self.out();
         if pull == 0.0 {
+            let (foot, opening) = if self.is_out() {
+                (near, Vec::new())
+            } else {
+                (Vec::new(), near)
+            };
             return Outline {
-                opening: near,
-                inside: Vec::new(),
+                foot,
+                opening,
+                ..Outline::default()
             };
         }
         let far = round(pull);
@@ -906,6 +1097,13 @@ impl Sketching {
             Kind::Rectangle => near.iter().zip(&far).map(|(a, b)| [a[0], b[0]]).collect(),
             Kind::Circle => Vec::new(),
         };
+        if self.is_out() {
+            return Outline {
+                foot: near,
+                inside: [far, down].concat(),
+                ..Outline::default()
+            };
+        }
         // Seen from the other side of the body, it opens there.
         let middle = self.side.place(shape[0].midpoint(shape[1]), pull / 2.0);
         let is_behind = (eye - middle).dot(self.side.out()) < 0.0;
@@ -917,6 +1115,7 @@ impl Sketching {
         Outline {
             opening,
             inside: [other, down].concat(),
+            ..Outline::default()
         }
     }
 
@@ -1013,6 +1212,7 @@ mod tests {
     use crate::kernel::protocol::{BoardRef, PartId, StepId};
     use crate::shape_maker::Placed;
     use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::frame::OwnBox;
 
     const MM: LengthUnit = LengthUnit::Millimetre;
     const FREE: Snap = Snap {
@@ -1028,8 +1228,14 @@ mod tests {
         .preview()
     }
 
+    fn stock_of(mesh: &Mesh) -> Stock {
+        let contact = FloorContact::of(mesh).expect("not empty");
+        Stock::of(&OwnBox::of(mesh, &contact))
+    }
+
     fn drawing_on(mesh: Mesh, out: DVec3, manner: Manner) -> Sketching {
         let contact = FloorContact::of(&mesh).expect("not empty");
+        let stock = stock_of(&mesh);
         let numbers = mesh.vertices.iter().map(|vertex| vertex.face);
         let mut sides = numbers.filter_map(|face| Side::new(&mesh, &contact, face));
         let side = sides.find(|side| side.out().dot(out) > 0.999);
@@ -1037,7 +1243,10 @@ mod tests {
         let near = side.as_ref().expect("a side").place(DVec2::ZERO, 0.0);
         let mut drawn = Sketching::start(ids, side.expect("a side"), (mesh, None), near, manner);
         drawn.look(4.0, false);
-        drawn.hear(Vec::new());
+        drawn.hear(Boards {
+            stock,
+            planks: Vec::new(),
+        });
         drawn
     }
 
@@ -1226,14 +1435,135 @@ mod tests {
         };
         assert_eq!((cut.cutter, cut.from), (BodyId(9), vec![site]));
 
-        // Not out of the side, and no further than there is anything.
-        pull(&mut drawn, [18.0, 90.0]);
-        assert_eq!((drawn.depth(), drawn.command()), (0.0, None));
+        // No further than there is anything.
         pull(&mut drawn, [30.0, -90.0]);
         assert_eq!((drawn.depth(), drawn.behind()), (18.0, Behind::Through));
         assert_eq!(drawn.drawing().map(|shape| shape.pull), Some(Pull::Through));
         drawn.set_depth(4.5);
         assert_eq!(drawn.behind(), Behind::Leaves(13.5));
+    }
+
+    #[test]
+    fn the_same_drag_goes_through_the_side_and_pulls_it_out() {
+        let snap = Snap::default();
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drag(&mut drawn, [20.0, 20.0], [60.0, 40.0], snap);
+        drawn.look(1.0, false);
+        drawn.go_through();
+        let across = |z: f64| Ray {
+            origin: DVec3::new(40.0, -300.0, z),
+            direction: DVec3::Y,
+        };
+        drawn.grab(across(30.0), true, snap, MM);
+        drawn.drag(across(48.0), snap, MM);
+        assert_eq!((drawn.depth(), drawn.command()), (0.0, None));
+        drawn.drag(across(77.7), snap, MM);
+        assert_eq!((drawn.is_out(), drawn.depth()), (true, 30.0));
+        assert!(!drawn.can_go_through() && drawn.behind() == Behind::Untouched);
+        assert_eq!(
+            drawn.drawing().map(|shape| shape.pull),
+            Some(Pull::By(30.0))
+        );
+        assert_eq!(drawn.growth(), Some(Growth::Thickness(48.0)));
+        let tip = drawn.tip().map(|(tip, out, _)| (tip, out));
+        assert_eq!(tip, Some((DVec3::new(40.0, 30.0, 48.0), DVec3::Z)));
+        let outline = drawn.outline(DVec3::splat(500.0));
+        let level = |lines: &[[DVec3; 2]], z: f64| lines.iter().all(|[a, b]| a.z == z && b.z == z);
+        assert!(level(&outline.foot, 18.0) && outline.foot.len() == 4);
+        assert!(outline.opening.is_empty() && level(&outline.inside[..4], 48.0));
+
+        // Back in with the same drag, and as it was if that is given up.
+        drawn.drag(across(36.0), snap, MM);
+        assert_eq!(drawn.behind(), Behind::Leaves(6.0));
+        drawn.let_go(true);
+        assert_eq!(drawn.behind(), Behind::Through);
+
+        // By its button, which keeps the number if there is as much to go into.
+        drawn.set_out(true);
+        assert_eq!((drawn.is_out(), drawn.depth()), (true, 18.0));
+        drawn.set_depth(500.0);
+        drawn.set_out(false);
+        assert_eq!((drawn.is_out(), drawn.depth()), (false, 18.0));
+    }
+
+    #[test]
+    fn what_stands_out_is_taken_hold_of_where_it_is_seen() {
+        for kind in [Kind::Rectangle, Kind::Circle] {
+            let mut drawn = on_top(kind, true);
+            drag(&mut drawn, [40.0, 30.0], [60.0, 50.0], FREE);
+            drawn.set_out(true);
+            drawn.set_depth(30.0);
+            drawn.look(1.0, false);
+            let middle = |drawn: &Sketching| {
+                let [min, max] = drawn.state.shape.expect("a shape");
+                min.midpoint(max)
+            };
+            assert!(middle(&drawn).abs_diff_eq(DVec2::new(40.0, 30.0), 1e-9));
+            // Slanting down along Y, onto this place.
+            let onto = |at: DVec3| Ray {
+                origin: at - DVec3::new(0.0, 3.0, -4.0) * 100.0,
+                direction: DVec3::new(0.0, 0.6, -0.8),
+            };
+            let half = drawn.state.shape.map(|[min, max]| (max - min).x / 2.0);
+            let front = 30.0 - half.expect("a shape");
+            let on_top = DVec3::new(40.0, 30.0, 48.0);
+            let on_side = DVec3::new(40.0, front, 40.0);
+            for from in [on_top, on_side] {
+                let grip = drawn.grip_under(onto(from)).expect("something there");
+                assert!((grip - 500.0).abs() < 1e-6, "{kind:?}: {grip}");
+                assert_eq!(drawn.touched(onto(from)), Some(Touch::Shape));
+                drawn.grab(onto(from), false, FREE, MM);
+                drawn.drag(onto(from + DVec3::new(30.0, 20.0, 0.0)), FREE, MM);
+                let moved = middle(&drawn);
+                assert!(moved.abs_diff_eq(DVec2::new(70.0, 50.0), 1e-6), "{moved}");
+                drawn.let_go(true);
+            }
+            // Its furthest edge, as seen on top.
+            let edge = DVec3::new(40.0 + half.expect("a shape"), 30.0, 48.0);
+            let corner = match kind {
+                Kind::Rectangle => edge + DVec3::Y * 20.0,
+                Kind::Circle => edge,
+            };
+            assert!(
+                matches!(drawn.touched(onto(corner)), Some(Touch::Corner(at, _)) if at.z == 48.0)
+            );
+            // Beside it there is only the side.
+            let beside = onto(DVec3::new(120.0, 30.0, 18.0));
+            assert_eq!(drawn.touched(beside), Some(Touch::Blank));
+        }
+    }
+
+    #[test]
+    fn it_says_which_of_the_sizes_becomes_larger() {
+        // On the end of a board that lies along X, 100 mm wide and 18 mm thick.
+        let mesh = board([0.0; 3], [200.0, 100.0, 18.0]);
+        let mut drawn = drawing_on(mesh, DVec3::X, Manner::default());
+        let at = |y: f64, z: f64| Ray {
+            origin: DVec3::new(500.0, y, z),
+            direction: DVec3::NEG_X,
+        };
+        drawn.look(1.0, false);
+        drawn.grab(at(20.0, 4.0), false, FREE, MM);
+        drawn.drag(at(80.0, 14.0), FREE, MM);
+        drawn.let_go(false);
+        assert_eq!(drawn.growth(), None, "not before it stands out");
+        drawn.set_out(true);
+        drawn.set_depth(30.0);
+        assert_eq!(drawn.growth(), Some(Growth::Length(230.0)));
+        let Some(KernelCommand::CutWith(cut)) = drawn.command() else {
+            panic!("nothing to add")
+        };
+        assert!(cut.is_raised() && !cut.is_separate);
+        // Over the edge, which makes it wider as well.
+        drawn.set(Number::Distance(Axis::Y), -10.0);
+        let sizes = [230.0, 110.0, 18.0];
+        assert_eq!(drawn.growth(), Some(Growth::Sizes(sizes)));
+        drawn.is_separate = true;
+        assert_eq!(drawn.growth(), None);
+        let Some(KernelCommand::CutWith(cut)) = drawn.command() else {
+            panic!("nothing to add")
+        };
+        assert!(cut.adds_body());
     }
 
     #[test]
@@ -1320,6 +1650,7 @@ mod tests {
         let planks = boards.into_iter().zip(0..).map(|(mesh, board)| Plank {
             site: site(board),
             named: (BodyId(board + 20), None),
+            stock: stock_of(&mesh),
             meshes: vec![mesh],
         });
         let mut drawn = on_top(Kind::Rectangle, false);
@@ -1328,7 +1659,10 @@ mod tests {
         drag(&mut drawn, [120.0, 20.0], [160.0, 60.0], Snap::default());
         drawn.go_through();
         assert_eq!(drawn.command(), None, "not before it is known which");
-        drawn.hear(planks.collect());
+        drawn.hear(Boards {
+            stock: drawn.stock.expect("known"),
+            planks: planks.collect(),
+        });
         assert_eq!(drawn.chosen, [site(1)]);
         drawn.go_through();
         assert_eq!(drawn.depth(), 18.0);
@@ -1340,6 +1674,18 @@ mod tests {
         });
         assert_eq!(drawn.chosen, [site(1), site(2)]);
         assert_eq!((drawn.depth(), drawn.behind()), (38.0, Behind::Through));
+        assert_eq!(drawn.named().count(), 2);
+        // Only the one drawn on can have it stand out.
+        drawn.set_out(true);
+        let Some(KernelCommand::CutWith(cut)) = drawn.command() else {
+            panic!("nothing to add")
+        };
+        assert_eq!((cut.from, drawn.named().count()), (vec![site(1)], 1));
+        assert_eq!(
+            drawn.growth(),
+            Some(Growth::Thickness(18.0 + drawn.depth()))
+        );
+        drawn.set_out(false);
         assert_eq!(drawn.named().count(), 2);
         // A click on the side does that too, and undoes it, but never for the one that is drawn on.
         drag(&mut drawn, [50.0, 50.0], [50.0, 50.0], Snap::default());

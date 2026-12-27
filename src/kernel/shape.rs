@@ -124,7 +124,7 @@ impl Shape {
     }
 
     /// What the body is made of, or the oldest part of it if that is not all the same.
-    fn finish(&self) -> Option<Finish> {
+    pub fn finish(&self) -> Option<Finish> {
         let oldest = self.names.faces.values().min()?;
         self.finishes.get(oldest).copied()
     }

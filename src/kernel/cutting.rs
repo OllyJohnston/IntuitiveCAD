@@ -9,7 +9,8 @@ use glam::DVec3;
 
 use super::drawn;
 use super::parts::Assemblies;
-use super::protocol::{Bite, BodyId, CutChecked, CutOut, CutPlan, CutSite, Plank, Reshape};
+use super::protocol::{Bite, Boards, BodyId, CutChecked, CutOut, CutPlan, CutSite, Plank, Reshape};
+use super::raised;
 use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body, Made, draw};
 use super::tessellator::mesh_of;
@@ -21,6 +22,7 @@ use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::Part;
 use crate::viewport::sizes::{Sizes, round_about};
+use crate::viewport::stock::Stock;
 
 const GONE: &str = "That object is no longer there.";
 const BOARD_GONE: &str = "A part that it cuts is no longer there.";
@@ -32,6 +34,9 @@ const CLOSE: f64 = 1e-3;
 
 /// Cuts all that there is to cut, or nothing if any of that is not possible.
 pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
+    if cut.is_raised() {
+        return raised::carry_out(cut, bodies, assemblies);
+    }
     let cutter = &cutter_of(cut, |body| bodies.get(&body))?;
     let mut jobs = Vec::new();
     for (id, sites) in by_body(&cut.from) {
@@ -255,8 +260,17 @@ pub fn check(plan: CutPlan, bodies: &Bodies, assemblies: &Assemblies) -> Outcome
     })
 }
 
-/// Finds the boards that a body was merged from, if it was.
-pub fn planks_of(body: BodyId, assemblies: &Assemblies) -> Outcome<Vec<Plank>> {
+/// Finds what a body was made from, and the boards that it was merged from if it was.
+pub fn boards_of(id: BodyId, bodies: &Bodies, assemblies: &Assemblies) -> Outcome<Boards> {
+    let body = bodies.get(&id).ok_or(GONE)?;
+    let itself = || Stock::of(&OwnBox::of(&body.mesh, &body.contact));
+    Ok(Boards {
+        stock: assemblies.stock(id).unwrap_or_else(itself),
+        planks: planks_of(id, assemblies)?,
+    })
+}
+
+fn planks_of(body: BodyId, assemblies: &Assemblies) -> Outcome<Vec<Plank>> {
     let boards = assemblies.boards(body)?.into_iter().map(|board| {
         let meshes = board.shapes.iter().map(mesh_of).collect::<Result<_, _>>();
         Ok(Plank {
@@ -266,6 +280,7 @@ pub fn planks_of(body: BodyId, assemblies: &Assemblies) -> Outcome<Vec<Plank>> {
             },
             named: board.named,
             meshes: meshes.map_err(explain)?,
+            stock: board.stock,
         })
     });
     boards.collect()
@@ -500,6 +515,7 @@ mod tests {
             from: kept.map(|(_, bite)| bite.site).collect(),
             clearance,
             drawn: None,
+            is_separate: false,
             reshaped: Vec::new(),
             rows: Vec::new(),
         });
@@ -757,6 +773,7 @@ mod tests {
                 from: vec![site],
                 clearance: None,
                 drawn: None,
+                is_separate: false,
                 reshaped: Vec::new(),
                 rows: Vec::new(),
             });

@@ -334,8 +334,9 @@ impl Step {
 mod tests {
     use glam::{DVec3, Vec3};
 
-    use super::super::protocol::{Boolean, CutOut};
+    use super::super::protocol::Boolean;
     use super::*;
+    use crate::kernel::protocol::CutOut;
 
     const BLOCK: BodyId = BodyId(1);
 
@@ -624,6 +625,7 @@ mod tests {
             from: Vec::new(),
             clearance: None,
             drawn: None,
+            is_separate: false,
             reshaped: Vec::new(),
             rows: Vec::new(),
         }));

@@ -365,10 +365,12 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             };
             [what, format!("with {}", listed(&row.others))]
         }
-        KernelCommand::CutWith(CutOut {
-            drawn: Some(drawing),
-            ..
-        }) => {
+        KernelCommand::CutWith(
+            cut @ CutOut {
+                drawn: Some(drawing),
+                ..
+            },
+        ) => {
             let across = match drawing.figure {
                 Figure::Rectangle([one, other]) => {
                     let sides = [one.max(other), one.min(other)].map(|side| unit.figure(side));
@@ -377,13 +379,19 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                 Figure::Circle { radius } => format!("Ø {}", unit.describe(2.0 * radius)),
             };
             let depth = match drawing.pull {
+                Pull::By(out) if out > 0.0 => format!("{} out", unit.describe(out)),
                 Pull::By(by) => format!("{} deep", unit.describe(by.abs())),
                 Pull::Through => "right through".to_owned(),
             };
-            [
-                format!("Cut {name} into {}", listed(&row.others)),
-                format!("{across}, {depth}"),
-            ]
+            let on = listed(&row.others);
+            let what = if cut.adds_body() {
+                format!("Add {name} on {on}")
+            } else if cut.is_raised() {
+                format!("Raise {name} on {on}")
+            } else {
+                format!("Cut {name} into {on}")
+            };
+            [what, format!("{across}, {depth}")]
         }
         KernelCommand::CutWith(cut) => {
             let room = match cut.clearance {
@@ -818,6 +826,7 @@ mod tests {
                 from: Vec::new(),
                 clearance,
                 drawn: None,
+                is_separate: false,
                 reshaped: Vec::new(),
                 rows: Vec::new(),
             };
@@ -830,7 +839,7 @@ mod tests {
         assert_eq!(cut(Some(0.0)), format!("{used_up}, which stays"));
         let room = format!("{used_up}, which stays with 0.2 mm clearance");
         assert_eq!(cut(Some(0.2)), room);
-        let drawn = |figure, pull| {
+        let drawn_as = |is_separate, figure, pull| {
             let cut = CutOut {
                 cutter: BodyId(6),
                 from: Vec::new(),
@@ -844,6 +853,7 @@ mod tests {
                     }
                     .into(),
                 ),
+                is_separate,
                 reshaped: Vec::new(),
                 rows: Vec::new(),
             };
@@ -851,6 +861,11 @@ mod tests {
             row.others = vec!["box 2".into()];
             describe(&row, UNIT).join(" | ")
         };
+        let drawn = |figure, pull| drawn_as(false, figure, pull);
+        let tenon = drawn(Figure::Rectangle([60.0, 10.0]), Pull::By(30.0));
+        assert_eq!(tenon, "Raise box 1 on box 2 | 60 × 10 mm, 30 mm out");
+        let tab = drawn_as(true, Figure::Circle { radius: 5.0 }, Pull::By(30.0));
+        assert_eq!(tab, "Add box 1 on box 2 | Ø 10 mm, 30 mm out");
         let pocket = drawn(Figure::Rectangle([20.0, 40.0]), Pull::By(-12.0));
         assert_eq!(pocket, "Cut box 1 into box 2 | 40 × 20 mm, 12 mm deep");
         let bore = drawn(Figure::Circle { radius: 10.0 }, Pull::Through);

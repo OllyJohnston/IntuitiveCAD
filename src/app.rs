@@ -391,6 +391,8 @@ struct Session {
     image: Option<MirrorImage>,
     /// The bodies shown as that would leave them.
     dug: Vec<BodyId>,
+    /// The body that is about to be made of what was drawn, to select once it is there.
+    drawn_out: Option<BodyId>,
     trials: Trials,
     support: Support,
     merger: Merger,
@@ -494,6 +496,7 @@ impl Session {
             repeated: None,
             image: None,
             dug: Vec::new(),
+            drawn_out: None,
             trials: Trials::default(),
             support: Support::default(),
             merger: Merger::default(),
@@ -583,10 +586,10 @@ impl Session {
             self.mover.hear(&result);
             self.merger.hear(&result);
             self.finder.hear(&result);
-            if let KernelResult::BoardsFound(body, planks) = &result
+            if let KernelResult::BoardsFound(body, boards) = &result
                 && let Some(drawn) = drawn_on(&mut self.digging).filter(|on| on.body() == *body)
             {
-                drawn.hear(planks.clone());
+                drawn.hear(boards.clone());
             }
             match self.carver.hear(&result) {
                 Some(carver::Outcome::Cut(body)) => self.selection.select_body(body),
@@ -628,6 +631,11 @@ impl Session {
                     &self.gpu.device,
                     &mut self.dug,
                 );
+            }
+            if let Some(body) = self.drawn_out.take_if(|_| is_rebuilt || refused.is_some())
+                && bodies.contains(&body)
+            {
+                self.selection.select_body(body);
             }
             let device = &self.gpu.device;
             self.bodies
@@ -701,6 +709,7 @@ impl Session {
         self.finder = Finder::default();
         self.digging = None;
         self.dug.clear();
+        self.drawn_out = None;
         self.repeating = None;
         self.repeated = None;
         self.trials = Trials::default();
@@ -1424,7 +1433,18 @@ impl Session {
                 self.bodies
                     .show_tried(body, trial.changes(), *tried, upload);
             }
-            Err(reason) => self.mover.refuse(body, &reason),
+            Err(reason) => {
+                self.mover.refuse(body, &reason);
+                if drawn_on(&mut self.digging).is_some() {
+                    // What was possible last is somewhere else.
+                    fill_in(
+                        &mut self.bodies,
+                        &self.mover,
+                        &self.gpu.device,
+                        &mut self.dug,
+                    );
+                }
+            }
         }
     }
 
@@ -1457,7 +1477,13 @@ impl Session {
         }
         self.selection.end_edit();
         let trial = trial.filter(|trial| !self.trials.has_refused(trial));
-        if let Some(trial) = &trial
+        if let Some(Trial::Hole(_, command)) = &trial
+            && let KernelCommand::CutWith(cut) = &**command
+            && cut.adds_body()
+        {
+            // The body that it is on is put back as soon as there is another of what was drawn.
+            self.drawn_out = Some(cut.cutter);
+        } else if let Some(trial) = &trial
             && self.trials.is_shown(trial)
         {
             self.dug.drain(..).for_each(|body| self.bodies.accept(body));
@@ -1675,10 +1701,8 @@ impl Session {
         let is_carrying = self.navigator.is_carrying();
         let mut cut_from = Vec::new();
         self.support.follow(&self.bodies);
-        let selected: Vec<_> = self.selection.all().iter().map(|own| own.body).collect();
-        let mut quiet = self
-            .support
-            .quiet(&self.bodies, &self.setup.sheet, &selected);
+        let lifted = self.selection.lifted();
+        let quiet = self.support.quiet(&self.bodies, &self.setup.sheet, lifted);
         let pointed_out = cursor.and_then(|cursor| self.body_pointed_at(&ctx, cursor));
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
@@ -2417,11 +2441,6 @@ impl Session {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
             }
-            // One that is pointed at says how high it is, even where that is nothing to warn of.
-            let pointed_at = [pointed_out, listed].into_iter().flatten();
-            for index in pointed_at.filter_map(|body| self.bodies.index_of(body)) {
-                quiet[index] = false;
-            }
             if let Some(preview) = &self.preview {
                 taken = floor_tags::show(
                     ctx,
@@ -2821,6 +2840,14 @@ impl Session {
             Ask::Change(change) => self.change_from_list(body, change),
             Ask::ChangePart(part, change) => self.change_part(body, part, change),
             Ask::Rename(name) => self.kernel.send(KernelCommand::RenameBody { body, name }),
+            Ask::RenamePart(part, name) => self.kernel.send(KernelCommand::ChangePart {
+                whole: body,
+                part,
+                edit: Box::new(KernelCommand::RenameBody {
+                    body: part.body,
+                    name,
+                }),
+            }),
         }
         self.window.request_redraw();
     }
@@ -3789,6 +3816,9 @@ fn drawn_in(
         centred: drawn.centred(),
         behind: drawn.behind(),
         is_wood: drawn.made_of.is_some_and(wood),
+        is_out: drawn.is_out(),
+        is_separate: drawn.is_separate,
+        growth: drawn.growth().filter(|_| refused.is_none()),
         values: values.collect(),
         depth: drawn.depth(),
         depth_limits: drawn.depth_limits(),

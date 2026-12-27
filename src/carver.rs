@@ -229,6 +229,7 @@ impl Carver {
             from,
             clearance,
             drawn: None,
+            is_separate: false,
             reshaped: Vec::new(),
             rows: Vec::new(),
         }))

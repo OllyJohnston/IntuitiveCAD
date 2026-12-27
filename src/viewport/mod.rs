@@ -32,6 +32,7 @@ pub mod round;
 pub mod sheet;
 pub mod side;
 pub mod sizes;
+pub mod stock;
 pub mod stretch;
 pub mod surroundings;
 pub mod targets;

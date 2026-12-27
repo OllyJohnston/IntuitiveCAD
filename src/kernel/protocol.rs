@@ -1,6 +1,7 @@
 //! What the app asks of the kernel, and what it hears back. All lengths are in millimetres.
 
 use std::collections::HashMap;
+use std::ops::Not;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -12,13 +13,14 @@ use crate::setup::Setup;
 use crate::viewport::axes::Axis;
 use crate::viewport::blends::{Blend, BlendRef, Blending};
 use crate::viewport::changes::{Change, Size};
-use crate::viewport::drawing::Drawing;
+use crate::viewport::drawing::{Drawing, Figure, Pull};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::mirror::Mirror;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::Listed;
+use crate::viewport::stock::Stock;
 use crate::viewport::timber::Mitre;
 use crate::viewport::wedge::Slope;
 
@@ -149,7 +151,8 @@ pub enum KernelCommand {
         tools: Vec<BodyId>,
         operation: Boolean,
     },
-    /// Takes the room that one body has out of others, all in one edit.
+    /// Takes the room that one body has out of others, all in one edit, or has a shape that was drawn
+    /// on one of them stand out of it.
     CutWith(CutOut),
     /// Has a cut come out another way. It goes down in the history just ahead of that cut, and does
     /// nothing by itself.
@@ -241,9 +244,13 @@ pub struct CutOut {
     /// How much room to leave on each side of the cutter, in millimetres, if that is to stay there.
     /// Otherwise it is used up.
     pub clearance: Option<f64>,
-    /// What the cutter is, if it was only drawn on the first of those. There is never a body of that.
+    /// What the cutter is, if it was only drawn on the first of those. There is no body of that, unless
+    /// this adds one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drawn: Option<Box<Drawing>>,
+    /// Whether a shape that stands out becomes a body of its own, instead of one with what it is on.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub is_separate: bool,
     /// What to make of the cutter before that, which comes of the edits ahead of this one.
     #[serde(skip)]
     pub reshaped: Vec<Reshape>,
@@ -253,6 +260,17 @@ pub struct CutOut {
 }
 
 impl CutOut {
+    /// Whether this adds something instead of taking it out.
+    pub fn is_raised(&self) -> bool {
+        let drawn = self.drawn.as_deref();
+        drawn.is_some_and(|drawing| matches!(drawing.pull, Pull::By(by) if by > 0.0))
+    }
+
+    /// Whether this leaves what it is on as it was, and makes another body of what was drawn.
+    pub fn adds_body(&self) -> bool {
+        self.is_raised() && self.is_separate
+    }
+
     /// How far each hole is from the first, which comes first itself. All that there is by then is in
     /// each of the rows, other than what would be where there is one already.
     pub fn places(&self) -> Vec<DVec3> {
@@ -570,8 +588,13 @@ impl KernelCommand {
             Self::CreateBox { .. } => Some("box"),
             Self::CreateCylinder { .. } => Some("cylinder"),
             Self::CreatePrism { .. } => Some("shape"),
-            Self::CutWith(CutOut { drawn, .. }) => {
-                drawn.as_ref().map(|drawing| drawing.figure.name())
+            Self::CutWith(cut) => {
+                let figure = cut.drawn.as_ref()?.figure;
+                Some(match figure {
+                    Figure::Rectangle(_) if cut.adds_body() => "box",
+                    Figure::Circle { .. } if cut.adds_body() => "cylinder",
+                    figure => figure.name(),
+                })
             }
             _ => None,
         }
@@ -682,8 +705,7 @@ pub enum KernelResult {
         fit: Fit,
     },
     CutChecked(Box<CutChecked>),
-    /// The boards of a body, of which there are none unless it was merged.
-    BoardsFound(BodyId, Vec<Plank>),
+    BoardsFound(BodyId, Boards),
     /// The hole that was looked for, if there is one, or why it cannot be changed.
     HoleFound(HoleSpot, Result<Option<Box<Hole>>, String>),
     ExportComplete {
@@ -780,6 +802,15 @@ pub struct CutChecked {
     pub refused: Option<(BodyId, String)>,
 }
 
+/// What a body was made from.
+#[derive(Clone, Debug)]
+pub struct Boards {
+    /// The piece that all of it takes, if that is just one.
+    pub stock: Stock,
+    /// There are none unless it was merged.
+    pub planks: Vec<Plank>,
+}
+
 /// A board of a merged body, which can be cut by itself.
 #[derive(Clone, Debug)]
 pub struct Plank {
@@ -788,6 +819,8 @@ pub struct Plank {
     pub named: (BodyId, Option<String>),
     /// What there is of it, in as many pieces as that is.
     pub meshes: Vec<Mesh>,
+    /// The piece that it takes.
+    pub stock: Stock,
 }
 
 /// What a cut takes out of a body, or out of one of its boards.

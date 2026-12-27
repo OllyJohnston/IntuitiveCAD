@@ -20,12 +20,14 @@ use super::protocol::{
     BodyId, CutOut, Found, HoleChange, HoleEdit, KernelCommand, KernelResult, Merged, PartId, Past,
     SpareCommand, SpareNews, StepId, Tried, Updated,
 };
+use super::raised;
 use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
 use super::steps::{Bodies, Body, Drawn, Made, apply, drafts, draw, inputs, try_out, work_out};
 use super::timeline::{Timeline, Trouble};
 use crate::setup::Setup;
 
+/// Until there is a way to change what was drawn out of something.
 const GONE: &str = "That body is no longer there.";
 const MISSED: &str = "The hole would miss the object.";
 const SOME_MISSED: &str = "Some of the holes would miss the object.";
@@ -152,7 +154,7 @@ impl Modeler {
                 Ok(KernelResult::CutChecked(checked.into()))
             }
             KernelCommand::FindBoards { body } => {
-                let boards = cutting::planks_of(body, &self.assemblies)?;
+                let boards = cutting::boards_of(body, &self.bodies, &self.assemblies)?;
                 Ok(KernelResult::BoardsFound(body, boards))
             }
             KernelCommand::FindHole(spot) => {
@@ -199,7 +201,12 @@ impl Modeler {
     /// Works out what an edit would make of its body.
     fn attempt(&self, edit: &KernelCommand) -> Outcome<Box<Tried>> {
         if let KernelCommand::CutWith(cut) = edit {
-            let made = cutting::carry_out(cut, &self.bodies, &self.assemblies).map_err(in_words)?;
+            let work_out = if cut.is_raised() {
+                raised::shown
+            } else {
+                cutting::carry_out
+            };
+            let made = work_out(cut, &self.bodies, &self.assemblies).map_err(in_words)?;
             let whole = cut.from.first().ok_or(GONE)?.body;
             let made = made
                 .iter()
@@ -862,9 +869,23 @@ mod tests {
         updated(modeler.execute(merge(&[NEXT, LAST])));
         rebuilt(modeler.execute(rename(BLOCK, "Table")));
         assert_eq!(modeler.past().names.of(BLOCK), Some("Table"));
-        let parts = modeler.merged[&BLOCK].parts.iter();
-        let given: Vec<_> = parts.map(|part| part.given.as_deref()).collect();
-        assert_eq!(given, [None, Some("Leg"), None]);
+        let given = |modeler: &Modeler| {
+            let parts = modeler.merged[&BLOCK].parts.iter();
+            parts.map(|part| part.given.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(given(&modeler), [None, Some("Leg".into()), None]);
+        for (index, name) in [(0, "Top"), (2, "Rail")] {
+            let part = modeler.merged[&BLOCK].parts[index].id;
+            let renamed = modeler.execute(KernelCommand::ChangePart {
+                whole: BLOCK,
+                part,
+                edit: rename(part.body, name).into(),
+            });
+            assert_eq!(rebuilt(renamed), nothing);
+        }
+        let all = ["Top", "Leg", "Rail"].map(|name| Some(name.to_owned()));
+        assert_eq!(given(&modeler), all);
+        assert_eq!(modeler.past().names.of(BLOCK), Some("Table"));
         // Taking a name back from before the merge leaves all the rest as it is.
         assert_eq!(rebuilt(switch(&mut modeler, 3, false)), nothing);
         let gone = modeler.execute(rename(NEXT, "Foot"));

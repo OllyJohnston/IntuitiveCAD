@@ -131,6 +131,8 @@ pub struct Outline {
     pub opening: Vec<[DVec3; 2]>,
     /// All that is further in, down to the far end.
     pub inside: Vec<[DVec3; 2]>,
+    /// Round where something that stands out begins.
+    pub foot: Vec<[DVec3; 2]>,
 }
 
 impl Outline {
@@ -145,6 +147,7 @@ impl Outline {
         Self {
             opening: at_each(&self.opening),
             inside: at_each(&self.inside),
+            foot: at_each(&self.foot),
         }
     }
 }
@@ -675,7 +678,11 @@ impl Digging {
             edges.partition(|(shares, _)| shares.iter().all(is_near));
         let [opening, inside] =
             [opening, inside].map(|edges| edges.into_iter().map(|(_, ends)| ends).collect());
-        Outline { opening, inside }
+        Outline {
+            opening,
+            inside,
+            ..Outline::default()
+        }
     }
 
     /// The same as `edges`, by where they are.
@@ -1116,7 +1123,9 @@ mod tests {
         assert!(slanted.is_slanted());
         assert!(slanted.measures(EYE).is_empty());
         assert_eq!(slanted.numbers(), [Number::Diameter]);
-        let Outline { opening, inside } = slanted.outline(EYE);
+        let Outline {
+            opening, inside, ..
+        } = slanted.outline(EYE);
         assert!(heights(&opening)[0] > 18.0 && heights(&inside)[1] < 0.0);
         slanted.set(Number::Diameter, 12.0);
         assert!((reshape(&slanted).sizes[0].1 - 12.0).abs() < 1e-9);

@@ -131,6 +131,8 @@ pub enum Ask {
     ChangePart(PartId, Change),
     /// Call it this, or by its automatic name again if that is empty.
     Rename(String),
+    /// The same for a part of it.
+    RenamePart(PartId, String),
 }
 
 /// What happened on the list.
@@ -263,6 +265,8 @@ fn open_part(ui: &Ui, part: Option<PartId>) {
 #[derive(Clone, Debug)]
 struct Naming {
     body: BodyId,
+    /// Which part of that it is for, unless it is for all of it.
+    part: Option<PartId>,
     typed: String,
     /// The last pass that it was shown in, once it has been.
     shown_in: Option<u64>,
@@ -288,20 +292,66 @@ impl Naming {
     fn end(ctx: &egui::Context) {
         ctx.data_mut(|data| data.remove::<Self>(Self::id()));
     }
+
+    /// A box to type it in, which Escape leaves as it was. Returns what to call something that has
+    /// another title now, which was given to it or is automatic.
+    fn show(&self, ui: &mut Ui, space: Rect, (title, is_given): (&str, bool)) -> Option<String> {
+        let mut typed = self.typed.clone();
+        let space = Rect::from_center_size(space.center(), vec2(space.width() - 12.0, 24.0));
+        let edit = TextEdit::singleline(&mut typed)
+            .id(name_id(self.body, self.part))
+            .font(FontId::proportional(NAME_SIZE))
+            .char_limit(LONGEST_NAME)
+            .align(Align2::LEFT_CENTER);
+        let shown = ui.scope(|ui| {
+            length_box::outline_boxes(ui);
+            ui.put(space, edit)
+        });
+        let edit = shown.inner;
+        let pass = ui.ctx().cumulative_pass_nr();
+        if self.is_new() {
+            // All of the old name is selected, to be typed over.
+            let end = CCursor::new(typed.chars().count());
+            let mut state = TextEditState::load(ui.ctx(), edit.id).unwrap_or_default();
+            let all = CCursorRange::two(CCursor::new(0), end);
+            state.cursor.set_char_range(Some(all));
+            state.store(ui.ctx(), edit.id);
+            edit.request_focus();
+        }
+        if self.is_new() || edit.has_focus() {
+            Naming {
+                typed,
+                shown_in: Some(pass),
+                ..self.clone()
+            }
+            .keep(ui.ctx());
+            return None;
+        }
+        Naming::end(ui.ctx());
+        let is_left = ui.input(|input| input.key_pressed(Key::Escape));
+        // Something clicked further down takes the focus once this has been drawn, which would never
+        // be told as losing it. What was typed before the list was closed is not wanted any more.
+        let was_typed_in = self.shown_in.is_some_and(|last| last + 1 == pass);
+        if !was_typed_in || is_left {
+            return None;
+        }
+        let name = typed.trim();
+        let is_same = name == title || name.is_empty() && !is_given;
+        (!is_same).then(|| name.to_owned())
+    }
 }
 
-fn name_id(body: BodyId) -> Id {
-    Id::unique(("object name", body))
+fn name_id(body: BodyId, part: Option<PartId>) -> Id {
+    Id::unique(("object name", body, part))
 }
 
 /// Lets a new name for an object be typed over the one that it has, on its row of the list.
 pub fn start_naming(ctx: &egui::Context, body: BodyId, names: &Names) {
-    let typed = title_of(names, body, names.given.get(&body));
-    let shown_in = None;
     Naming {
         body,
-        typed,
-        shown_in,
+        part: None,
+        typed: title_of(names, body, names.given.get(&body)),
+        shown_in: None,
     }
     .keep(ctx);
 }
@@ -393,9 +443,10 @@ impl Row<'_> {
         let middle = pos2(space.left() + 7.0 + PICTURE / 2.0, space.center().y);
         let picture = Rect::from_center_size(middle, Vec2::splat(PICTURE));
         let picture = self.picture(ui, picture);
-        if let Some(naming) = self.naming {
+        if let Some(naming) = self.naming_of(None) {
             let space = space.with_min_x(picture.rect.right() + 8.0);
-            return self.name_box(ui, space, naming);
+            let is_given = self.objects.names.given.contains_key(&self.body);
+            return naming.show(ui, space, (&name, is_given)).map(Ask::Rename);
         }
         let below = match self.merged {
             Some(merged) => format!("Merged, {} parts", merged.parts.len()),
@@ -426,51 +477,9 @@ impl Row<'_> {
         }
     }
 
-    /// A box to type a new name in, which Escape leaves as it was.
-    fn name_box(&self, ui: &mut Ui, space: Rect, naming: &Naming) -> Option<Ask> {
-        let mut typed = naming.typed.clone();
-        let space = Rect::from_center_size(space.center(), vec2(space.width() - 12.0, 24.0));
-        let edit = TextEdit::singleline(&mut typed)
-            .id(name_id(self.body))
-            .font(FontId::proportional(NAME_SIZE))
-            .char_limit(LONGEST_NAME)
-            .align(Align2::LEFT_CENTER);
-        let shown = ui.scope(|ui| {
-            length_box::outline_boxes(ui);
-            ui.put(space, edit)
-        });
-        let edit = shown.inner;
-        let pass = ui.ctx().cumulative_pass_nr();
-        if naming.is_new() {
-            // All of the old name is selected, to be typed over.
-            let end = CCursor::new(typed.chars().count());
-            let mut state = TextEditState::load(ui.ctx(), edit.id).unwrap_or_default();
-            let all = CCursorRange::two(CCursor::new(0), end);
-            state.cursor.set_char_range(Some(all));
-            state.store(ui.ctx(), edit.id);
-            edit.request_focus();
-        }
-        if naming.is_new() || edit.has_focus() {
-            Naming {
-                body: self.body,
-                typed,
-                shown_in: Some(pass),
-            }
-            .keep(ui.ctx());
-            return None;
-        }
-        Naming::end(ui.ctx());
-        let is_left = ui.input(|input| input.key_pressed(Key::Escape));
-        // Something clicked further down takes the focus once this has been drawn, which would never
-        // be told as losing it. What was typed before the list was closed is not wanted any more.
-        let was_typed_in = naming.shown_in.is_some_and(|last| last + 1 == pass);
-        if !was_typed_in || is_left {
-            return None;
-        }
-        let name = typed.trim();
-        let is_given = self.objects.names.given.contains_key(&self.body);
-        let is_same = name == self.objects.title(self.body) || name.is_empty() && !is_given;
-        (!is_same).then(|| Ask::Rename(name.to_owned()))
+    /// The new name that is being typed for it or for a part of it.
+    fn naming_of(&self, part: Option<PartId>) -> Option<&Naming> {
+        self.naming.filter(|naming| naming.part == part)
     }
 
     /// What it is made of, to click for something else.
@@ -498,11 +507,11 @@ impl Row<'_> {
         let mut pointed_at = None;
         for part in &merged.parts {
             let is_open = open == Some(part.id);
-            let (space, change) = self.part(ui, part, is_open);
+            let (space, ask) = self.part(ui, part, is_open);
             if ui.rect_contains_pointer(space) {
                 pointed_at = Some(part.id);
             }
-            asked = asked.or(change.map(|change| Ask::ChangePart(part.id, change)));
+            asked = asked.or(ask);
         }
         let is_here = |id: &PartId| merged.parts.iter().any(|part| part.id == *id);
         *picked = pointed_at.or(open.filter(is_here));
@@ -511,7 +520,7 @@ impl Row<'_> {
         asked
     }
 
-    fn part(&self, ui: &mut Ui, part: &PartOf, is_open: bool) -> (Rect, Option<Change>) {
+    fn part(&self, ui: &mut Ui, part: &PartOf, is_open: bool) -> (Rect, Option<Ask>) {
         let behind = ui.painter().add(egui::Shape::Noop);
         let shown = ui.vertical(|ui| {
             let (_, space) = ui.allocate_space(PART_HEADER);
@@ -522,27 +531,46 @@ impl Row<'_> {
             let picture = Rect::from_center_size(middle, Vec2::splat(PART_PICTURE));
             let color = part.color.map_or(EDGE, to_shown);
             paint_material(ui, picture, part.material, color, self.swatches);
-            let below = if is_open {
-                String::new()
+            let beside = space.with_min_x(picture.right() + 8.0);
+            let renamed = if let Some(naming) = self.naming_of(Some(part.id)) {
+                naming.show(ui, beside, (&name, part.given.is_some()))
             } else {
-                describe(part.sizes, self.unit)
+                let below = if is_open {
+                    String::new()
+                } else {
+                    describe(part.sizes, self.unit)
+                };
+                let words = Words {
+                    name: name.clone(),
+                    below,
+                    material: part.material,
+                };
+                words.write(ui, beside);
+                None
             };
-            let words = Words {
-                name,
-                below,
-                material: part.material,
-            };
-            words.write(ui, space.with_min_x(picture.right() + 8.0));
             if row.clicked() {
                 open_part(ui, (!is_open).then_some(part.id));
             }
+            if row.double_clicked() {
+                Naming {
+                    body: self.body,
+                    part: Some(part.id),
+                    typed: name,
+                    shown_in: None,
+                }
+                .keep(ui.ctx());
+            }
+            let row = row.on_hover_text("Double-click to give it another name.");
             let change = is_open.then(|| size_boxes(ui, part.id, part.sizes, self.unit));
             if is_open {
                 ui.add_space(4.0);
             }
-            (row.has_focus(), change.flatten())
+            let change = change.flatten();
+            let change = change.map(|change| Ask::ChangePart(part.id, change));
+            let renamed = renamed.map(|name| Ask::RenamePart(part.id, name));
+            (row.has_focus(), change.or(renamed))
         });
-        let (has_focus, change) = shown.inner;
+        let (has_focus, ask) = shown.inner;
         let space = shown.response.rect;
         let is_pointed_at = ui.rect_contains_pointer(space);
         let edge = match (has_focus || is_pointed_at, is_open) {
@@ -554,7 +582,7 @@ impl Row<'_> {
         let background =
             egui::epaint::RectShape::new(inner, 4.0, PART_FILL, edge, StrokeKind::Inside);
         ui.painter().set(behind, background);
-        (space, change)
+        (space, ask)
     }
 
     /// Something to know about the object, in small letters.
@@ -1014,7 +1042,7 @@ mod tests {
                 screen.frame(vec![], ui);
             }
         });
-        let space = rig.screen.widget(name_id(body));
+        let space = rig.screen.widget(name_id(body, None));
         assert!(ROOM.contains_rect(space), "{space:?}");
         rig.type_and_press("Shelf", Key::Enter);
         assert_eq!(rig.asked, [(body, Ask::Rename("Shelf".into()))]);
@@ -1053,6 +1081,25 @@ mod tests {
         rig.select(ROD);
         rig.select(BOX);
         assert_eq!(rig.part, None);
+    }
+
+    #[test]
+    fn a_part_can_be_renamed_like_a_whole_object() {
+        let mut rig = Rig::new();
+        rig.names.automatic.insert(OTHER, "box 2".into());
+        let own = merged(false);
+        let part = own.parts[1].id;
+        rig.merged.insert(BOX, own);
+        rig.select(BOX);
+        let at = rig.screen.find("Box 2", 0);
+        for _ in 0..2 {
+            rig.with(|screen, ui| screen.click_at(at, ui));
+        }
+        rig.settle();
+        rig.type_and_press("Bracket", Key::Enter);
+        let named = Ask::RenamePart(part, "Bracket".into());
+        assert_eq!(rig.asked, [(BOX, named)]);
+        assert!(rig.screen.shows("Box 1"), "only that one is typed over");
     }
 
     #[test]

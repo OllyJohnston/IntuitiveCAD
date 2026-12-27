@@ -8,7 +8,7 @@ use glam::{DMat3, DVec3};
 
 use super::cutting;
 use super::protocol::{
-    Board, BoardRef, BodyId, Boolean, CutOut, CutSite, KernelCommand, Merged, Names, PartId,
+    Board, BoardRef, BodyId, Boolean, CutOut, CutSite, Fit, KernelCommand, Merged, Names, PartId,
     PartOf, Reshape, StepId,
 };
 use super::shape::{Outcome, Shape};
@@ -19,6 +19,7 @@ use crate::viewport::finish::{Coat, Material};
 use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::Part;
 use crate::viewport::sizes::{Sizes, round_about};
+use crate::viewport::stock::Stock;
 
 /// An edit that is in effect, with the bodies that it was worked out from and what came of it.
 pub struct Edit<'a> {
@@ -53,6 +54,14 @@ impl Motion {
             by: next.turn * self.by + next.by,
         }
     }
+
+    fn back(self) -> Self {
+        let turn = self.turn.transpose();
+        Self {
+            turn,
+            by: turn * -self.by,
+        }
+    }
 }
 
 /// A body as it was when it went into a merge.
@@ -60,13 +69,30 @@ impl Motion {
 struct Piece {
     id: PartId,
     given: Option<String>,
+    /// Along with all that has been drawn out of it since.
     made: Rc<Body>,
+    /// Without any of that.
+    bare: Rc<Body>,
     motion: Motion,
     /// What all of the merged body has been made of since, and which way the grain went when this
     /// was made.
     coat: Option<(Material, DVec3)>,
-    /// What was cut out of it since.
-    cuts: Vec<Removed>,
+    /// What was cut out of it or drawn out of it since, in that order.
+    since: Vec<Since>,
+}
+
+#[derive(Clone)]
+enum Since {
+    Less(Removed),
+    /// This is there now, for all that was cut before.
+    More(Removed),
+}
+
+impl Since {
+    fn what(&mut self) -> &mut Removed {
+        let (Self::Less(what) | Self::More(what)) = self;
+        what
+    }
 }
 
 /// The room that a body took out of a piece, which goes wherever that does.
@@ -139,31 +165,68 @@ impl Piece {
 
     fn carry(&mut self, next: Motion) {
         self.motion = self.motion.then(next);
-        for cut in &mut self.cuts {
-            cut.motion = cut.motion.then(next);
+        for since in &mut self.since {
+            let what = since.what();
+            what.motion = what.motion.then(next);
         }
+    }
+
+    /// Goes along with something that was drawn out of it, which makes it take a larger piece.
+    fn gain(&mut self, raised: &Rc<Body>) {
+        let Motion { turn, by } = self.motion.back();
+        let made = &self.made.shape;
+        let more = raised.shape.carried(turn, by).looking_like(made);
+        let larger = made.combine(&[&more], Boolean::Union);
+        match larger.and_then(Body::new) {
+            Ok(larger) => self.made = larger,
+            Err(reason) => log::warn!(reason; "A piece could not be made larger"),
+        }
+        self.since.push(Since::More(Removed {
+            cutter: Rc::clone(raised),
+            clearance: 0.0,
+            motion: Motion::NONE,
+        }));
+    }
+
+    /// The box around what it takes to make it, where that is now.
+    fn stock(&self) -> Stock {
+        let Drawn { mesh, contact } = &**self.made;
+        let Motion { turn, by } = self.motion;
+        Stock::of(&OwnBox::of(mesh, contact)).carried(turn, by)
     }
 
     /// What there is of it by now, which can be several shapes: what else there is of the body may be
     /// all that holds them together.
     fn left(&self) -> Outcome<Vec<Shape>> {
-        let whole = self.shape()?;
-        if self.cuts.is_empty() {
-            return Ok(vec![whole]);
+        let mut pieces = vec![self.shape()?];
+        for run in self.since.chunk_by(|one, next| {
+            let is_less = |since| matches!(since, &Since::Less(_));
+            is_less(one) && is_less(next)
+        }) {
+            if let [Since::More(more)] = run {
+                pieces = with(pieces, more.shape()?)?;
+                continue;
+            }
+            let cuts = run.iter().filter_map(|since| match since {
+                Since::Less(cut) => Some(cut.shape()),
+                Since::More(_) => None,
+            });
+            let cuts: Vec<_> = cuts.collect::<Outcome<_>>()?;
+            let left = pieces.iter().map(|piece| piece.left_after(&cuts));
+            pieces = left
+                .collect::<Outcome<Vec<_>>>()?
+                .into_iter()
+                .flatten()
+                .collect();
         }
-        let cuts: Vec<_> = self
-            .cuts
-            .iter()
-            .map(Removed::shape)
-            .collect::<Outcome<_>>()?;
-        whole.left_after(&cuts)
+        Ok(pieces)
     }
 
-    /// The whole piece where it is now, as if nothing had been cut out of it since.
+    /// The piece that it was at first where it is now, as if nothing had been done to it since.
     fn shape(&self) -> Outcome<Shape> {
         let Motion { turn, by } = self.motion;
-        let Body { shape, .. } = &*self.made;
-        let Drawn { mesh, contact } = &**self.made;
+        let Body { shape, .. } = &*self.bare;
+        let Drawn { mesh, contact } = &**self.bare;
         let Some((material, _)) = self.coat else {
             return Ok(shape.carried(turn, by));
         };
@@ -179,6 +242,24 @@ impl Piece {
         let edges = self.made.mesh.pieces_of(Part::Whole);
         edges.map(|ends| ends.map(|end| turn * end + by)).collect()
     }
+}
+
+/// These pieces with one more, which holds together those that it touches.
+fn with(pieces: Vec<Shape>, more: Shape) -> Outcome<Vec<Shape>> {
+    let mut more = match pieces.first() {
+        Some(piece) => more.looking_like(piece),
+        None => more,
+    };
+    let mut apart = Vec::new();
+    for piece in pieces {
+        if Shape::fit(&[&piece, &more])? == Fit::Touching {
+            more = piece.combine(&[&more], Boolean::Union)?;
+        } else {
+            apart.push(piece);
+        }
+    }
+    apart.push(more);
+    Ok(apart)
 }
 
 #[derive(Default)]
@@ -226,6 +307,8 @@ pub struct BoardOf {
     pub named: (BodyId, Option<String>),
     /// What there is of it by now, in as many pieces as that is.
     pub shapes: Vec<Shape>,
+    /// The piece that it takes.
+    pub stock: Stock,
 }
 
 impl Assemblies {
@@ -260,6 +343,8 @@ impl Assemblies {
                 tools,
                 operation,
             } => self.join(step, [body].into_iter().chain(tools), from, *operation),
+            // That is a body of its own, with nothing to it yet.
+            KernelCommand::CutWith(cut) if cut.adds_body() => {}
             KernelCommand::CutWith(cut) => {
                 let was = |wanted| {
                     let mut bodies = command.numbers().zip(from);
@@ -270,6 +355,10 @@ impl Assemblies {
                 let Ok(cutter) = cutting::cutter_of(cut, was) else {
                     return;
                 };
+                if cut.is_raised() {
+                    self.raise(cut, &cutter);
+                    return;
+                }
                 let places = cut.places().into_iter();
                 let removed = places.map(|by| Removed {
                     cutter: Rc::clone(&cutter),
@@ -308,14 +397,28 @@ impl Assemblies {
         }
     }
 
+    /// Takes note of something that was drawn out of a body.
+    fn raise(&mut self, cut: &CutOut, raised: &Rc<Body>) {
+        let Some(site) = cut.from.first() else {
+            return;
+        };
+        if let Some(assembly) = self.all.get_mut(&site.body) {
+            let is_it: Vec<_> = assembly.boards().map(|(at, _)| at).collect();
+            let boards = assembly.boards.iter_mut().zip(is_it);
+            let boards = boards.filter(|(_, at)| site.board.is_none_or(|board| board == *at));
+            boards.for_each(|(piece, _)| piece.gain(raised));
+        }
+    }
+
     fn piece(&self, step: StepId, body: BodyId, made: &Option<Rc<Body>>) -> Option<Piece> {
         Some(Piece {
             id: PartId { merge: step, body },
             given: self.names.given.get(&body).cloned(),
             made: Rc::clone(made.as_ref()?),
+            bare: Rc::clone(made.as_ref()?),
             motion: Motion::NONE,
             coat: None,
-            cuts: Vec::new(),
+            since: Vec::new(),
         })
     }
 
@@ -365,9 +468,19 @@ impl Assemblies {
                 at,
                 named: (piece.id.body, piece.given.clone()),
                 shapes: piece.left()?,
+                stock: piece.stock(),
             })
         });
         boards.collect()
+    }
+
+    /// The piece that a body was cut from, if that is known and only one.
+    pub fn stock(&self, body: BodyId) -> Option<Stock> {
+        let assembly = self.all.get(&body).filter(|own| !own.is_resized)?;
+        match &*assembly.boards {
+            [only] => Some(only.stock()),
+            _ => None,
+        }
     }
 
     /// Which point a turn went about, as seen from the middle of the bounds.
@@ -450,7 +563,7 @@ impl Assembly {
         let is_cut: Vec<_> = self.boards().map(|(at, _)| is_any(at)).collect();
         let boards = self.boards.iter_mut().zip(is_cut);
         for (piece, _) in boards.filter(|(_, is_cut)| *is_cut) {
-            piece.cuts.extend_from_slice(removed);
+            piece.since.extend(removed.iter().cloned().map(Since::Less));
         }
         let holes = removed.iter().enumerate();
         self.holes.extend(holes.map(|(nth, removed)| HoleMade {
