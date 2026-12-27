@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -179,7 +179,8 @@ mod tests {
     use crate::cut_list::stock::Pile;
     use crate::grid::Grid;
     use crate::kernel::protocol::{
-        BoardRef, BodyId, Boolean, CutOut, CutSite, KernelCommand, PartId, StepId,
+        BoardRef, BodyId, Boolean, CutOut, CutSite, HoleChange, HoleEdit, KernelCommand, PartId,
+        Reshape, StepId,
     };
     use crate::units::LengthUnit;
     use crate::viewport::axes::Axis;
@@ -285,6 +286,37 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let sizes = vec![
+            (Size::Diameter(Axis::X), 0.1 + 0.2),
+            (Size::Along(Axis::Y, End::Min), 12.0),
+        ];
+        let site = CutSite {
+            body: BodyId(5),
+            board: None,
+        };
+        let edits = [
+            HoleEdit::Reshape(Reshape {
+                by: DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7),
+                sizes,
+                clearance: Some(0.1 + 0.2),
+            }),
+            HoleEdit::Reshape(Reshape::default()),
+            HoleEdit::Remove(vec![site]),
+        ];
+        let changes = edits.map(|edit| {
+            KernelCommand::ChangeHole(HoleChange {
+                cut: StepId(0),
+                cutter: BODY,
+                edit,
+                turns: vec![(StepId(17), DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7))],
+            })
+        });
+        // The cut comes first in this history, so that the changes are to something in it.
+        eleventh_edits().into_iter().chain(changes).collect()
+    }
+
+    /// Those of the eleventh version, in which a cut could not be changed.
+    fn eleventh_edits() -> Vec<KernelCommand> {
         let site = |body, board| CutSite {
             body: BodyId(body),
             board,
@@ -301,6 +333,7 @@ mod tests {
                 cutter: BODY,
                 from: vec![site(5, None), site(6, Some(board))],
                 clearance,
+                reshaped: Vec::new(),
             })
         };
         let cuts = [cut(None), cut(Some(0.1 + 0.2))];
@@ -395,6 +428,7 @@ mod tests {
                 axis: Axis::Y,
                 degrees: 36.869_897_645_844_02,
                 pivot,
+                held: None,
             },
         };
         let merge = |operation| KernelCommand::BooleanOp {
@@ -538,7 +572,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 11] = [
+        let versions: [(&[u8], _); 12] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -549,7 +583,8 @@ mod tests {
             (include_bytes!("testdata/version_8.icad"), tenth_edits()),
             (include_bytes!("testdata/version_9.icad"), tenth_edits()),
             (include_bytes!("testdata/version_10.icad"), tenth_edits()),
-            (include_bytes!("testdata/version_11.icad"), every_edit()),
+            (include_bytes!("testdata/version_11.icad"), eleventh_edits()),
+            (include_bytes!("testdata/version_12.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

@@ -4,6 +4,7 @@ use glam::DVec3;
 
 use super::box_edges::Edge;
 use super::camera::Camera;
+use super::picking::Ray;
 
 /// How many times to improve on where the side of a round body seems to end.
 const SILHOUETTE_STEPS: usize = 24;
@@ -20,7 +21,40 @@ pub struct Round {
     pub is_hole: bool,
 }
 
+/// Where a ray goes into a round hole.
+#[derive(Clone, Copy, Debug)]
+pub struct Entered {
+    /// How far along the ray that is.
+    pub distance: f64,
+    /// A point on the side of the hole nearby, and which way that looks.
+    pub side: DVec3,
+    pub look: DVec3,
+}
+
 impl Round {
+    /// Where a ray goes in at either end, if this is a hole and it does.
+    pub fn entered_by(&self, ray: Ray) -> Option<Entered> {
+        let axis = self.axis();
+        let slant = ray.direction.dot(axis);
+        let end = if slant > 0.0 {
+            self.ends[0]
+        } else {
+            self.ends[1]
+        };
+        let distance = (end - ray.origin).dot(axis) / slant;
+        let off = ray.origin + ray.direction * distance - end;
+        let is_in = self.is_hole && distance > 0.0 && off.length() < self.radius;
+        is_in.then(|| {
+            let out = off.try_normalize();
+            let out = out.unwrap_or_else(|| axis.any_orthonormal_vector());
+            Entered {
+                distance,
+                side: self.ends[0].midpoint(self.ends[1]) + out * self.radius,
+                look: -out,
+            }
+        })
+    }
+
     /// Of unit length, from the first end to the second.
     pub fn axis(&self) -> DVec3 {
         (self.ends[1] - self.ends[0]).normalize()

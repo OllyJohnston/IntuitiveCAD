@@ -5,6 +5,7 @@
 mod blending;
 mod cutting;
 mod distance;
+mod holes;
 pub mod modeler;
 mod parts;
 mod project_file;

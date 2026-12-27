@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use super::protocol::{BodyId, KernelCommand, Names, Past, Row, RowState, StepId, Turn};
+use super::protocol::{
+    BodyId, HoleChange, HoleEdit, KernelCommand, Names, Past, Row, RowState, StepId, Turn,
+};
 
 /// Why an edit that should be in effect is not.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +50,11 @@ impl Timeline {
         };
         let is_possible = |step: &Step| {
             let mut numbers = step.command.numbers();
-            step.command.is_an_edit() && numbers.all(|BodyId(number)| number < u32::MAX)
+            let is_whole = match &step.command {
+                KernelCommand::ChangeHole(change) => ids.contains(&change.cut),
+                _ => true,
+            };
+            is_whole && step.command.is_an_edit() && numbers.all(|BodyId(number)| number < u32::MAX)
         };
         let is_whole = ids.len() == self.steps.len()
             && self.here <= self.turns.len()
@@ -161,6 +167,30 @@ impl Timeline {
         self.wanted().filter(|step| step.trouble.is_none())
     }
 
+    /// The turns since a cut of anything that came of what it was made in.
+    pub fn turns_since(&self, cut: StepId) -> Vec<StepId> {
+        let mut turns = Vec::new();
+        let mut touched = HashSet::new();
+        let later = self.in_effect().skip_while(|step| step.id != cut);
+        for Step { id, command, .. } in later {
+            let mut uses = command.numbers().chain(command.copied());
+            match command {
+                KernelCommand::CutWith(own) if *id == cut || touched.contains(&own.cutter) => {
+                    touched.extend(own.from.iter().map(|site| site.body));
+                }
+                KernelCommand::RotateBody { body, .. } if touched.contains(body) => turns.push(*id),
+                KernelCommand::BooleanOp { body, .. }
+                | KernelCommand::DuplicateBody { body, .. }
+                    if uses.any(|used| touched.contains(&used)) =>
+                {
+                    touched.insert(*body);
+                }
+                _ => {}
+            }
+        }
+        turns
+    }
+
     pub fn has(&self, step: StepId) -> bool {
         self.steps.iter().any(|own| own.id == step)
     }
@@ -192,7 +222,8 @@ impl Timeline {
                 } else {
                     let body = step.command.body();
                     let used = step.command.tools().iter().copied();
-                    let others = used.chain(step.command.copied()).chain(step.command.cut());
+                    let cut = self.cut_by(&step.command);
+                    let others = used.chain(step.command.copied()).chain(cut);
                     let called = body.map(|body| name(&names, body)).unwrap_or_default();
                     (called, others.map(|body| name(&names, body)).collect())
                 };
@@ -204,7 +235,13 @@ impl Timeline {
                 state: step.state(),
             }
         });
-        let rows = rows.collect();
+        let mut rows: Vec<_> = rows.collect();
+        // A change to a hole is applied with its cut, but reads as having come after that.
+        let places: HashMap<_, _> = self.steps.iter().map(|step| step.id).zip(0..).collect();
+        rows.sort_by_key(|row| match &row.command {
+            KernelCommand::ChangeHole(change) => (places.get(&change.cut).copied(), true),
+            _ => (places.get(&row.step).copied(), false),
+        });
         Past {
             rows,
             undo: self.last_turn(),
@@ -212,6 +249,20 @@ impl Timeline {
             names,
             merged: Arc::default(),
         }
+    }
+
+    /// The bodies that an edit cuts, or changes a hole in.
+    fn cut_by(&self, command: &KernelCommand) -> Vec<BodyId> {
+        let KernelCommand::ChangeHole(HoleChange { cut, edit, .. }) = command else {
+            return command.cut();
+        };
+        if let HoleEdit::Remove(sites) = edit {
+            let mut bodies: Vec<_> = sites.iter().map(|site| site.body).collect();
+            bodies.dedup();
+            return bodies;
+        }
+        let cut = self.steps.iter().find(|step| step.id == *cut);
+        cut.map_or_else(Vec::new, |step| step.command.cut())
     }
 
     fn names(&self) -> Names {
@@ -265,7 +316,7 @@ impl Step {
 mod tests {
     use glam::{DVec3, Vec3};
 
-    use super::super::protocol::Boolean;
+    use super::super::protocol::{Boolean, CutOut};
     use super::*;
 
     const BLOCK: BodyId = BodyId(1);
@@ -527,5 +578,29 @@ mod tests {
         assert_eq!(timeline.past().rows[0].name, "top Shelf");
         timeline.switch(shelf, false);
         assert_eq!(called(&timeline), "box 1");
+    }
+
+    #[test]
+    fn a_change_to_a_hole_is_listed_after_its_cut_though_it_is_applied_with_it() {
+        let mut timeline = Timeline::default();
+        let cut = timeline.add(KernelCommand::CutWith(CutOut {
+            cutter: BodyId(1),
+            from: Vec::new(),
+            clearance: None,
+            reshaped: Vec::new(),
+        }));
+        let change = |cut| {
+            KernelCommand::ChangeHole(HoleChange {
+                cut,
+                cutter: BodyId(1),
+                edit: HoleEdit::Remove(Vec::new()),
+                turns: Vec::new(),
+            })
+        };
+        let first = timeline.insert(change(cut), Some(cut));
+        let second = timeline.insert(change(cut), Some(cut));
+        let later = timeline.add(block(0));
+        let rows: Vec<_> = timeline.past().rows.iter().map(|row| row.step).collect();
+        assert_eq!(rows, [cut, first, second, later]);
     }
 }

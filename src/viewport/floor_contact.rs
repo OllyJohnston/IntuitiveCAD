@@ -49,6 +49,11 @@ pub struct FloorContact {
 }
 
 impl FloorContact {
+    /// The middle of the bounds.
+    pub fn middle(&self) -> DVec3 {
+        self.bounds[0].midpoint(self.bounds[1])
+    }
+
     /// Returns `None` for a mesh with no triangles.
     pub fn of(mesh: &Mesh) -> Option<Self> {
         let mut points: Vec<_> = mesh.triangles().flatten().collect();

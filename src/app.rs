@@ -25,11 +25,13 @@ use crate::cut_list::pages::Handout;
 use crate::cut_list::parts::{Part as CutPart, Whereabouts};
 use crate::cut_list::planner::{CutList, Scope};
 use crate::cut_list::stock::Cuts;
+use crate::digging::{self, Digging, Finder};
 use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{
-    Answer, Bite, BodyId, KernelCommand, KernelResult, Names, PartId, Past, SpareCommand, Tried,
+    Answer, Bite, BodyId, Hole, HoleEdit, HoleSpot, KernelCommand, KernelResult, Names, PartId,
+    Past, SpareCommand, Tried, Updated,
 };
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
@@ -48,7 +50,7 @@ use crate::support::{Support, without_marks};
 use crate::trials::{Trial, Trials};
 use crate::ui;
 use crate::ui::angle_marks::{corners_shown, light_corner};
-use crate::ui::body_menu::{BodyMenu, Choice, Overlap, Spot, Target};
+use crate::ui::body_menu::{BodyMenu, Choice, Hollow, Overlap, Spot, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::cut_strip::{Cut, Cutting};
 use crate::ui::drag_label::DragLabel;
@@ -68,8 +70,8 @@ use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
     cut_list, cut_outline, cut_strip, edge_marks, edge_numbers, floor_tags, history_list,
-    merge_strip, mitre_marks, move_arrows, move_strip, notices, shape_strip, size_handles,
-    stats_readout, toolbar,
+    hole_marks, hole_strip, merge_strip, mitre_marks, move_arrows, move_strip, notices,
+    shape_strip, size_handles, stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -113,6 +115,9 @@ const EDGE_REACH: f64 = 6.0;
 const BLEND_REACH: f64 = 10.0;
 /// How close to a corner, in points, counts as being on it.
 const CORNER_REACH: f64 = 9.0;
+/// How far in front of something else a hole may seem to be, in millimetres, as meshes are in single
+/// precision.
+const IN_FRONT: f64 = 0.01;
 /// How near a corner, or the like, brings a pivot being dragged onto it.
 const LANDMARK_REACH: f64 = 12.0;
 /// How near to touching another body, or to being in line with it, one being moved goes there of its
@@ -315,13 +320,15 @@ enum Held {
     EndEdge(Facing, DVec3),
     /// The dot to round or bevel edges by.
     BlendDot,
+    /// The hole being changed, anywhere in it.
+    Hole,
 }
 
 impl Held {
     fn grip(self) -> Option<Grip> {
         match self {
             Self::Body(grip, _) => Some(grip),
-            Self::Pivot | Self::EndEdge(..) | Self::BlendDot => None,
+            Self::Pivot | Self::EndEdge(..) | Self::BlendDot | Self::Hole => None,
         }
     }
 }
@@ -358,6 +365,11 @@ struct Session {
     mitring: Option<Mitring>,
     /// The edges of a body being rounded or bevelled.
     edging: Option<Edging>,
+    /// Which hole the menu was opened on, and one being changed.
+    finder: Finder,
+    digging: Option<Digging>,
+    /// The bodies shown as that would leave them.
+    dug: Vec<BodyId>,
     trials: Trials,
     support: Support,
     merger: Merger,
@@ -454,6 +466,9 @@ impl Session {
             pivot: Pivot::default(),
             mitring: None,
             edging: None,
+            finder: Finder::default(),
+            digging: None,
+            dug: Vec::new(),
             trials: Trials::default(),
             support: Support::default(),
             merger: Merger::default(),
@@ -542,6 +557,7 @@ impl Session {
             }
             self.mover.hear(&result);
             self.merger.hear(&result);
+            self.finder.hear(&result);
             match self.carver.hear(&result) {
                 Some(carver::Outcome::Cut(body)) => self.selection.select_body(body),
                 Some(carver::Outcome::Refused(body, reason)) => self.mover.refuse(body, &reason),
@@ -553,6 +569,19 @@ impl Session {
                 KernelResult::KernelError { body, .. } => *body,
                 _ => None,
             };
+            if is_rebuilt || matches!(result, KernelResult::PartRefused { .. }) {
+                // The hole may not even be there any more.
+                if self.digging.take().is_some() {
+                    self.selection.end_edit();
+                }
+                self.trials.forget();
+                fill_in(
+                    &mut self.bodies,
+                    &self.mover,
+                    &self.gpu.device,
+                    &mut self.dug,
+                );
+            }
             let device = &self.gpu.device;
             self.bodies
                 .apply(result, |mesh| GpuMesh::upload(device, mesh));
@@ -622,6 +651,9 @@ impl Session {
         self.pivot = Pivot::default();
         self.mitring = None;
         self.edging = None;
+        self.finder = Finder::default();
+        self.digging = None;
+        self.dug.clear();
         self.trials = Trials::default();
         self.merger = Merger::default();
         self.carver = Carver::default();
@@ -820,6 +852,12 @@ impl Session {
                         edging.grab(borders, ray);
                     }
                 }
+                (Held::Hole, _) => {
+                    if let Some(digging) = &mut self.digging {
+                        let on = surface_under(ray, self.bodies.meshes());
+                        digging.grab(ray, on);
+                    }
+                }
                 (Held::EndEdge(side, near), sizes) => {
                     if let Some((mitring, sizes)) = self.mitring.as_mut().zip(sizes) {
                         mitring.grab(side, &sizes.own, near, ray);
@@ -935,12 +973,52 @@ impl Session {
                 Some(Held::EndEdge(square.side, square.place))
             }
             Edit::Cut => None,
+            Edit::Hole => self.is_on_hole(cursor).then_some(Held::Hole),
             Edit::Blend => {
                 let dot = dot_of(self.edging.as_ref()?, &self.bodies)?;
                 let at = camera.pixel_of(dot, viewport)?;
                 handles::is_on_dot(at, cursor, scale).then_some(Held::BlendDot)
             }
         }
+    }
+
+    /// Whether the pointer is in the hole being changed, or on whatever stayed in that.
+    fn is_on_hole(&self, cursor: DVec2) -> bool {
+        let Some(digging) = &self.digging else {
+            return false;
+        };
+        let ray = self.navigator.camera().ray(cursor, self.viewport());
+        let meshes = self.bodies.meshes();
+        let under = body_under(ray, meshes);
+        if digging.is_filled_by(under.and_then(|index| self.bodies.id(index))) {
+            return true;
+        }
+        let nearest = under.and_then(|index| meshes[index].nearest_to(ray));
+        let grip = digging.grip_under(ray);
+        grip.is_some_and(|grip| nearest.is_none_or(|nearest| grip <= nearest + IN_FRONT))
+    }
+
+    /// A drilled hole that the pointer is in, though nothing of the body may be under it there, and
+    /// where on its side to look for that.
+    fn bore_under(&self, cursor: DVec2) -> Option<HoleSpot> {
+        let ray = self.navigator.camera().ray(cursor, self.viewport());
+        let meshes = self.bodies.meshes();
+        let covered = body_under(ray, meshes).and_then(|index| meshes[index].nearest_to(ray));
+        let bores = meshes.iter().enumerate().flat_map(|(index, mesh)| {
+            let bores = mesh
+                .rounds
+                .iter()
+                .filter_map(move |round| round.entered_by(ray));
+            bores.map(move |entered| (index, entered))
+        });
+        let (index, entered) = bores.min_by(|(_, a), (_, b)| a.distance.total_cmp(&b.distance))?;
+        let is_clear = covered.is_none_or(|covered| entered.distance <= covered + IN_FRONT);
+        let body = self.bodies.id(index).filter(|_| is_clear)?;
+        Some(HoleSpot {
+            body,
+            at: entered.side,
+            look: entered.look,
+        })
     }
 
     /// Where a body is and how big, as shown.
@@ -1028,6 +1106,31 @@ impl Session {
         }
     }
 
+    /// Takes the hole in hand to where the pointer is.
+    fn drag_hole(&mut self) {
+        let camera = self.navigator.camera();
+        let ray = camera.ray(self.navigator.cursor(), self.viewport());
+        let (snap, unit) = (self.snap(), self.setup.sheet.unit);
+        if let Some(digging) = &mut self.digging {
+            digging.drag(ray, snap, unit);
+        }
+    }
+
+    /// Puts everything back once a hole is not being changed any more.
+    fn follow_digging(&mut self) {
+        let edited = self.edited().filter(|edited| edited.edit == Edit::Hole);
+        let body = edited.map(|edited| edited.body);
+        let dropped = self.digging.take_if(|digging| Some(digging.body()) != body);
+        if dropped.is_some() {
+            fill_in(
+                &mut self.bodies,
+                &self.mover,
+                &self.gpu.device,
+                &mut self.dug,
+            );
+        }
+    }
+
     /// Has the kernel find out what the body selected would cut, while that may be of interest, and
     /// make the cut that was asked for once that is known to be possible.
     fn follow_cut(&mut self) {
@@ -1062,6 +1165,16 @@ impl Session {
     /// Has the kernel work out what is to be shown now, if only that can.
     fn follow_trials(&mut self) {
         let wanted = self.wanted_trial();
+        if wanted.is_none() && self.digging.is_some() && !self.dug.is_empty() {
+            // It is back to how it was.
+            fill_in(
+                &mut self.bodies,
+                &self.mover,
+                &self.gpu.device,
+                &mut self.dug,
+            );
+            self.window.request_redraw();
+        }
         if wanted.is_none() && self.trials.is_refused() {
             // The reason went with what was given up.
             self.mover.forget_failure();
@@ -1079,6 +1192,9 @@ impl Session {
             let which = edging.changes().cloned();
             return Some(Trial::Blend(edging.body, which, blending));
         }
+        if let Some(digging) = &self.digging {
+            return Some(Trial::Hole(digging.body(), digging.command()?.into()));
+        }
         let (body, change) = self.mover.unsettled()?;
         let mesh = self.bodies.as_made(self.bodies.index_of(body)?);
         let takes_kernel = mesh.sharp.is_some() && change.is_uneven();
@@ -1092,10 +1208,32 @@ impl Session {
         };
         let body = trial.body();
         match made {
-            Ok(tried) => {
+            Ok(mut tried) => {
                 self.mover.forget_failure();
                 let device = &self.gpu.device;
                 let upload = |mesh: &Mesh| GpuMesh::upload(device, mesh);
+                if matches!(trial, Trial::Hole(..)) {
+                    let others = mem::take(&mut tried.others);
+                    let mut left = mem::take(&mut self.dug);
+                    self.dug = others.iter().map(|other| other.body).collect();
+                    self.dug.push(body);
+                    left.retain(|body| !self.dug.contains(body));
+                    fill_in(&mut self.bodies, &self.mover, device, &mut left);
+                    for Updated {
+                        body,
+                        mesh,
+                        contact,
+                    } in others
+                    {
+                        let others = Vec::new();
+                        let tried = Tried {
+                            mesh,
+                            contact,
+                            others,
+                        };
+                        self.bodies.show_tried(body, Vec::new(), tried, upload);
+                    }
+                }
                 self.bodies
                     .show_tried(body, trial.changes(), *tried, upload);
             }
@@ -1123,11 +1261,37 @@ impl Session {
         self.kernel.send(trial.command());
     }
 
+    /// Keeps the hole the way it is being changed, if that is possible, and is done with it.
+    fn keep_hole(&mut self) {
+        self.follow_digging();
+        let trial = self.wanted_trial();
+        if self.digging.take().is_none() {
+            return;
+        }
+        self.selection.end_edit();
+        let trial = trial.filter(|_| !self.trials.is_refused());
+        if let Some(trial) = &trial
+            && self.trials.is_shown(trial)
+        {
+            self.dug.drain(..).for_each(|body| self.bodies.accept(body));
+        }
+        match trial {
+            Some(trial) => self.kernel.send(trial.command()),
+            None => fill_in(
+                &mut self.bodies,
+                &self.mover,
+                &self.gpu.device,
+                &mut self.dug,
+            ),
+        }
+    }
+
     /// Keeps whatever is being tried out on a body, and is done with it. A cut is only made when that is
     /// asked for.
     fn keep_edit(&mut self) {
         self.keep_mitre();
         self.keep_blend();
+        self.keep_hole();
         if self.is_cutting() {
             self.selection.end_edit();
         }
@@ -1151,6 +1315,9 @@ impl Session {
         }
         if self.edging.as_ref().is_some_and(Edging::is_held) {
             self.drag_blend();
+        }
+        if self.digging.as_ref().is_some_and(Digging::is_held) {
+            self.drag_hole();
         }
         if self.pivot.is_held() {
             self.drag_pivot();
@@ -1207,6 +1374,9 @@ impl Session {
         }
         if let Some(edging) = &mut self.edging {
             edging.let_go(put_back);
+        }
+        if let Some(digging) = &mut self.digging {
+            digging.let_go(put_back);
         }
         let Some(&Carried { body, .. }) = self.mover.carried() else {
             return;
@@ -1270,6 +1440,7 @@ impl Session {
         }
         self.follow_mitre();
         self.follow_edging();
+        self.follow_digging();
         let ctx = self.egui.egui_ctx().clone();
         self.update_focus(&ctx, size.as_dvec2());
 
@@ -1348,6 +1519,12 @@ impl Session {
             {
                 edging.let_go(true);
             }
+            let held = self.digging.as_mut().filter(|digging| digging.is_held());
+            if let Some(digging) = held.filter(|_| is_carrying)
+                && ui::take_escape(ctx)
+            {
+                digging.let_go(true);
+            }
             let escape_is_free = !self.was_typing && !egui::Popup::is_any_open(ctx);
             if escape_is_free && self.tools.shape.is_some() && ui::take_escape(ctx) {
                 self.tools.shape = None;
@@ -1395,9 +1572,14 @@ impl Session {
                 if let Some(edging) = self.edging.take() {
                     restore(&mut self.bodies, &self.mover, device, edging.body);
                 }
+                self.digging = None;
+                fill_in(&mut self.bodies, &self.mover, device, &mut self.dug);
             }
             let edited = Edited::find(&self.selection, &self.tools, &self.bodies);
             let is_cutting = edited.is_some_and(|edited| edited.edit == Edit::Cut);
+            let is_digging = edited.is_some_and(|edited| edited.edit == Edit::Hole);
+            // What is done to the object as a whole, with handles and where it touches others.
+            let handled = edited.filter(|_| !is_cutting && !is_digging);
             if let Some(Edited { body, .. }) = edited.filter(|_| is_cutting) {
                 let shown = cutting_with(&self.carver, body, &self.past.names);
                 let (space, entered) = cut_strip::show(ctx, bar, &shown, unit);
@@ -1411,6 +1593,19 @@ impl Session {
                 if entered.is_done {
                     self.carver.ask();
                 }
+                if entered.is_cancelled {
+                    self.selection.end_edit();
+                }
+            } else if let Some((body, digging)) = digging_on(edited, &mut self.digging) {
+                let refused = self.mover.failure(body);
+                let shown = dug_out(digging, &self.past.names, refused);
+                let enter = &mut self.enter_sizes;
+                let (space, entered) = hole_strip::show(ctx, bar, &shown, unit, enter);
+                strip = space;
+                if let Some((number, length)) = entered.typed {
+                    digging.set(number, length);
+                }
+                is_edit_done = entered.is_done;
                 if entered.is_cancelled {
                     self.selection.end_edit();
                 }
@@ -1554,7 +1749,15 @@ impl Session {
                     None | Some([]) => Overlap::Nothing,
                     Some(names) => Overlap::With(names),
                 };
-                chosen = chosen.or(self.menu.show(ctx, target, overlap, unit));
+                let hole = self.finder.found();
+                let within = hole.map(|hole| hole.map(|hole| hole_in(hole, &self.past.names)));
+                let hollow = match &within {
+                    _ if self.finder.is_unsure() => Hollow::Unsure,
+                    Err(reason) => Hollow::Fixed(reason),
+                    Ok(None) => Hollow::NoHole,
+                    Ok(Some(name)) => Hollow::In(name),
+                };
+                chosen = chosen.or(self.menu.show(ctx, target, overlap, hollow, unit));
             }
             match &material_subject {
                 Some(subject) => {
@@ -1593,7 +1796,7 @@ impl Session {
             if let Some(preview) = &self.preview {
                 let found = joins_of((&preview.mesh, &preview.contact), None, &self.bodies);
                 joins = found.flat_map(|(_, joins)| joins).collect();
-            } else if let Some(Edited { index, .. }) = edited.filter(|_| !is_cutting) {
+            } else if let Some(Edited { index, .. }) = handled {
                 let found = joins_of(self.bodies.shown(index), Some(index), &self.bodies);
                 let found: Vec<_> = found.collect();
                 let moving = self.mover.carried().filter(|_| is_carrying);
@@ -1695,7 +1898,7 @@ impl Session {
             let is_blending = edited.is_some_and(|edited| edited.edit == Edit::Blend);
             let is_about_edge = is_blending || self.menu.edge(ctx).is_some();
             // Those of the cutter would cover the lines that show what goes.
-            let is_in_the_way = is_turning || is_about_edge || is_cutting;
+            let is_in_the_way = is_turning || is_about_edge || is_cutting || is_digging;
             let shows_sizes = self.tools.show_sizes && !is_in_the_way;
             let sized = focus.filter(|_| shows_sizes);
             let seen = Seen { camera, viewport };
@@ -1796,7 +1999,7 @@ impl Session {
                 &sizes.taken,
             );
             let mut taken = [sizes.taken.as_slice(), &space.taken].concat();
-            if let Some(Edited { index, edit, .. }) = edited.filter(|_| !is_cutting) {
+            if let Some(Edited { index, edit, .. }) = handled {
                 let is_dragging_pivot = is_carrying && self.pivot.is_held();
                 let bodies = &self.bodies;
                 if edit == Edit::Rotate {
@@ -1861,6 +2064,16 @@ impl Session {
             if is_cutting {
                 let gone = self.carver.wanted().flat_map(|bite| &bite.outline);
                 cut_outline::show(ctx, camera, viewport, gone);
+            }
+            if let Some(digging) = &self.digging {
+                cut_outline::show(ctx, camera, viewport, &digging.outline());
+                let measures = digging.measures(camera.eye());
+                taken.extend(hole_marks::show(ctx, seen, &measures, unit, room));
+                if digging.is_held() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if hovered.is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
             }
             // One that is pointed at says how high it is, even where that is nothing to warn of.
             let pointed_at = [pointed_out, listed].into_iter().flatten();
@@ -2002,7 +2215,7 @@ impl Session {
         let is_tinted = !MaterialPanel::is_open(&ctx) && part.is_none();
         let selected = if let Some(edging) = &self.edging {
             self.new_faces(edging).into_iter().collect()
-        } else if is_tinted {
+        } else if is_tinted && self.digging.is_none() {
             self.selected_parts()
         } else {
             Vec::new()
@@ -2070,6 +2283,10 @@ impl Session {
             }
             return;
         }
+        if self.digging.is_some() && self.tools.shape.is_none() {
+            // Nor must a click beside it lose what was done to a hole.
+            return;
+        }
         if self.is_cutting() {
             // A near miss must not end it.
             let site = self.bite_under(click.cursor).map(|bite| bite.site);
@@ -2105,7 +2322,14 @@ impl Session {
             let part = Part::Whole;
             Selected { body, part }
         });
-        let on = cornered.or_else(|| self.selectable_at(click.cursor));
+        let bore = self.bore_under(click.cursor);
+        let bored = bore.map(|spot| Selected {
+            body: spot.body,
+            part: Part::Whole,
+        });
+        let on = cornered
+            .or(bored)
+            .or_else(|| self.selectable_at(click.cursor));
         let Some(on) = on.filter(|_| self.tools.shape.is_none()) else {
             return;
         };
@@ -2125,6 +2349,15 @@ impl Session {
             .is_some_and(|(((mesh, _), sizes), face)| {
                 Timber::end_of(mesh, &sizes.own, face).is_some()
             });
+        let bore = bore.filter(|spot| spot.body == on.body);
+        let surface = shown
+            .as_ref()
+            .and_then(|((mesh, _), _)| mesh.surface_under(ray));
+        let hollow = bore.or(surface.map(|(at, look)| HoleSpot {
+            body: on.body,
+            at,
+            look,
+        }));
         let corner = corner.or_else(|| self.corner_at(click.cursor, on.body));
         // Around a corner there is no telling which of its edges is meant.
         let edge = self.edge_under(click.cursor).filter(|_| corner.is_none());
@@ -2150,6 +2383,7 @@ impl Session {
             blended: blended.map(|blended| (blended.blending.blend, blended.run.len())),
             ..self.spot_beside(on.body)
         };
+        self.look_for_hole(hollow);
         self.menu.open(ctx, at, spot);
     }
 
@@ -2161,6 +2395,7 @@ impl Session {
         if !selected.iter().any(is_selected) {
             // Going on to another object is no reason to lose what was done to this one.
             self.keep_blend();
+            self.keep_hole();
             self.selection.select(on);
         }
     }
@@ -2182,6 +2417,14 @@ impl Session {
             }
             Ask::OpenMenu(at) => {
                 self.select_for_menu(whole);
+                let middle = self.bodies.index_of(body);
+                let middle = middle.map(|index| self.bodies.contacts()[index].middle());
+                // One that stayed in a hole stands for that, wherever it is asked about.
+                self.look_for_hole(middle.map(|at| HoleSpot {
+                    body,
+                    at,
+                    look: DVec3::Z,
+                }));
                 self.menu.open(ctx, at, self.spot_beside(body));
             }
             Ask::ChooseMaterial(at) => {
@@ -2195,6 +2438,27 @@ impl Session {
             Ask::Rename(name) => self.kernel.send(KernelCommand::RenameBody { body, name }),
         }
         self.window.request_redraw();
+    }
+
+    fn look_for_hole(&mut self, spot: Option<HoleSpot>) {
+        if let Some(look) = self.finder.look(spot) {
+            self.kernel.send(look);
+        }
+    }
+
+    /// Starts moving a hole, or giving it another size.
+    fn start_digging(&mut self, hole: Hole) {
+        let Some(index) = self.bodies.index_of(hole.body) else {
+            return;
+        };
+        let (mesh, contact) = self.bodies.standing_as_made(index);
+        let digging = Digging::start(hole, mesh, contact);
+        MaterialPanel::close(self.egui.egui_ctx());
+        self.mover.forget_failure();
+        self.selection.start_edit(digging.body(), Edit::Hole);
+        self.digging = Some(digging);
+        self.tools.select = true;
+        self.enter_sizes = true;
     }
 
     /// What the menu is about if it is opened away from the body itself.
@@ -2345,6 +2609,19 @@ impl Session {
                 MaterialPanel::close(self.egui.egui_ctx());
                 self.selection.start_edit(body, Edit::Cut);
                 self.tools.select = true;
+            }
+            (Choice::ChangeHole, Some(_)) => {
+                if let Ok(Some(hole)) = self.finder.found() {
+                    self.start_digging(hole.clone());
+                }
+            }
+            (Choice::RemoveHole, Some(_)) => {
+                if let Ok(Some(hole)) = self.finder.found() {
+                    let gone = HoleEdit::Remove(hole.sites.clone());
+                    let command = digging::asked_of(hole, gone);
+                    self.mover.forget_failure();
+                    self.kernel.send(command);
+                }
             }
             (Choice::Mitre(face), Some(body)) => self.start_mitre(body, face),
             (Choice::BlendEdge(blend, _), Some(body)) => {
@@ -2723,6 +3000,9 @@ impl Session {
             guides.light(camera, viewport, lit);
             return;
         }
+        if self.digging.is_some() {
+            return;
+        }
         if self.is_cutting() {
             let gone = self.carver.wanted().flat_map(|bite| &bite.outline);
             guides.mark_cut(camera, viewport, gone.copied());
@@ -2860,6 +3140,77 @@ fn dot_of(edging: &Edging, bodies: &Bodies<GpuMesh>) -> Option<DVec3> {
 fn restore(bodies: &mut Bodies<GpuMesh>, mover: &Mover, device: &wgpu::Device, body: BodyId) {
     bodies.restore(body, |mesh| GpuMesh::upload(device, mesh));
     show_as_it_will_be(bodies, mover, device, body);
+}
+
+/// Puts back bodies that were shown with a hole changed.
+fn fill_in(
+    bodies: &mut Bodies<GpuMesh>,
+    mover: &Mover,
+    device: &wgpu::Device,
+    dug: &mut Vec<BodyId>,
+) {
+    for body in dug.drain(..) {
+        restore(bodies, mover, device, body);
+    }
+}
+
+/// The hole being changed, if that is what is being done to a body.
+fn digging_on(
+    edited: Option<Edited>,
+    digging: &mut Option<Digging>,
+) -> Option<(BodyId, &mut Digging)> {
+    let edited = edited.filter(|edited| edited.edit == Edit::Hole)?;
+    Some((edited.body, digging.as_mut()?))
+}
+
+/// What a body is called.
+fn titled(names: &Names, body: BodyId) -> String {
+    object_list::title_of(names, body, names.given.get(&body))
+}
+
+/// What a hole is in.
+fn hole_in(hole: &Hole, names: &Names) -> String {
+    match &hole.board {
+        Some((body, given)) => object_list::title_of(names, *body, given.as_ref()),
+        None => titled(names, hole.body),
+    }
+}
+
+/// What the strip says of a hole being changed.
+fn dug_out(digging: &Digging, names: &Names, refused: Option<&str>) -> hole_strip::Shown {
+    let hole = digging.hole();
+    let beside = hole.beside.iter();
+    let beside = beside.map(|(body, given)| object_list::title_of(names, *body, given.as_ref()));
+    let others = hole.others.iter().map(|body| titled(names, *body));
+    let others: Vec<_> = beside.chain(others).collect();
+    let others = (!others.is_empty()).then(|| format!("Changes {} as well", ui::listed(&others)));
+    // It has to fit, so another size of the hole is one of that too.
+    let how = if digging.is_resized() {
+        "changes size"
+    } else {
+        "goes"
+    };
+    let filled = hole.clearance.map(|_| titled(names, hole.cutter));
+    let filled = filled.map(|filled| format!("{filled} {how} with it"));
+    let also: Vec<_> = others.into_iter().chain(filled).collect();
+    let also = (!also.is_empty()).then(|| also.join(", and "));
+    let values = digging
+        .numbers()
+        .into_iter()
+        .map(|number| hole_strip::Value {
+            number,
+            length: digging.length(number),
+            limits: digging.limits(number),
+        });
+    hole_strip::Shown {
+        body: hole_in(hole, names),
+        also,
+        is_round: digging.is_round(),
+        is_through: digging.is_through(),
+        is_slanted: digging.is_slanted(),
+        values: values.collect(),
+        refused: refused.map(str::to_owned),
+    }
 }
 
 /// The squares to slope the end of a body by while it is being mitred.
@@ -3097,7 +3448,9 @@ fn arrows_shown(
             sizes.bounds,
             ctx.pixels_per_point().into(),
         ),
-        Edit::Size | Edit::Rotate | Edit::Mitre | Edit::Blend | Edit::Cut => Vec::new(),
+        Edit::Size | Edit::Rotate | Edit::Mitre | Edit::Blend | Edit::Cut | Edit::Hole => {
+            Vec::new()
+        }
     }
 }
 
@@ -3277,7 +3630,7 @@ fn show_rings(
     let lit = hovered.and_then(|held| match held {
         Held::Pivot => Some(rings::Hold::Pivot),
         Held::Body(Grip::Ring(hinge), near) => Some(rings::Hold::Ring(hinge.axis, near)),
-        Held::Body(..) | Held::EndEdge(..) | Held::BlendDot => None,
+        Held::Body(..) | Held::EndEdge(..) | Held::BlendDot | Held::Hole => None,
     });
     turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
 }

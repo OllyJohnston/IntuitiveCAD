@@ -13,12 +13,14 @@ pub enum Trial {
     Change(BodyId, Change),
     /// Along with what was rounded or bevelled before, if that is to be changed.
     Blend(BodyId, Option<BlendRef>, Blending),
+    /// Along with what to ask for to have a hole in the body like that.
+    Hole(BodyId, Box<KernelCommand>),
 }
 
 impl Trial {
     pub fn body(&self) -> BodyId {
         match self {
-            Self::Change(body, _) | Self::Blend(body, ..) => *body,
+            Self::Change(body, _) | Self::Blend(body, ..) | Self::Hole(body, _) => *body,
         }
     }
 
@@ -35,6 +37,7 @@ impl Trial {
                 blend: blending.blend,
                 size: blending.size,
             },
+            Self::Hole(_, command) => (**command).clone(),
         }
     }
 
@@ -42,7 +45,7 @@ impl Trial {
     pub fn changes(&self) -> Vec<Change> {
         match self {
             Self::Change(_, change) => vec![*change],
-            Self::Blend(..) => Vec::new(),
+            Self::Blend(..) | Self::Hole(..) => Vec::new(),
         }
     }
 

@@ -151,7 +151,7 @@ impl<G> Bodies<G> {
         &mut self,
         body: BodyId,
         changes: Vec<Change>,
-        Tried { mesh, contact }: Tried,
+        Tried { mesh, contact, .. }: Tried,
         upload: impl FnOnce(&Mesh) -> G,
     ) {
         let Some(index) = self.index_of(body) else {
@@ -230,6 +230,7 @@ impl<G> Bodies<G> {
             KernelResult::Tried(_)
             | KernelResult::FitChecked { .. }
             | KernelResult::CutChecked(_)
+            | KernelResult::HoleFound(..)
             | KernelResult::Spare(_) => {}
             KernelResult::KernelError {
                 command, message, ..
@@ -402,6 +403,7 @@ mod tests {
             Tried {
                 mesh: *mesh,
                 contact,
+                others: Vec::new(),
             }
         };
         let height = |mesh: &Mesh| mesh.vertices[2].position.z;

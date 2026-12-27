@@ -24,6 +24,10 @@ const LENGTHS: RangeInclusive<f64> = 1e-3..=1e7;
 /// Bodies that overlap by less than this many millimetres only touch.
 const THINNEST: f64 = 1e-4;
 
+/// The cosine of how far off two sides can be, for the flat triangles that stand in for a round one,
+/// and still look opposite ways.
+const OPPOSED: f64 = 0.97;
+
 /// Lengths closer together than this many millimetres are the same.
 const PRECISION: f64 = 1e-6;
 
@@ -347,9 +351,9 @@ impl Shape {
         })
     }
 
-    /// Turns a body about a line through `pivot`, which is as seen from its middle.
-    pub fn rotated(&self, rotation @ Rotation { degrees, pivot, .. }: Rotation) -> Outcome<Self> {
-        let pivot = self.solid.center() + pivot.unwrap_or(DVec3::ZERO);
+    /// Turns a body about a line through the point `pivot`.
+    pub fn rotated(&self, rotation: Rotation, pivot: DVec3) -> Outcome<Self> {
+        let degrees = rotation.degrees;
         check_point(pivot)?;
         if !degrees.is_finite() {
             return Err(format!("{degrees}° is not an angle to turn by."));
@@ -516,6 +520,22 @@ impl Shape {
             frame: self.frame.tipped(turn),
             ..self.placed(solid.translate(by), goes)
         }
+    }
+
+    /// How far a point is from the surface.
+    pub fn distance_to(&self, point: DVec3) -> f64 {
+        let faces = self.solid.iter_face();
+        let distances = faces.map(|face| face.project(point).0.distance(point));
+        distances.fold(f64::INFINITY, f64::min)
+    }
+
+    /// Whether a point is this near to the surface where that looks nearly the opposite way of `look`,
+    /// as the side of a hole does to that of whatever made it.
+    pub fn is_met_at(&self, point: DVec3, look: DVec3, near: f64) -> bool {
+        self.solid.iter_face().any(|face| {
+            let (on_face, normal) = face.project(point);
+            on_face.distance(point) <= near && normal.dot(look) < -OPPOSED
+        })
     }
 
     /// Whether joining these would make one body, and what is between them if not.

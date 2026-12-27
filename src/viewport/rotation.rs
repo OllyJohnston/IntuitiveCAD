@@ -21,6 +21,10 @@ pub struct Rotation {
     /// The point that stays where it is, as seen from the middle of the body, so that it goes along
     /// with that. Without one it is the middle itself, and a body on the floor stays on it.
     pub pivot: Option<DVec3>,
+    /// The point that stays where it is after all, as seen from the middle of the bounds, for a body
+    /// whose balance changed since. That comes of the edit that changed it.
+    #[serde(skip)]
+    pub held: Option<DVec3>,
 }
 
 impl Rotation {
@@ -31,6 +35,7 @@ impl Rotation {
             axis,
             degrees,
             pivot,
+            held: None,
         })
     }
 
@@ -45,7 +50,10 @@ impl Rotation {
     }
 
     /// The point that stays where it is.
-    fn pivot_on(self, mesh: &Mesh, contact: &FloorContact) -> DVec3 {
+    pub fn pivot_on(self, mesh: &Mesh, contact: &FloorContact) -> DVec3 {
+        if let Some(held) = self.held {
+            return contact.middle() + held;
+        }
         mesh.balance_point(contact.bounds) + self.pivot.unwrap_or(DVec3::ZERO)
     }
 

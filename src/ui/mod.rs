@@ -13,6 +13,8 @@ pub mod edge_numbers;
 pub mod edge_strip;
 pub mod floor_tags;
 pub mod history_list;
+pub mod hole_marks;
+pub mod hole_strip;
 mod icons;
 pub mod join_marks;
 mod length_box;
@@ -180,7 +182,7 @@ fn blue_tick(ui: &mut egui::Ui, is_ticked: &mut bool, words: &str) -> egui::Resp
 }
 
 /// Several things one after another, the way that they would be said.
-fn listed(names: &[String]) -> String {
+pub fn listed(names: &[String]) -> String {
     match names {
         [names @ .., last] if !names.is_empty() => format!("{} and {last}", names.join(", ")),
         _ => names.concat(),

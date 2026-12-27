@@ -1,0 +1,971 @@
+//! Moving a hole or giving it another size, from asking for that until it is kept or put back.
+
+use glam::DVec3;
+
+use crate::kernel::protocol::{
+    BodyId, Hole, HoleChange, HoleEdit, HoleSpot, KernelCommand, KernelResult, PartId, Reshape,
+};
+use crate::shape_maker::SIZE_LIMITS;
+use crate::snap::Snap;
+use crate::units::LengthUnit;
+use crate::viewport::axes::Axis;
+use crate::viewport::changes::{End, Size};
+use crate::viewport::floor_contact::FloorContact;
+use crate::viewport::frame::{Frame, OwnBox};
+use crate::viewport::mesh::{Mesh, bounds_of};
+use crate::viewport::picking::{Part, Ray};
+use crate::viewport::sizes::{Sizes, round_about};
+
+/// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
+const CLOSE: f64 = 1e-3;
+/// Less than anybody would type, but more than what is lost by working things out.
+const NOTHING: f64 = 1e-7;
+/// The cosine of the widest angle between two directions that still count as one.
+const SAME_WAY: f64 = 1.0 - 1e-9;
+
+/// Which hole there is where the menu was opened, as far as the kernel has said.
+#[derive(Debug, Default)]
+pub struct Finder {
+    spot: Option<HoleSpot>,
+    found: Option<Result<Option<Box<Hole>>, String>>,
+}
+
+impl Finder {
+    /// Has a hole looked for, if there is anywhere to look.
+    pub fn look(&mut self, spot: Option<HoleSpot>) -> Option<KernelCommand> {
+        *self = Self { spot, found: None };
+        spot.map(KernelCommand::FindHole)
+    }
+
+    pub fn hear(&mut self, result: &KernelResult) {
+        match result {
+            KernelResult::HoleFound(spot, found) if self.spot == Some(*spot) => {
+                self.found = Some(found.clone());
+            }
+            KernelResult::KernelError {
+                command: "FindHole",
+                ..
+            } => self.found = Some(Ok(None)),
+            _ => {}
+        }
+    }
+
+    /// Whether the kernel still has to answer.
+    pub fn is_unsure(&self) -> bool {
+        self.spot.is_some() && self.found.is_none()
+    }
+
+    /// The hole, or why there is none to change.
+    pub fn found(&self) -> Result<Option<&Hole>, &str> {
+        match &self.found {
+            Some(Ok(hole)) => Ok(hole.as_deref()),
+            Some(Err(reason)) => Err(reason),
+            None => Ok(None),
+        }
+    }
+}
+
+/// Asks for a change to the cut that a hole came of.
+pub fn asked_of(hole: &Hole, edit: HoleEdit) -> KernelCommand {
+    let (cut, cutter) = (hole.cut, hole.cutter);
+    let change = HoleChange {
+        cut,
+        cutter,
+        edit,
+        turns: Vec::new(),
+    };
+    KernelCommand::ChangePart {
+        whole: hole.body,
+        part: PartId {
+            merge: cut,
+            body: cutter,
+        },
+        edit: Box::new(KernelCommand::ChangeHole(change)),
+    }
+}
+
+/// How a hole ends, one way across it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Way {
+    /// With a side at either end.
+    Between,
+    /// Open at this end, and as deep as the other one.
+    Into(End),
+    /// Open at both.
+    Through,
+}
+
+/// One of the numbers that say where a hole is or how big, along a way that is named after an axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Number {
+    /// From the nearest edge to the middle of a round hole, or else to its near side.
+    Distance(Axis),
+    Diameter,
+    Size(Axis),
+    Depth(Axis),
+    /// How much room there is on each side of what stayed in the hole.
+    Clearance,
+}
+
+/// How far a hole is from an edge, as a line to draw.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Measure {
+    pub along: Axis,
+    pub ends: [DVec3; 2],
+    pub length: f64,
+}
+
+/// Where the hole was taken hold of, as the sides of what it is in lie.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    /// The way that it does not go, and how far along that it was taken hold of.
+    across: (usize, f64),
+    from: DVec3,
+    /// What to go back to.
+    before: [DVec3; 2],
+}
+
+/// A hole, as it is going to be. All ways are as numbers from 0 to 2, and places are as seen in
+/// `frame`.
+#[derive(Clone, Debug)]
+pub struct Digging {
+    hole: Box<Hole>,
+    /// The sides of what the hole is in, or if it lies at an angle to those, those of the hole.
+    frame: Frame,
+    /// How far that reaches, unless the hole lies at an angle to it.
+    host: Option<[DVec3; 2]>,
+    /// The sides of what it is in, and how far those reach, however the hole lies.
+    around: (Frame, [DVec3; 2]),
+    ways: [Way; 3],
+    /// The nearest edges.
+    nearest: [End; 3],
+    /// Which way it is round about, if it is.
+    about: Option<usize>,
+    /// The axis of the cutter itself that goes each way, and whether that is the other way round.
+    own: [(Axis, bool); 3],
+    /// Whether the sides of the cutter at either end of each way can be moved.
+    can_move: [[bool; 2]; 3],
+    /// What the cutter reached before, and does now.
+    was: [DVec3; 2],
+    now: [DVec3; 2],
+    clearance: f64,
+    /// The edges of the cutter, with 0 to 1 for as far as it reaches.
+    edges: Vec<[DVec3; 2]>,
+    held: Option<Held>,
+}
+
+impl Digging {
+    /// Starts on a hole in a body.
+    pub fn start(hole: Hole, mesh: &Mesh, contact: &FloorContact) -> Self {
+        let sizes = Sizes::of(&hole.mesh, &hole.contact);
+        let cutter = sizes.own;
+        let round = round_about(&hole.mesh, &hole.contact, &cutter);
+        let (host_frame, reach) = box_around(&hole.around, mesh, contact);
+        let aligned = lined_up(host_frame, cutter.frame, round);
+        let (frame, host) = match aligned {
+            Some(_) => (host_frame, Some(reach)),
+            None => (cutter.frame, None),
+        };
+        let own = aligned.unwrap_or(Axis::ALL.map(|axis| (axis, false)));
+        let about = round.and_then(|axis| own.iter().position(|(own, _)| *own == axis));
+        let middle = frame.to_own(cutter.middle());
+        let reached = cutter.reach[1] - cutter.reach[0];
+        let half = DVec3::from_array(own.map(|(axis, _)| reached[axis as usize] / 2.0));
+        let now = [middle - half, middle + half];
+        let can_move = own.map(|(axis, is_reversed)| {
+            End::ALL.map(|end| {
+                let size = Size::Along(axis, turned_if(end, is_reversed));
+                sizes.sides.iter().any(|side| side.size == size)
+            })
+        });
+        let clearance = hole.clearance.unwrap_or_default();
+        let room = [now[0] - clearance, now[1] + clearance];
+        let ways = [0, 1, 2].map(|way| {
+            let is_open = End::ALL.map(|end| match host {
+                Some(host) => outside(room, end, way) + CLOSE >= outside(host, end, way),
+                None => !has_wall(mesh, frame, room, (way, end)),
+            });
+            match is_open {
+                [true, true] => Way::Through,
+                [true, false] => Way::Into(End::Min),
+                [false, true] => Way::Into(End::Max),
+                [false, false] => Way::Between,
+            }
+        });
+        let nearest = [0, 1, 2].map(|way| {
+            let gap = |end| {
+                host.map_or(0.0, |host| {
+                    outside(host, end, way) - outside(room, end, way)
+                })
+            };
+            if gap(End::Min) <= gap(End::Max) + CLOSE {
+                End::Min
+            } else {
+                End::Max
+            }
+        });
+        let size = now[1] - now[0];
+        let share = |point| (frame.to_own(point) - now[0]) / size;
+        let edges = hole.mesh.pieces_of(Part::Whole);
+        let edges = edges.map(|ends| ends.map(share)).collect();
+        Self {
+            hole: Box::new(hole),
+            frame,
+            host,
+            around: (host_frame, reach),
+            ways,
+            nearest,
+            about,
+            own,
+            can_move,
+            was: now,
+            now,
+            clearance,
+            edges,
+            held: None,
+        }
+    }
+
+    pub fn body(&self) -> BodyId {
+        self.hole.body
+    }
+
+    pub fn hole(&self) -> &Hole {
+        &self.hole
+    }
+
+    /// Whether whatever made the hole is still in it.
+    pub fn is_filled_by(&self, body: Option<BodyId>) -> bool {
+        self.hole.clearance.is_some() && body == Some(self.hole.cutter)
+    }
+
+    /// Whether what made the hole gets another size, along with the hole.
+    pub fn is_resized(&self) -> bool {
+        self.reshape()
+            .is_some_and(|reshape| !reshape.sizes.is_empty())
+    }
+
+    pub fn is_round(&self) -> bool {
+        self.about.is_some()
+    }
+
+    /// Whether it goes in at one side and out at the opposite one.
+    pub fn is_through(&self) -> bool {
+        let open = self.ways.iter().filter(|way| **way != Way::Between);
+        matches!(open.collect::<Vec<_>>()[..], [Way::Through])
+    }
+
+    /// Whether it lies at an angle to the sides of what it is in, so that there are no edges to
+    /// measure from.
+    pub fn is_slanted(&self) -> bool {
+        self.host.is_none()
+    }
+
+    /// What there is to say of it, in the order to say it.
+    pub fn numbers(&self) -> Vec<Number> {
+        let called = self.frame.called();
+        let named = |number: fn(Axis) -> Number, is_wanted: &dyn Fn(usize) -> bool| {
+            let mut ways: Vec<_> = (0..3).filter(|way| is_wanted(*way)).collect();
+            ways.sort_by_key(|way| called[*way] as usize);
+            let numbers = ways.into_iter().map(|way| number(called[way]));
+            numbers.collect::<Vec<_>>()
+        };
+        let is_between = |way: usize| self.ways[way] == Way::Between;
+        let is_across = |way: usize| self.about.is_some_and(|about| about != way);
+        let mut numbers = named(Number::Distance, &|way| {
+            self.host.is_some() && is_between(way)
+        });
+        if self.about.is_some() {
+            numbers.push(Number::Diameter);
+        }
+        numbers.extend(named(Number::Size, &|way| {
+            let far = self.nearest[way].opposite();
+            is_between(way) && !is_across(way) && self.can_move[way][far as usize]
+        }));
+        numbers.extend(named(Number::Depth, &|way| match self.ways[way] {
+            Way::Into(open) => {
+                let can_move = self.can_move[way][open.opposite() as usize];
+                self.host.is_some() && !is_across(way) && can_move
+            }
+            _ => false,
+        }));
+        numbers.extend(self.hole.clearance.map(|_| Number::Clearance));
+        numbers
+    }
+
+    fn way(&self, called: Axis) -> usize {
+        let names = self.frame.called();
+        let mut ways = names.iter();
+        ways.position(|name| *name == called)
+            .expect("each name is used once")
+    }
+
+    /// As far as the hole reaches, with the room round whatever stayed in it.
+    fn room(&self) -> [DVec3; 2] {
+        [self.now[0] - self.clearance, self.now[1] + self.clearance]
+    }
+
+    /// In millimetres.
+    pub fn length(&self, number: Number) -> f64 {
+        let room = self.room();
+        match number {
+            Number::Distance(axis) => {
+                let way = self.way(axis);
+                let Some(host) = self.host else {
+                    return 0.0;
+                };
+                (self.target(way) - host[self.nearest[way] as usize][way]).abs()
+                    * self.side_of_edge(way)
+            }
+            Number::Diameter => {
+                let across = self.about.map_or(0, |about| (about + 1) % 3);
+                (room[1] - room[0])[across]
+            }
+            Number::Size(axis) => (room[1] - room[0])[self.way(axis)],
+            Number::Depth(axis) => {
+                let way = self.way(axis);
+                match (self.ways[way], self.host) {
+                    (Way::Into(open), Some(host)) => {
+                        outside(host, open, way) + outside(room, open.opposite(), way)
+                    }
+                    _ => 0.0,
+                }
+            }
+            Number::Clearance => self.clearance,
+        }
+    }
+
+    /// What the distance from an edge is measured to.
+    fn target(&self, way: usize) -> f64 {
+        let room = self.room();
+        if self.about.is_some_and(|about| about != way) {
+            self.now[0].midpoint(self.now[1])[way]
+        } else {
+            room[self.nearest[way] as usize][way]
+        }
+    }
+
+    /// Less than nothing for a hole that starts outside of the edge.
+    fn side_of_edge(&self, way: usize) -> f64 {
+        let edge = self
+            .host
+            .map_or(0.0, |host| host[self.nearest[way] as usize][way]);
+        let inwards = match self.nearest[way] {
+            End::Min => 1.0,
+            End::Max => -1.0,
+        };
+        if (self.target(way) - edge) * inwards < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
+    /// The least and the most that a number can be.
+    pub fn limits(&self, number: Number) -> (f64, f64) {
+        let host = |axis| {
+            let way = self.way(axis);
+            self.host
+                .map_or(SIZE_LIMITS.1, |host| (host[1] - host[0])[way])
+        };
+        let least = 2.0 * self.clearance + SIZE_LIMITS.0;
+        match number {
+            Number::Distance(axis) => (0.0, host(axis)),
+            Number::Diameter | Number::Size(_) => (least, SIZE_LIMITS.1),
+            Number::Depth(axis) => (SIZE_LIMITS.0, host(axis)),
+            Number::Clearance => (0.0, SIZE_LIMITS.1),
+        }
+    }
+
+    /// Gives a number another value, and leaves the distances from the edges alone unless it is one.
+    pub fn set(&mut self, number: Number, length: f64) {
+        let by = length - self.length(number);
+        match number {
+            Number::Distance(axis) => {
+                let way = self.way(axis);
+                let by = match self.nearest[way] {
+                    End::Min => by,
+                    End::Max => -by,
+                };
+                self.now.iter_mut().for_each(|end| end[way] += by);
+            }
+            Number::Diameter => {
+                for way in (0..3).filter(|way| Some(*way) != self.about) {
+                    self.now[0][way] -= by / 2.0;
+                    self.now[1][way] += by / 2.0;
+                }
+            }
+            Number::Size(axis) => {
+                let way = self.way(axis);
+                push(&mut self.now, self.nearest[way].opposite(), way, by);
+            }
+            Number::Depth(axis) => {
+                let way = self.way(axis);
+                if let Way::Into(open) = self.ways[way] {
+                    push(&mut self.now, open.opposite(), way, by);
+                }
+            }
+            Number::Clearance => self.clearance = length,
+        }
+    }
+
+    /// What this does to whatever made the hole, unless that is nothing.
+    fn reshape(&self) -> Option<Reshape> {
+        let mut sizes = Vec::new();
+        let mut by = DVec3::ZERO;
+        let before = self.was[1] - self.was[0];
+        let after = self.now[1] - self.now[0];
+        for way in 0..3 {
+            let is_across = self.about.is_some_and(|about| about != way);
+            let is_new = (after - before)[way].abs() > NOTHING;
+            let (axis, is_reversed) = self.own[way];
+            by[way] = if is_across {
+                (self.now[0] + self.now[1] - self.was[0] - self.was[1])[way] / 2.0
+            } else {
+                // The side that stays where it is when the other one moves.
+                let stays = match self.ways[way] {
+                    Way::Into(open) => open,
+                    _ => self.nearest[way],
+                };
+                if is_new {
+                    let moves = turned_if(stays.opposite(), is_reversed);
+                    sizes.push((Size::Along(axis, moves), after[way]));
+                }
+                (self.now[stays as usize] - self.was[stays as usize])[way]
+            };
+        }
+        if let Some(about) = self.about {
+            let across = (about + 1) % 3;
+            if (after - before)[across].abs() > NOTHING {
+                sizes.push((Size::Diameter(self.own[about].0), after[across]));
+            }
+        }
+        let by = if by.abs().max_element() > NOTHING {
+            by
+        } else {
+            DVec3::ZERO
+        };
+        let is_same_room = |room: &f64| (room - self.clearance).abs() <= NOTHING;
+        let is_new_room = !self.hole.clearance.as_ref().is_none_or(is_same_room);
+        let clearance = is_new_room.then_some(self.clearance);
+        if by == DVec3::ZERO && sizes.is_empty() && clearance.is_none() {
+            return None;
+        }
+        let [x, y, z] = self.frame.directions();
+        let by = x * by.x + y * by.y + z * by.z;
+        Some(Reshape {
+            // It was cut before it was turned.
+            by: self.hole.turn.transpose() * by,
+            sizes,
+            clearance,
+        })
+    }
+
+    /// What to ask of the kernel to have it like this, unless it already is.
+    pub fn command(&self) -> Option<KernelCommand> {
+        let reshape = self.reshape()?;
+        Some(asked_of(&self.hole, HoleEdit::Reshape(reshape)))
+    }
+
+    /// The side of what it is in that it opens at towards a viewer, by the way and the end.
+    fn opening(&self, eye: DVec3) -> Option<(usize, End)> {
+        let (around, _) = self.around;
+        let room = self.room();
+        let middle = around.to_own(self.frame.to_world(room[0].midpoint(room[1])));
+        let sight = around.to_own(eye) - middle;
+        if self.is_slanted() {
+            // Whichever it goes into the least slantwise.
+            let along = self.frame.direction(Axis::ALL[self.open_way()?]);
+            let steepness = |way: &usize| along.dot(around.direction(Axis::ALL[*way])).abs();
+            let mut ways = [0, 1, 2];
+            ways.sort_by(|a, b| steepness(b).total_cmp(&steepness(a)));
+            let end = if sight[ways[0]] < 0.0 {
+                End::Min
+            } else {
+                End::Max
+            };
+            return Some((ways[0], end));
+        }
+        let open = (0..3).flat_map(|way| {
+            End::ALL.into_iter().filter_map(move |end| {
+                let is_open = match self.ways[way] {
+                    Way::Between => false,
+                    Way::Into(open) => open == end,
+                    Way::Through => true,
+                };
+                is_open.then_some((way, end))
+            })
+        });
+        let towards = |&(way, end): &(usize, End)| match end {
+            End::Min => -sight[way],
+            End::Max => sight[way],
+        };
+        // Down a slot that goes right across, the side that it is cut into says more than its ends.
+        let is_side = |&(way, _): &(usize, End)| matches!(self.ways[way], Way::Into(_));
+        let has_side = open.clone().any(|at| is_side(&at));
+        let open = open.filter(|at| !has_side || is_side(at));
+        open.max_by(|a, b| towards(a).total_cmp(&towards(b)))
+    }
+
+    /// The way that something round goes, or else the first that it is open.
+    fn open_way(&self) -> Option<usize> {
+        let mut open = self.ways.iter();
+        self.about
+            .or_else(|| open.position(|way| *way != Way::Between))
+    }
+
+    /// Where the ray meets whatever is square to one of the ways, and this far along that.
+    fn met(&self, ray: Ray, (way, level): (usize, f64)) -> Option<DVec3> {
+        let (around, _) = self.around;
+        let from = around.to_own(ray.origin);
+        let to = around.to_own(ray.origin + ray.direction) - from;
+        let share = (level - from[way]) / to[way];
+        (share.is_finite() && share > 0.0).then(|| from + to * share)
+    }
+
+    /// Where the ray goes into the hole, if it does.
+    fn under(&self, ray: Ray) -> Option<((usize, f64), DVec3)> {
+        let opening = self.opening(ray.origin)?;
+        let across = (opening.0, self.around.1[opening.1 as usize][opening.0]);
+        let at = self.met(ray, across)?;
+        let inside = self.frame.to_own(self.around.0.to_world(at));
+        let open = if self.is_slanted() {
+            self.open_way()?
+        } else {
+            opening.0
+        };
+        let room = self.room();
+        let is_in = (0..3).filter(|way| *way != open).all(|way| {
+            let [min, max] = match (self.ways[way], self.host) {
+                (Way::Between, _) | (_, None) => room,
+                (_, Some(host)) => host,
+            };
+            (min[way]..=max[way]).contains(&inside[way])
+        });
+        let is_in = is_in
+            && self.about.is_none_or(|about| {
+                let off = inside - self.now[0].midpoint(self.now[1]);
+                let radius = self.length(Number::Diameter) / 2.0;
+                about != open || off.reject_from_normalized(DVec3::AXES[about]).length() <= radius
+            });
+        is_in.then_some((across, at))
+    }
+
+    /// How far along the ray it can be taken hold of, if it can be there.
+    pub fn grip_under(&self, ray: Ray) -> Option<f64> {
+        let (_, at) = self.under(ray)?;
+        Some((self.around.0.to_world(at) - ray.origin).dot(ray.direction))
+    }
+
+    /// Takes hold of it where the ray meets the side that it opens at, or else at a point `on` what
+    /// stayed in it.
+    pub fn grab(&mut self, ray: Ray, on: Option<DVec3>) {
+        let met = self.under(ray).or_else(|| {
+            // That sticks out of the side, which may only be seen edge-on.
+            let (around, _) = self.around;
+            let at = around.to_own(on?);
+            let slant = |way: &usize| ray.direction.dot(around.direction(Axis::ALL[*way])).abs();
+            let can_move = |way: usize| self.is_slanted() || self.ways[way] == Way::Between;
+            // Square to the only way that it can move, it would stay where it is.
+            let ways = (0..3).filter(|way| (0..3).any(|other| other != *way && can_move(other)));
+            let way = ways.max_by(|a, b| slant(a).total_cmp(&slant(b)))?;
+            Some(((way, at[way]), at))
+        });
+        self.held = met.map(|(across, from)| Held {
+            across,
+            from,
+            before: self.now,
+        });
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Follows the pointer across the side that it opens at. The distances from the edges come out as
+    /// whole steps.
+    pub fn drag(&mut self, ray: Ray, snap: Snap, unit: LengthUnit) {
+        let Some(held) = self.held else {
+            return;
+        };
+        let Some(at) = self.met(ray, held.across) else {
+            return;
+        };
+        let by = at - held.from;
+        self.now = held.before;
+        let Some([min, max]) = self.host else {
+            // Across the side that it is seen on, for the hole there to stay under the pointer.
+            let by = DVec3::from_array(by.to_array().map(|by| snap.round(by, unit)));
+            let by = self.around.0.to_world(by) - self.around.0.to_world(DVec3::ZERO);
+            let by = Axis::ALL.map(|axis| by.dot(self.frame.direction(axis)));
+            self.now
+                .iter_mut()
+                .for_each(|end| *end += DVec3::from_array(by));
+            return;
+        };
+        let called = self.frame.called();
+        for way in (0..3).filter(|way| *way != held.across.0) {
+            if self.ways[way] != Way::Between {
+                continue;
+            }
+            let distance = Number::Distance(called[way]);
+            let before = self.length(distance);
+            let by = match self.nearest[way] {
+                End::Min => by[way],
+                End::Max => -by[way],
+            };
+            // Any further and there would be nothing left of it to take hold of.
+            let half = self.target(way) - self.now[0].midpoint(self.now[1])[way];
+            let half = half.abs();
+            let to = snap.round(before + by, unit);
+            self.set(distance, to.clamp(-half, (max - min)[way] - half));
+        }
+    }
+
+    /// Lets go of it, where it is or where it was before.
+    pub fn let_go(&mut self, put_back: bool) {
+        if let Some(held) = self.held.take().filter(|_| put_back) {
+            self.now = held.before;
+        }
+    }
+
+    /// The edges of the hole as it is going to be, but no further than the object goes.
+    pub fn outline(&self) -> Vec<[DVec3; 2]> {
+        let [mut min, mut max] = self.room();
+        if let Some(host) = self.host {
+            min = min.max(host[0]);
+            max = max.min(host[1]);
+        }
+        let place = |share: DVec3| self.frame.to_world(min + share * (max - min));
+        self.edges.iter().map(|ends| ends.map(place)).collect()
+    }
+
+    /// The distances from the edges, on the side that it opens at towards a viewer.
+    pub fn measures(&self, eye: DVec3) -> Vec<Measure> {
+        let Some((host, opening)) = self.host.zip(self.opening(eye)) else {
+            return Vec::new();
+        };
+        let seen_from = self.frame.to_own(eye);
+        let called = self.frame.called();
+        let mut on = self.now[0].midpoint(self.now[1]);
+        for way in 0..3 {
+            on[way] = match self.ways[way] {
+                _ if way == opening.0 => host[opening.1 as usize][way],
+                Way::Between => on[way],
+                // At the end where the shape of a slot shows.
+                _ if seen_from[way] < on[way] => host[0][way],
+                _ => host[1][way],
+            };
+        }
+        let between = (0..3).filter(|way| self.ways[*way] == Way::Between);
+        let measures = between.map(|way| {
+            let place = |along: f64| {
+                let mut at = on;
+                at[way] = along;
+                self.frame.to_world(at)
+            };
+            Measure {
+                along: called[way],
+                ends: [host[self.nearest[way] as usize][way], self.target(way)].map(place),
+                length: self.length(Number::Distance(called[way])),
+            }
+        });
+        measures.collect()
+    }
+}
+
+fn turned_if(end: End, is_reversed: bool) -> End {
+    if is_reversed { end.opposite() } else { end }
+}
+
+/// How far something reaches towards one end, more being further out.
+fn outside(reach: [DVec3; 2], end: End, way: usize) -> f64 {
+    match end {
+        End::Min => -reach[0][way],
+        End::Max => reach[1][way],
+    }
+}
+
+/// Moves one end this far out.
+fn push(reach: &mut [DVec3; 2], end: End, way: usize, by: f64) {
+    match end {
+        End::Min => reach[0][way] -= by,
+        End::Max => reach[1][way] += by,
+    }
+}
+
+/// The box around a board, or if there is none, around the body, along with which ways its sides go.
+fn box_around(board: &[Mesh], mesh: &Mesh, contact: &FloorContact) -> (Frame, [DVec3; 2]) {
+    let boxes: Vec<_> = board
+        .iter()
+        .filter_map(|mesh| Some(OwnBox::of(mesh, &FloorContact::of(mesh)?)))
+        .collect();
+    match &*boxes {
+        [] => {
+            let own = OwnBox::of(mesh, contact);
+            (own.frame, own.reach)
+        }
+        [own] => (own.frame, own.reach),
+        [first, ..] => {
+            let corners = boxes.iter().flat_map(|own| {
+                own.reach
+                    .map(|corner| first.frame.to_own(own.frame.to_world(corner)))
+            });
+            (first.frame, bounds_of(corners).unwrap_or(first.reach))
+        }
+    }
+}
+
+/// Which axis of a cutter goes each way of what it cut, and whether it is the other way round, if they
+/// lie square to each other. Turning a round one about itself does not show.
+fn lined_up(host: Frame, cutter: Frame, round: Option<Axis>) -> Option<[(Axis, bool); 3]> {
+    let along = |own: Axis, way: Axis| cutter.direction(own).dot(host.direction(way));
+    if let Some(about) = round {
+        let way = Axis::ALL
+            .into_iter()
+            .find(|way| along(about, *way).abs() > SAME_WAY)?;
+        let mut others = Axis::ALL.into_iter().filter(|axis| *axis != about);
+        return Some(Axis::ALL.map(|own| {
+            if own == way {
+                (about, along(about, way) < 0.0)
+            } else {
+                (others.next().expect("two others"), false)
+            }
+        }));
+    }
+    let own = Axis::ALL.map(|way| {
+        let mut own = Axis::ALL.into_iter();
+        let own = own.find(|own| along(*own, way).abs() > SAME_WAY)?;
+        Some((own, along(own, way) < 0.0))
+    });
+    let [Some(x), Some(y), Some(z)] = own else {
+        return None;
+    };
+    Some([x, y, z])
+}
+
+/// Whether a body goes on past one end of a hole, by any corner of the hole that is there.
+fn has_wall(mesh: &Mesh, frame: Frame, room: [DVec3; 2], (way, end): (usize, End)) -> bool {
+    let points = mesh.vertices.iter();
+    let mut points = points.map(|vertex| frame.to_own(vertex.position.as_dvec3()));
+    points.any(|point| {
+        let is_beside = (0..3).filter(|other| *other != way).all(|other| {
+            let reach = room[0][other] - CLOSE..=room[1][other] + CLOSE;
+            reach.contains(&point[other])
+        });
+        is_beside && (point[way] - room[end as usize][way]).abs() < CLOSE
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use glam::{DMat3, Vec3};
+
+    use super::*;
+    use crate::kernel::protocol::StepId;
+    use crate::snap::Step;
+
+    const UNIT: LengthUnit = LengthUnit::Millimetre;
+    const BOARD: DVec3 = DVec3::new(120.0, 80.0, 18.0);
+    /// From above and a little to one side.
+    const EYE: DVec3 = DVec3::new(70.0, -30.0, 400.0);
+
+    fn cuboid(min: DVec3, size: DVec3) -> (Mesh, FloorContact) {
+        let mut mesh = Mesh::default();
+        mesh.push_box(min.as_vec3(), (min + size).as_vec3(), Vec3::ONE);
+        known(mesh.outlined())
+    }
+
+    fn known(mesh: Mesh) -> (Mesh, FloorContact) {
+        let contact = FloorContact::of(&mesh).expect("a body");
+        (mesh, contact)
+    }
+
+    fn hole((mesh, contact): (Mesh, FloorContact), clearance: Option<f64>) -> Hole {
+        Hole {
+            body: BodyId(1),
+            cut: StepId(3),
+            cutter: BodyId(2),
+            sites: Vec::new(),
+            others: Vec::new(),
+            clearance,
+            turn: DMat3::IDENTITY,
+            mesh,
+            contact,
+            around: Vec::new(),
+            board: None,
+            beside: Vec::new(),
+        }
+    }
+
+    fn in_board(hole: Hole) -> Digging {
+        let (mesh, contact) = cuboid(DVec3::ZERO, BOARD);
+        Digging::start(hole, &mesh, &contact)
+    }
+
+    /// 20 across, and 30 from two edges.
+    fn drilled(from: f64) -> Digging {
+        let ends = [from, 40.0].map(|up| DVec3::new(90.0, 25.0, up));
+        in_board(hole(known(Mesh::rod(ends, 10.0, Vec3::ONE)), None))
+    }
+
+    fn reshape(digging: &Digging) -> Reshape {
+        digging.reshape().expect("changed")
+    }
+
+    fn said(digging: &Digging) -> Vec<(Number, f64)> {
+        let numbers = digging.numbers().into_iter();
+        let rounded = |number| (digging.length(number) * 1e4).round() / 1e4;
+        numbers.map(|number| (number, rounded(number))).collect()
+    }
+
+    fn ray_at(x: f64, y: f64) -> Ray {
+        Ray {
+            origin: EYE,
+            direction: (DVec3::new(x, y, 18.0) - EYE).normalize(),
+        }
+    }
+
+    const SNAP: Snap = Snap {
+        is_on: true,
+        step: Step::Own(5.0),
+    };
+
+    #[test]
+    fn a_drilled_hole_is_measured_from_the_nearest_edges_to_its_middle() {
+        let mut through = drilled(-5.0);
+        let distances = [
+            (Number::Distance(Axis::X), 30.0),
+            (Number::Distance(Axis::Y), 25.0),
+        ];
+        let wide = (Number::Diameter, 20.0);
+        assert_eq!(said(&through), [distances[0], distances[1], wide]);
+        assert!(through.is_through() && through.command().is_none());
+        // Making it wider leaves its middle where it is.
+        through.set(Number::Diameter, 26.0);
+        through.set(Number::Distance(Axis::X), 50.0);
+        let Reshape { by, sizes, .. } = reshape(&through);
+        assert!(by.abs_diff_eq(DVec3::X * -20.0, 1e-5), "{by}");
+        assert_eq!(sizes, [(Size::Diameter(Axis::Z), 26.0)]);
+
+        let mut blind = drilled(6.0);
+        let deep = (Number::Depth(Axis::Z), 12.0);
+        assert_eq!(said(&blind), [distances[0], distances[1], wide, deep]);
+        assert!(!blind.is_through());
+        blind.set(deep.0, 15.0);
+        let Reshape { by, sizes, .. } = reshape(&blind);
+        assert_eq!(by, DVec3::ZERO);
+        let [(Size::Along(Axis::Z, End::Min), length)] = *sizes else {
+            panic!("{sizes:?}");
+        };
+        assert!((length - 37.0).abs() < 1e-5, "{length}");
+    }
+
+    #[test]
+    fn a_slot_is_measured_to_its_near_side_with_the_room_in_it() {
+        // Right across the board, 12 wide with the room, and 6.5 deep.
+        let min = DVec3::new(50.0, -5.0, 12.0);
+        let size = DVec3::new(11.0, 90.0, 60.0);
+        let mut slot = in_board(hole(cuboid(min, size), Some(0.5)));
+        let (near, wide) = (Number::Distance(Axis::X), Number::Size(Axis::X));
+        let deep = Number::Depth(Axis::Z);
+        let room = (Number::Clearance, 0.5);
+        assert_eq!(said(&slot), [(near, 49.5), (wide, 12.0), (deep, 6.5), room]);
+        slot.set(wide, 15.0);
+        assert_eq!(slot.length(near), 49.5);
+        assert!(slot.is_resized());
+        slot.set(near, 20.0);
+        let Reshape { by, sizes, .. } = reshape(&slot);
+        assert!(by.abs_diff_eq(DVec3::X * -29.5, 1e-9), "{by}");
+        assert_eq!(sizes, [(Size::Along(Axis::X, End::Max), 14.0)]);
+        slot.set(Number::Clearance, 1.0);
+        assert_eq!(reshape(&slot).clearance, Some(1.0));
+        assert_eq!(slot.length(wide), 16.0);
+        // Where one ends on the side of the slot, seen from there.
+        let [measure] = slot.measures(EYE)[..] else {
+            panic!("one distance");
+        };
+        assert_eq!(measure.ends[0], DVec3::new(0.0, 0.0, 18.0));
+        assert!((measure.ends[1].x - measure.length).abs() < 1e-9);
+    }
+
+    #[test]
+    fn it_is_dragged_in_whole_steps_from_the_edges() {
+        let mut digging = drilled(-5.0);
+        assert!(digging.grip_under(ray_at(70.0, 25.0)).is_none());
+        assert!(digging.grip_under(ray_at(95.0, 25.0)).is_some());
+        digging.grab(ray_at(95.0, 25.0), None);
+        digging.drag(ray_at(73.0, 37.0), SNAP, UNIT);
+        let to = |digging: &Digging| {
+            [Axis::X, Axis::Y].map(|axis| digging.length(Number::Distance(axis)).round())
+        };
+        assert_eq!(to(&digging), [50.0, 35.0]);
+        // No further than the edge.
+        digging.drag(ray_at(900.0, 37.0), SNAP, UNIT);
+        assert_eq!(to(&digging), [0.0, 35.0]);
+        digging.let_go(true);
+        assert_eq!(to(&digging), [30.0, 25.0]);
+        assert!(digging.command().is_none());
+    }
+
+    #[test]
+    fn a_hole_in_a_turned_object_is_measured_along_that() {
+        let turn = DMat3::from_rotation_z(0.5);
+        let (mut mesh, _) = cuboid(DVec3::ZERO, BOARD);
+        mesh.put_in(OwnBox::upright([DVec3::ZERO, BOARD]));
+        let (mesh, contact) = known(mesh.turned(turn, DVec3::ZERO));
+        let ends = [-5.0, 40.0].map(|up| DVec3::new(90.0, 25.0, up));
+        let rod = Mesh::rod(ends, 10.0, Vec3::ONE).turned(turn, DVec3::ZERO);
+        let mut own = hole(known(rod), None);
+        own.turn = turn;
+        let mut digging = Digging::start(own, &mesh, &contact);
+        assert_eq!(digging.numbers().len(), 3);
+        let x = digging.numbers()[0];
+        assert!((digging.length(x) - 30.0).abs() < 1e-4);
+        digging.set(x, 70.0);
+        // As it was before that was turned.
+        let by = reshape(&digging).by;
+        assert!(by.abs_diff_eq(DVec3::X * -40.0, 1e-4), "{by}");
+    }
+
+    #[test]
+    fn a_slanted_hole_has_no_edges_but_can_still_be_moved_and_made_wider() {
+        let middle = DVec3::new(60.0, 40.0, 9.0);
+        let ends = [-40.0, 40.0].map(|up| middle + DVec3::Z * up);
+        let leaning = DMat3::from_rotation_y(0.7);
+        let rod = Mesh::rod(ends, 5.0, Vec3::ONE).turned(leaning, middle);
+        // As the kernel does, which knows better than the triangles how far it reaches.
+        let settled = rod.settled(rod.exact_bounds().expect("a body"), 0.0);
+        let mut slanted = in_board(hole(known(settled), None));
+        assert!(slanted.is_slanted());
+        assert!(slanted.measures(EYE).is_empty());
+        assert_eq!(slanted.numbers(), [Number::Diameter]);
+        slanted.set(Number::Diameter, 12.0);
+        assert!((reshape(&slanted).sizes[0].1 - 12.0).abs() < 1e-9);
+        // Across the board, it goes as far as the pointer does.
+        slanted.grab(ray_at(67.0, 40.0), None);
+        slanted.drag(ray_at(77.0, 40.0), SNAP, UNIT);
+        let by = reshape(&slanted).by;
+        assert!(by.abs_diff_eq(DVec3::X * 10.0, 1e-6), "{by}");
+    }
+
+    #[test]
+    fn a_slot_is_dragged_by_what_stayed_in_it_from_wherever_that_is_seen() {
+        let min = DVec3::new(50.0, -5.0, 12.0);
+        let size = DVec3::new(11.0, 90.0, 60.0);
+        // Most of all on the side that faces the way the slot goes, up to seeing it from above.
+        for from in [DVec3::new(-3.0, -1.0, 1.0), DVec3::new(-1.0, -1.0, 3.0)] {
+            let mut slot = in_board(hole(cuboid(min, size), Some(0.5)));
+            let on = DVec3::new(50.0, 40.0, 50.0);
+            let eye = on + from * 100.0;
+            let towards = |at: DVec3| Ray {
+                origin: eye,
+                direction: (at - eye).normalize(),
+            };
+            slot.grab(towards(on), Some(on));
+            slot.drag(towards(on - DVec3::X * 10.0), SNAP, UNIT);
+            assert_eq!(slot.length(Number::Distance(Axis::X)), 40.0, "{from}");
+            assert!(!slot.is_resized());
+        }
+    }
+}

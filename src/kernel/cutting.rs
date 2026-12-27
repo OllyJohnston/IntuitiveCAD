@@ -6,13 +6,13 @@ use std::rc::Rc;
 use glam::DVec3;
 
 use super::parts::Assemblies;
-use super::protocol::{Bite, BodyId, CutChecked, CutOut, CutPlan, CutSite};
+use super::protocol::{Bite, BodyId, CutChecked, CutOut, CutPlan, CutSite, Reshape};
 use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body, Made};
 use super::tessellator::mesh_of;
 use super::timeline::Trouble;
 use crate::viewport::axes::Axis;
-use crate::viewport::changes::End;
+use crate::viewport::changes::{End, Size, rise};
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::Part;
@@ -20,13 +20,14 @@ use crate::viewport::sizes::{Sizes, round_about};
 
 const GONE: &str = "That object is no longer there.";
 const BOARD_GONE: &str = "A part that it cuts is no longer there.";
-const NOT_OVERLAPPING: &str = "The objects do not overlap any more.";
+pub const NOT_OVERLAPPING: &str = "The objects do not overlap any more.";
 /// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
 const CLOSE: f64 = 1e-3;
 
 /// Cuts all that there is to cut, or nothing if any of that is not possible.
 pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
     let cutter = bodies.get(&cut.cutter).ok_or(Trouble::Resting)?;
+    let cutter = &reshaped(cutter, &cut.reshaped).map_err(Trouble::Failed)?;
     let grown = cutter.shape.grown(cut.clearance.unwrap_or_default());
     let grown = grown.map_err(Trouble::Failed)?;
     let mut made = Vec::new();
@@ -37,13 +38,33 @@ pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made
         is_any_cut |= after.is_some();
         made.push((id, Some(after.unwrap_or_else(|| Rc::clone(body)))));
     }
-    if !is_any_cut {
+    if !is_any_cut && !cut.from.is_empty() {
         return Err(Trouble::Failed(NOT_OVERLAPPING.into()));
     }
-    if cut.clearance.is_none() {
-        made.push((cut.cutter, None));
-    }
+    let is_kept = cut.clearance.is_some();
+    made.push((cut.cutter, is_kept.then(|| Rc::clone(cutter))));
     Ok(made)
+}
+
+/// What a cutter is like by the time it cuts, which is the very same if nothing is to change.
+pub fn reshaped(cutter: &Rc<Body>, changes: &[Reshape]) -> Outcome<Rc<Body>> {
+    let mut cutter = Rc::clone(cutter);
+    for Reshape { by, sizes, .. } in changes {
+        for &(size, length) in sizes {
+            let own = OwnBox::of(&cutter.mesh, &cutter.contact);
+            let mut shape = cutter.shape.resize(&own, size, length)?;
+            if let Size::Diameter(axis) = size {
+                // There is no floor under it that it would have to stay on.
+                let grown = (length - size.within(&own)) / 2.0;
+                shape = shape.moved_by(-rise(own.frame.direction(axis), grown))?;
+            }
+            cutter = Body::new(shape)?;
+        }
+        if *by != DVec3::ZERO {
+            cutter = Body::new(cutter.shape.moved_by(*by)?)?;
+        }
+    }
+    Ok(cutter)
 }
 
 /// The places to cut, by the body that they are in, in the same order.
@@ -262,7 +283,6 @@ mod tests {
     use super::super::modeler::Modeler;
     use super::super::protocol::{Boolean, KernelCommand, KernelResult, RowState};
     use super::*;
-    use crate::viewport::changes::{End, Size};
     use crate::viewport::finish::{Coat, Material};
     use crate::viewport::rotation::Rotation;
 
@@ -346,6 +366,7 @@ mod tests {
             cutter: TOOL,
             from: kept.map(|(_, bite)| bite.site).collect(),
             clearance,
+            reshaped: Vec::new(),
         });
         assert_done(&modeler.execute(cut));
     }
@@ -562,6 +583,7 @@ mod tests {
                 cutter: TOOL,
                 from: vec![site],
                 clearance: None,
+                reshaped: Vec::new(),
             });
             let result = modeler.execute(cut);
             assert!(matches!(result, KernelResult::KernelError { .. }));

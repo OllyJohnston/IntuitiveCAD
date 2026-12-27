@@ -6,12 +6,15 @@ use std::rc::Rc;
 
 use glam::{DMat3, DVec3};
 
+use super::cutting;
 use super::protocol::{
-    Board, BoardRef, BodyId, Boolean, CutOut, KernelCommand, Merged, Names, PartId, PartOf, StepId,
+    Board, BoardRef, BodyId, Boolean, CutOut, CutSite, KernelCommand, Merged, Names, PartId,
+    PartOf, Reshape, StepId,
 };
 use super::shape::{Outcome, Shape};
 use super::steps::Body;
 use crate::viewport::axes::Axis;
+use crate::viewport::changes::{Size, rise};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::Part;
@@ -61,14 +64,25 @@ struct Piece {
 
 /// The room that a body took out of a piece, which goes wherever that does.
 #[derive(Clone)]
-struct Removed {
+pub struct Removed {
     cutter: Rc<Body>,
     clearance: f64,
     motion: Motion,
 }
 
 impl Removed {
-    fn shape(&self) -> Outcome<Shape> {
+    /// How it has been turned since.
+    pub fn turn(&self) -> DMat3 {
+        self.motion.turn
+    }
+
+    /// The body that took it, as that would lie there now.
+    pub fn cutter(&self) -> Shape {
+        let Motion { turn, by } = self.motion;
+        self.cutter.shape.carried(turn, by)
+    }
+
+    pub fn shape(&self) -> Outcome<Shape> {
         let Motion { turn, by } = self.motion;
         Ok(self.cutter.shape.grown(self.clearance)?.carried(turn, by))
     }
@@ -165,12 +179,32 @@ struct Assembly {
     boards: Vec<Piece>,
     /// Whether all of it was made another size, so that its parts are no longer as big as they were.
     is_resized: bool,
+    /// What was cut out of it, or out of what it was merged from. Unlike the boards, these are known
+    /// for as long as they are where they were in it.
+    holes: Vec<HoleMade>,
+}
+
+/// What one cut took out of a body.
+#[derive(Clone)]
+pub struct HoleMade {
+    pub cut: StepId,
+    pub cutter: BodyId,
+    /// The same as in a [`CutOut`].
+    pub clearance: Option<f64>,
+    pub sites: Vec<CutSite>,
+    pub removed: Removed,
+    /// Whether it is only a copy of the hole that was made.
+    pub is_copy: bool,
+    /// Whether the body was stretched since, which leaves the hole another shape.
+    pub is_stretched: bool,
 }
 
 /// Every body that was merged or cut, and what each of those is made up of.
 #[derive(Default)]
 pub struct Assemblies {
     all: HashMap<BodyId, Assembly>,
+    /// Which point each turn went about, as seen from the middle of the bounds.
+    pivots: HashMap<StepId, DVec3>,
     pub names: Names,
 }
 
@@ -191,6 +225,10 @@ impl Assemblies {
             command,
             from,
         } = *edit;
+        if let (KernelCommand::RotateBody { rotation, .. }, [Some(before)]) = (command, from) {
+            let pivot = rotation.pivot_on(&before.mesh, &before.contact);
+            self.pivots.insert(step, pivot - before.contact.middle());
+        }
         match command {
             KernelCommand::BooleanOp {
                 body,
@@ -198,28 +236,48 @@ impl Assemblies {
                 operation,
             } => self.join(step, [body].into_iter().chain(tools), from, *operation),
             KernelCommand::CutWith(cut) => {
+                let cutter = from.first().and_then(Option::as_ref);
+                let reshaped = cutter.map(|cutter| cutting::reshaped(cutter, &cut.reshaped));
+                // It could be cut with just now.
+                let Some(Ok(cutter)) = reshaped else {
+                    return;
+                };
+                let removed = Removed {
+                    cutter,
+                    clearance: cut.clearance.unwrap_or_default(),
+                    motion: Motion::NONE,
+                };
                 for (body, made) in command.numbers().zip(from).skip(1) {
                     // What it is cut from is as large as it was before.
                     let whole = self.piece(step, body, made);
                     let assembly = self.all.entry(body).or_insert_with(|| Assembly {
-                        parts: Vec::new(),
                         boards: whole.into_iter().collect(),
-                        is_resized: false,
+                        ..Assembly::default()
                     });
-                    if let Some(Some(cutter)) = from.first() {
-                        assembly.lose(cutter, cut, body);
-                    }
+                    assembly.lose(&removed, (step, cut), body);
                 }
                 if cut.clearance.is_none() {
                     self.all.remove(&cut.cutter);
+                } else if let Some(assembly) = self.all.get_mut(&cut.cutter) {
+                    for Reshape { by, sizes, .. } in &cut.reshaped {
+                        assembly.shift(*by);
+                        assembly.is_resized |= !sizes.is_empty();
+                    }
                 }
             }
             KernelCommand::DuplicateBody { body, of, by } => {
                 if let Some(original) = self.all.get(of) {
+                    let holes = original.holes.iter().cloned();
                     let mut copy = Assembly {
                         parts: Vec::new(),
                         boards: original.boards.clone(),
                         is_resized: original.is_resized,
+                        holes: holes
+                            .map(|hole| HoleMade {
+                                is_copy: true,
+                                ..hole
+                            })
+                            .collect(),
                     };
                     copy.shift(*by);
                     self.all.insert(*body, copy);
@@ -260,8 +318,11 @@ impl Assemblies {
         let mut into = None;
         for (&body, made) in bodies.zip(from) {
             into.get_or_insert(body);
-            let before = self.all.remove(&body).filter(|before| !before.is_resized);
-            let mut before = before.unwrap_or_default();
+            let mut before = self.all.remove(&body).unwrap_or_default();
+            joined.holes.append(&mut before.holes);
+            if before.is_resized {
+                before = Assembly::default();
+            }
             let itself = self.piece(step, body, made);
             // One that was only ever cut or copied goes by the name that it has now.
             if let ([only], Some(itself)) = (&mut *before.boards, &itself) {
@@ -295,6 +356,22 @@ impl Assemblies {
             })
         });
         boards.collect()
+    }
+
+    /// Which point a turn went about, as seen from the middle of the bounds.
+    pub fn pivot(&self, turn: StepId) -> Option<DVec3> {
+        self.pivots.get(&turn).copied()
+    }
+
+    /// What was cut out of a body, latest last.
+    pub fn holes(&self, body: BodyId) -> &[HoleMade] {
+        self.all.get(&body).map_or(&[], |own| &own.holes)
+    }
+
+    /// Every body with something cut out of it, and what that is.
+    pub fn all_holes(&self) -> impl Iterator<Item = (BodyId, &HoleMade)> {
+        let all = self.all.iter();
+        all.flat_map(|(&body, own)| own.holes.iter().map(move |hole| (body, hole)))
     }
 
     /// Whether a body was merged from several.
@@ -333,28 +410,49 @@ impl Assembly {
     }
 
     /// Takes note of what a cut took out of those of the boards of a `body` that it was about.
-    fn lose(&mut self, cutter: &Rc<Body>, cut: &CutOut, body: BodyId) {
-        let sites = || cut.from.iter().filter(|site| site.body == body);
-        let is_cut = |at| sites().any(|site| site.board.is_none_or(|board| board == at));
-        let is_cut: Vec<_> = self.boards().map(|(at, _)| is_cut(at)).collect();
-        for (piece, _) in self
-            .boards
-            .iter_mut()
-            .zip(is_cut)
-            .filter(|(_, is_cut)| *is_cut)
-        {
-            piece.cuts.push(Removed {
-                cutter: Rc::clone(cutter),
-                clearance: cut.clearance.unwrap_or_default(),
-                motion: Motion::NONE,
-            });
+    fn lose(&mut self, removed: &Removed, (step, cut): (StepId, &CutOut), body: BodyId) {
+        let sites = cut.from.iter().copied();
+        let sites: Vec<_> = sites.filter(|site| site.body == body).collect();
+        let is_any = |at| {
+            sites
+                .iter()
+                .any(|site| site.board.is_none_or(|board| board == at))
+        };
+        let is_cut: Vec<_> = self.boards().map(|(at, _)| is_any(at)).collect();
+        let boards = self.boards.iter_mut().zip(is_cut);
+        for (piece, _) in boards.filter(|(_, is_cut)| *is_cut) {
+            piece.cuts.push(removed.clone());
         }
+        self.holes.push(HoleMade {
+            cut: step,
+            cutter: cut.cutter,
+            clearance: cut.clearance,
+            sites,
+            removed: removed.clone(),
+            is_copy: false,
+            is_stretched: false,
+        });
     }
 
     fn shift(&mut self, by: DVec3) {
-        let turn = DMat3::IDENTITY;
+        self.carry(Motion {
+            turn: DMat3::IDENTITY,
+            by,
+        });
+    }
+
+    fn carry(&mut self, next: Motion) {
         for piece in self.pieces() {
-            piece.carry(Motion { turn, by });
+            piece.carry(next);
+        }
+        for hole in &mut self.holes {
+            hole.removed.motion = hole.removed.motion.then(next);
+        }
+    }
+
+    fn stretch(&mut self) {
+        for hole in &mut self.holes {
+            hole.is_stretched = true;
         }
     }
 
@@ -365,9 +463,7 @@ impl Assembly {
             KernelCommand::SnapToFloor { .. } => self.shift(before.contact.to_floor()),
             KernelCommand::RotateBody { rotation, .. } => {
                 if let Some((turn, by)) = rotation.motion(&before.mesh, &before.contact) {
-                    for piece in self.pieces() {
-                        piece.carry(Motion { turn, by });
-                    }
+                    self.carry(Motion { turn, by });
                 }
             }
             KernelCommand::SetMaterial { coat, .. } => {
@@ -378,10 +474,23 @@ impl Assembly {
                     piece.coat = Some((coat.material, grain));
                 }
             }
-            KernelCommand::ResizeBody { .. }
-            | KernelCommand::ScaleBody { .. }
-            | KernelCommand::MitreEnd { .. }
-            | KernelCommand::SlopeBody { .. } => self.is_resized = true,
+            KernelCommand::ResizeBody { size, length, .. } => {
+                self.is_resized = true;
+                match size {
+                    Size::Along(..) => {}
+                    Size::Stretched(..) => self.stretch(),
+                    Size::Diameter(axis) => {
+                        let own = OwnBox::of(&before.mesh, &before.contact);
+                        let grown = (length - size.within(&own)) / 2.0;
+                        self.shift(rise(own.frame.direction(*axis), grown));
+                    }
+                }
+            }
+            KernelCommand::MitreEnd { .. } => self.is_resized = true,
+            KernelCommand::ScaleBody { .. } | KernelCommand::SlopeBody { .. } => {
+                self.is_resized = true;
+                self.stretch();
+            }
             _ => {}
         }
     }

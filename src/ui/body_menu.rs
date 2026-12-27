@@ -1,7 +1,8 @@
 //! The menu that opens where a body is right-clicked.
 
 use egui::{
-    Button, Id, LayerId, Popup, PopupCloseBehavior, PopupKind, Pos2, RichText, TextWrapMode, Ui,
+    Button, Id, LayerId, Popup, PopupCloseBehavior, PopupKind, Pos2, RichText, ScrollArea,
+    TextWrapMode, Ui,
 };
 
 use super::length_box::pad_rows;
@@ -17,7 +18,11 @@ use crate::viewport::floor_contact::Standing;
 use crate::viewport::landmarks::Landmark;
 
 const WIDTH: f32 = 170.0;
+/// Above and below a menu that is as high as the window lets it be.
+const MARGIN: f32 = 12.0;
 const CUT: &str = "Cut with this object";
+const CHANGE_HOLE: &str = "Change hole";
+const REMOVE_HOLE: &str = "Remove hole";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
@@ -34,6 +39,10 @@ pub enum Choice {
     Rotate,
     /// Take the room that it has out of others.
     Cut,
+    /// Move the hole that was right-clicked, or give it another size.
+    ChangeHole,
+    /// Fill it in again.
+    RemoveHole,
     /// Slope the end of a timber that was right-clicked.
     Mitre(u32),
     /// Do that to the edge that was right-clicked, by its number, or else to those chosen next.
@@ -76,6 +85,18 @@ pub enum Overlap<'a> {
     Unknown,
     /// What all of them that it overlaps are called.
     With(&'a [String]),
+}
+
+/// Whether it was a hole that was right-clicked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hollow<'a> {
+    /// The kernel is still looking.
+    Unsure,
+    NoHole,
+    /// One that cannot be changed, and why.
+    Fixed(&'a str),
+    /// One in a body that is called this.
+    In(&'a str),
 }
 
 #[derive(Debug, Default)]
@@ -148,6 +169,7 @@ impl BodyMenu {
         ctx: &egui::Context,
         target: Target<'_>,
         overlap: Overlap<'_>,
+        hollow: Hollow<'_>,
         unit: LengthUnit,
     ) -> Option<Choice> {
         let shown = Popup::new(Self::id(), ctx.clone(), self.at, LayerId::background())
@@ -155,7 +177,14 @@ impl BodyMenu {
             .open_memory(None)
             .close_behavior(PopupCloseBehavior::CloseOnClick)
             .width(WIDTH)
-            .show(|ui| rows(ui, target, overlap, self.on, unit));
+            .show(|ui| {
+                let most = ctx.content_rect().height() - 2.0 * MARGIN;
+                let list = ScrollArea::vertical()
+                    .max_height(most)
+                    .min_scrolled_height(most);
+                let rows = |ui: &mut Ui| rows(ui, target, (overlap, hollow), self.on, unit);
+                list.show(ui, rows).inner
+            });
         shown.and_then(|shown| shown.inner)
     }
 }
@@ -163,7 +192,7 @@ impl BodyMenu {
 fn rows(
     ui: &mut Ui,
     target: Target<'_>,
-    overlap: Overlap<'_>,
+    (overlap, hollow): (Overlap<'_>, Hollow<'_>),
     on: Spot,
     unit: LengthUnit,
 ) -> Option<Choice> {
@@ -246,6 +275,8 @@ fn rows(
             };
             row(merge, &format!("Merge {count} objects"), &reason);
             row(None, CUT, "One object at a time");
+            row(None, CHANGE_HOLE, "One object at a time");
+            row(None, REMOVE_HOLE, "One object at a time");
             row(Some(Choice::Material), "Material", material);
             row(None, "Rename", "One object at a time");
             row(Some(Choice::ClearSelection), "Clear selection", "Esc");
@@ -268,6 +299,14 @@ fn rows(
         }
     };
     row(cut, CUT, &aside);
+    let (is_hole, aside) = match hollow {
+        Hollow::Unsure => (false, String::new()),
+        Hollow::NoHole => (false, "Not a hole".to_owned()),
+        Hollow::Fixed(reason) => (false, reason.to_owned()),
+        Hollow::In(name) => (true, format!("In {name}")),
+    };
+    row(is_hole.then_some(Choice::ChangeHole), CHANGE_HOLE, &aside);
+    row(is_hole.then_some(Choice::RemoveHole), REMOVE_HOLE, &aside);
     if let Some(face) = face.filter(|_| is_end) {
         row(Some(Choice::Mitre(face)), "Mitre end", "");
     }
@@ -295,7 +334,7 @@ mod tests {
     use crate::viewport::landmarks::Kind;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
-    const AT: Pos2 = pos2(300.0, 200.0);
+    const AT: Pos2 = pos2(300.0, 150.0);
     const ON_FACE: Spot = Spot {
         near: DVec3::ZERO,
         face: Some(3),
@@ -313,16 +352,22 @@ mod tests {
         menu: BodyMenu,
         target: Target<'static>,
         overlapped: Option<Vec<String>>,
+        hollow: Hollow<'static>,
         chosen: Vec<Choice>,
     }
 
     impl Rig {
         fn opened_at(at: Pos2) -> Self {
+            Self::in_window(vec2(640.0, 600.0), at)
+        }
+
+        fn in_window(size: egui::Vec2, at: Pos2) -> Self {
             let mut rig = Self {
-                screen: Screen::new(vec2(640.0, 600.0)),
+                screen: Screen::new(size),
                 menu: BodyMenu::default(),
                 target: Target::Part,
                 overlapped: Some(Vec::new()),
+                hollow: Hollow::NoHole,
                 chosen: Vec::new(),
             };
             rig.settle();
@@ -338,7 +383,7 @@ mod tests {
                     Some([]) => Overlap::Nothing,
                     Some(names) => Overlap::With(names),
                 };
-                let chosen = self.menu.show(ctx, self.target, overlap, UNIT);
+                let chosen = self.menu.show(ctx, self.target, overlap, self.hollow, UNIT);
                 self.chosen.extend(chosen);
             });
         }
@@ -608,6 +653,32 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_moves_up_rather_than_leave_rows_out() {
+        for y in [10.0, 370.0, 700.0] {
+            let at = pos2(300.0, y);
+            let mut rig = Rig::in_window(vec2(640.0, 800.0), at);
+            // With every row that there can be.
+            let end = Spot {
+                is_end: true,
+                ..ON_FACE
+            };
+            rig.menu.open(&rig.screen.ctx, at, end);
+            rig.settle();
+            let area = rig.screen.area(BodyMenu::id());
+            let (last, _) = rig.screen.box_around("Delete object");
+            assert!(area.contains_rect(last), "{last} in {area}");
+        }
+    }
+
+    #[test]
+    fn the_menu_scrolls_in_a_window_that_is_too_small_for_it() {
+        let rig = Rig::in_window(crate::ui::SMALLEST_WINDOW, AT);
+        let area = rig.screen.area(BodyMenu::id());
+        let screen = egui::Rect::from_min_size(Pos2::ZERO, rig.screen.size);
+        assert!(screen.contains_rect(area), "{area}");
+    }
+
+    #[test]
     fn the_menu_opens_at_the_pointer_but_never_off_the_screen() {
         let rig = Rig::opened_at(AT);
         let area = rig.screen.area(BodyMenu::id());
@@ -651,5 +722,31 @@ mod tests {
         rig.menu.close(&rig.screen.ctx);
         rig.settle();
         assert!(!rig.screen.shows("Move"));
+    }
+
+    #[test]
+    fn a_hole_can_be_changed_or_removed_and_what_is_none_says_so() {
+        for (hollow, aside) in [
+            (Hollow::NoHole, "Not a hole"),
+            (Hollow::Fixed("Change the original"), "Change the original"),
+        ] {
+            let mut rig = Rig::opened_at(AT);
+            rig.hollow = hollow;
+            rig.settle();
+            assert!(rig.screen.shows(aside));
+            rig.with(|screen, ui| screen.click("Change hole", 0, ui));
+            assert_eq!(rig.chosen, []);
+        }
+        for (words, choice) in [
+            ("Change hole", Choice::ChangeHole),
+            ("Remove hole", Choice::RemoveHole),
+        ] {
+            let mut rig = Rig::opened_at(AT);
+            rig.hollow = Hollow::In("Top");
+            rig.settle();
+            assert!(rig.screen.shows("In Top"));
+            rig.with(|screen, ui| screen.click(words, 0, ui));
+            assert_eq!(rig.chosen, [choice]);
+        }
     }
 }

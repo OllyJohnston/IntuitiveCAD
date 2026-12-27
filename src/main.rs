@@ -7,6 +7,7 @@ mod bodies;
 mod carver;
 mod copying;
 mod cut_list;
+mod digging;
 mod edging;
 mod files;
 mod frame_stats;

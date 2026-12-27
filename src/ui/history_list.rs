@@ -7,9 +7,12 @@ use egui::{
 use glam::DVec3;
 
 use super::{BACKDROP, MARGIN, PANEL_GAP, listed, to_color};
-use crate::kernel::protocol::{BodyId, Boolean, KernelCommand, Past, Row, RowState, StepId, Turn};
+use crate::kernel::protocol::{
+    BodyId, Boolean, HoleEdit, KernelCommand, Past, Row, RowState, StepId, Turn,
+};
 use crate::units::{LengthUnit, degrees, percentage};
 use crate::viewport::axes::Axis;
+use crate::viewport::changes;
 use crate::viewport::guides::OVERHANG_COLOR;
 
 const PADDING: i8 = 10;
@@ -359,6 +362,29 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let what = format!("Cut {}", listed(&row.others));
             [what, format!("with {name}{room}")]
         }
+        KernelCommand::ChangeHole(change) => {
+            let of = listed(&row.others);
+            match &change.edit {
+                HoleEdit::Remove(_) => [format!("Remove hole in {of}"), format!("cut by {name}")],
+                HoleEdit::Reshape(reshape) => {
+                    let moved = distances(reshape.by, unit);
+                    let sizes = reshape.sizes.iter();
+                    let sizes = sizes.map(|(size, length)| match size {
+                        changes::Size::Diameter(_) => format!("Ø {}", unit.describe(*length)),
+                        changes::Size::Along(axis, _) | changes::Size::Stretched(axis, _) => {
+                            // Of what made the hole, which reaches as deep as that is long.
+                            format!("{name} {} along {}", unit.describe(*length), axis.name())
+                        }
+                    });
+                    let room = reshape
+                        .clearance
+                        .map(|room| format!("{} clearance", unit.describe(room)));
+                    let moved = (!moved.is_empty()).then_some(moved);
+                    let all: Vec<_> = moved.into_iter().chain(sizes).chain(room).collect();
+                    [format!("Change hole in {of}"), all.join(", ")]
+                }
+            }
+        }
         KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
         KernelCommand::RenameBody { name: new, .. } => {
             let to = if new.is_empty() {
@@ -380,6 +406,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::CheckCut(_)
+        | KernelCommand::FindHole(_)
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
     }
@@ -705,6 +732,7 @@ mod tests {
                 cutter: BodyId(6),
                 from: Vec::new(),
                 clearance,
+                reshaped: Vec::new(),
             };
             let mut row = row(0, KernelCommand::CutWith(cut), RowState::InEffect);
             row.others = vec!["box 2".into(), "box 3".into()];

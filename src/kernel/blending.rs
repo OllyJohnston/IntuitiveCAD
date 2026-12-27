@@ -529,11 +529,15 @@ mod tests {
         assert_volume(&longer, PI * 100.0 * 50.0 - 4.5 * TAU * 9.0);
         let wider = size(Size::Diameter(Axis::Z));
         assert_volume(&wider, PI * 625.0 * 20.0 - 4.5 * TAU * 24.0);
-        let turned = shape.rotated(Rotation {
-            axis: Axis::X,
-            degrees: 70.0,
-            pivot: None,
-        });
+        let turned = shape.rotated(
+            Rotation {
+                axis: Axis::X,
+                degrees: 70.0,
+                pivot: None,
+                held: None,
+            },
+            shape.solid.center(),
+        );
         let turned = turned.expect("turned");
         let longer = turned.resize(&turned.own_box(), Size::Along(Axis::Z, End::Min), 50.0);
         assert_volume(
@@ -548,11 +552,15 @@ mod tests {
         for blend in Blend::ALL {
             let shape = blended(&rod, blend, 3.0, |at| at.z.abs() == 10.0);
             for degrees in [0.0, 20.0, 45.0, 71.3, 90.0, 133.0] {
-                let turned = shape.rotated(Rotation {
-                    axis: Axis::X,
-                    degrees,
-                    pivot: None,
-                });
+                let turned = shape.rotated(
+                    Rotation {
+                        axis: Axis::X,
+                        degrees,
+                        pivot: None,
+                        held: None,
+                    },
+                    shape.solid.center(),
+                );
                 let mesh = mesh_of(&turned.expect("rotated")).expect("can be drawn");
                 let (sin, cos) = f64::to_radians(degrees).sin_cos();
                 let [across, along] = [sin.abs(), cos.abs()];
@@ -594,8 +602,11 @@ mod tests {
             axis: Axis::Z,
             degrees: 130.0,
             pivot: None,
+            held: None,
         };
-        let turned = slotted.rotated(turn).expect("turned");
+        let turned = slotted
+            .rotated(turn, slotted.solid.center())
+            .expect("turned");
         let after = borders_of(&turned);
         for name in names {
             let [before, after] = [&borders, &after]
@@ -640,9 +651,10 @@ mod tests {
             axis: Axis::X,
             degrees: 30.0,
             pivot: None,
+            held: None,
         };
         let by = DVec3::new(7.0, -90.0, 3.0);
-        let turned = shape.rotated(turn).expect("turned");
+        let turned = shape.rotated(turn, shape.solid.center()).expect("turned");
         let moved = turned.moved_by(by).expect("moved");
         let copy = moved.duplicate(by).expect("copied");
         let bounds = copy.reach();

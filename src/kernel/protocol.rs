@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use glam::{DVec3, Vec3};
+use glam::{DMat3, DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 
 use crate::setup::Setup;
@@ -133,6 +133,9 @@ pub enum KernelCommand {
     },
     /// Takes the room that one body has out of others, all in one edit.
     CutWith(CutOut),
+    /// Has a cut come out another way. It goes down in the history just ahead of that cut, and does
+    /// nothing by itself.
+    ChangeHole(HoleChange),
     DeleteBody {
         body: BodyId,
     },
@@ -163,7 +166,7 @@ pub enum KernelCommand {
         on: bool,
     },
     /// Makes an edit of a part of the merged body `whole` from before it was merged, and merges it
-    /// again. That goes down in the history just ahead of the merge.
+    /// again. That goes down in the history just ahead of the merge. For a hole that is the cut.
     ChangePart {
         whole: BodyId,
         part: PartId,
@@ -177,6 +180,8 @@ pub enum KernelCommand {
     },
     /// Finds out what one body would cut out of others, without changing anything.
     CheckCut(CutPlan),
+    /// Finds out which hole there is at some point of a body, without changing anything.
+    FindHole(HoleSpot),
     ExportStep {
         bodies: Vec<BodyId>,
         path: PathBuf,
@@ -195,6 +200,63 @@ pub struct CutOut {
     /// How much room to leave on each side of the cutter, in millimetres, if that is to stay there.
     /// Otherwise it is used up.
     pub clearance: Option<f64>,
+    /// What to make of the cutter before that, which comes of the edits ahead of this one.
+    #[serde(skip)]
+    pub reshaped: Vec<Reshape>,
+}
+
+impl CutOut {
+    /// The same cut after a change to it.
+    pub fn changed(mut self, edit: &HoleEdit) -> Self {
+        match edit {
+            HoleEdit::Reshape(reshape) => {
+                if self.clearance.is_some() && reshape.clearance.is_some() {
+                    self.clearance = reshape.clearance;
+                }
+                self.reshaped.push(reshape.clone());
+            }
+            HoleEdit::Remove(sites) => self.from.retain(|site| !sites.contains(site)),
+        }
+        self
+    }
+}
+
+/// A change to the holes that came of one cut.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoleChange {
+    pub cut: StepId,
+    pub cutter: BodyId,
+    pub edit: HoleEdit,
+    /// Where the later turns of whatever was cut go about, as seen from the middle of its bounds.
+    /// Holes tell in how a body balances, so that these would otherwise not leave it where it was.
+    pub turns: Vec<(StepId, DVec3)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum HoleEdit {
+    Reshape(Reshape),
+    /// Leaves these out of the cut.
+    Remove(Vec<CutSite>),
+}
+
+/// How to have a hole somewhere else or of another size, by what makes it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reshape {
+    /// How far to move the cutter, as things stood when it cut.
+    pub by: DVec3,
+    /// Its new sizes, each of which leaves the opposite side, or the middle of a round one, in place.
+    pub sizes: Vec<(Size, f64)>,
+    /// The same as in a [`CutOut`], if that is to be another one.
+    pub clearance: Option<f64>,
+}
+
+/// Where to look for a hole.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoleSpot {
+    pub body: BodyId,
+    /// A point on the body, and which way its surface looks there.
+    pub at: DVec3,
+    pub look: DVec3,
 }
 
 /// A body to cut, or only one of the boards that it was merged from.
@@ -281,7 +343,7 @@ impl KernelCommand {
     /// Whether this goes on without the user having any part in it.
     pub fn is_in_passing(&self) -> bool {
         match self {
-            Self::Try(_) | Self::CheckCut(_) => true,
+            Self::Try(_) | Self::CheckCut(_) | Self::FindHole(_) => true,
             Self::Spare(command) => *command != SpareCommand::Recover,
             _ => false,
         }
@@ -309,6 +371,7 @@ impl KernelCommand {
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body }
             | Self::CutWith(CutOut { cutter: body, .. })
+            | Self::ChangeHole(HoleChange { cutter: body, .. })
             | Self::RenameBody { body, .. } => Some(*body),
             Self::NewProject
             | Self::StartWith(_)
@@ -322,6 +385,7 @@ impl KernelCommand {
             | Self::Try(_)
             | Self::CheckFit { .. }
             | Self::CheckCut(_)
+            | Self::FindHole(_)
             | Self::ExportStep { .. }
             | Self::ExportStl { .. } => None,
         }
@@ -403,6 +467,7 @@ impl KernelCommand {
             Self::SharpenEdges { .. } => "SharpenEdges",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::CutWith(_) => "CutWith",
+            Self::ChangeHole(_) => "ChangeHole",
             Self::DeleteBody { .. } => "DeleteBody",
             Self::RenameBody { .. } => "RenameBody",
             Self::NewProject => "NewProject",
@@ -424,6 +489,7 @@ impl KernelCommand {
             Self::Try(_) => "Try",
             Self::CheckFit { .. } => "CheckFit",
             Self::CheckCut(_) => "CheckCut",
+            Self::FindHole(_) => "FindHole",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
         }
@@ -482,6 +548,8 @@ pub enum KernelResult {
         fit: Fit,
     },
     CutChecked(Box<CutChecked>),
+    /// The hole that was looked for, if there is one, or why it cannot be changed.
+    HoleFound(HoleSpot, Result<Option<Box<Hole>>, String>),
     ExportComplete {
         path: PathBuf,
     },
@@ -552,6 +620,7 @@ impl KernelResult {
             Self::Tried(_)
             | Self::FitChecked { .. }
             | Self::CutChecked(_)
+            | Self::HoleFound(..)
             | Self::ExportComplete { .. }
             | Self::ProjectGone { .. }
             | Self::ProjectSaved { .. }
@@ -592,12 +661,40 @@ pub struct Bite {
     pub meshes: Vec<Mesh>,
 }
 
+/// A hole in a body, by the cut that made it.
+#[derive(Clone, Debug)]
+pub struct Hole {
+    pub body: BodyId,
+    pub cut: StepId,
+    pub cutter: BodyId,
+    /// What it is in, if that is only one of the boards that the body was merged from: the body that
+    /// was made as, and what the user called that, if anything.
+    pub board: Option<(BodyId, Option<String>)>,
+    /// All that the cut took out of that, by what it was then.
+    pub sites: Vec<CutSite>,
+    /// The other boards of the same body that have holes of the same cut.
+    pub beside: Vec<(BodyId, Option<String>)>,
+    /// The other bodies that have holes of the same cut.
+    pub others: Vec<BodyId>,
+    /// The same as in a [`CutOut`].
+    pub clearance: Option<f64>,
+    /// How the body has been turned since.
+    pub turn: DMat3,
+    /// The cutter as it would lie in the hole now, without any clearance.
+    pub mesh: Mesh,
+    pub contact: FloorContact,
+    /// What there is of that board.
+    pub around: Vec<Mesh>,
+}
+
 /// A body as it would be.
 #[derive(Clone, Debug)]
 pub struct Tried {
     pub mesh: Mesh,
     /// How it would stand on the floor.
     pub contact: FloorContact,
+    /// Whatever else would change along with it.
+    pub others: Vec<Updated>,
 }
 
 #[derive(Clone, Debug)]

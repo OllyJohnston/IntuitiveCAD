@@ -63,9 +63,13 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies, assemblies: &Assemblie
     let Some(body) = command.body() else {
         return Ok(Vec::new());
     };
-    let made = if let KernelCommand::RenameBody { body, .. } = command {
+    let leaves_it = matches!(
+        command,
+        KernelCommand::RenameBody { .. } | KernelCommand::ChangeHole(_)
+    );
+    let made = if leaves_it {
         // The very same one, so that nothing after it has to be worked out again.
-        Some(bodies.get(body).cloned().ok_or(Trouble::Resting)?)
+        Some(bodies.get(&body).cloned().ok_or(Trouble::Resting)?)
     } else {
         let shape = shape_after(command, bodies)?;
         let made = shape.map(Body::new).transpose();
@@ -172,6 +176,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         }
         KernelCommand::RenameBody { .. }
         | KernelCommand::CutWith(_)
+        | KernelCommand::ChangeHole(_)
         | KernelCommand::NewProject
         | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
@@ -184,6 +189,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::CheckCut(_)
+        | KernelCommand::FindHole(_)
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => unreachable!("no change of shape"),
     };
@@ -192,7 +198,8 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
 
 /// Turns a body, and puts it back on the floor if it has to stay there.
 fn rotated(body: &Body, rotation: Rotation) -> Outcome<Shape> {
-    let turned = body.shape.rotated(rotation)?;
+    let pivot = rotation.pivot_on(&body.mesh, &body.contact);
+    let turned = body.shape.rotated(rotation, pivot)?;
     if !rotation.is_kept_on_floor(&body.contact) {
         return Ok(turned);
     }
@@ -269,6 +276,7 @@ mod tests {
             axis,
             degrees,
             pivot,
+            held: None,
         })
     }
 

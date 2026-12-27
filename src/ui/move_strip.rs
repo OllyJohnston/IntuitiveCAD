@@ -135,7 +135,7 @@ pub fn show(
                 entered.map(Entry::Blend)
             }
             // That has a strip of its own.
-            Edit::Cut => None,
+            Edit::Cut | Edit::Hole => None,
         });
         rows.inner
     })
@@ -266,7 +266,7 @@ fn slope(ui: &mut Ui, numbers: &mut Numbers, wedge: &Wedge, unit: LengthUnit) ->
 }
 
 /// Whether to start typing now, which has to wait for a new strip to have been laid out.
-fn takes_typing(ui: &Ui, enter: &mut bool) -> bool {
+pub(super) fn takes_typing(ui: &Ui, enter: &mut bool) -> bool {
     ui.is_visible() && mem::take(enter)
 }
 

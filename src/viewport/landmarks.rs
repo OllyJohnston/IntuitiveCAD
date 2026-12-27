@@ -344,6 +344,7 @@ mod tests {
                 axis,
                 degrees,
                 pivot: None,
+                held: None,
             },
         };
         let mut modeler = Modeler::default();

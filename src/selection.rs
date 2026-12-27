@@ -30,6 +30,8 @@ pub enum Edit {
     Blend,
     /// It is about to cut others.
     Cut,
+    /// A hole in it is being moved or given another size.
+    Hole,
 }
 
 /// What the last click did, which decides what a second one just after it means.

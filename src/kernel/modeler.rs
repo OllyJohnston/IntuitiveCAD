@@ -10,20 +10,24 @@ use std::sync::Arc;
 
 use cadrum::{Solid, Tessellation};
 
+use glam::DVec3;
+
 use super::cutting;
+use super::holes;
 use super::parts::{Assemblies, Edit};
 use super::project_file;
 use super::protocol::{
-    BodyId, Found, KernelCommand, KernelResult, Merged, PartId, Past, SpareCommand, SpareNews,
-    StepId, Tried, Updated,
+    BodyId, CutOut, Found, HoleChange, HoleEdit, KernelCommand, KernelResult, Merged, PartId, Past,
+    SpareCommand, SpareNews, StepId, Tried, Updated,
 };
 use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
 use super::steps::{Bodies, Body, Made, apply, inputs, try_out, work_out};
-use super::timeline::{Step, Timeline, Trouble};
+use super::timeline::{Timeline, Trouble};
 use crate::setup::Setup;
 
 const GONE: &str = "That body is no longer there.";
+const MISSED: &str = "The hole would miss the object.";
 
 /// Finer than a 3D printer can follow.
 const PRINT_DETAIL: Tessellation = Tessellation {
@@ -34,18 +38,20 @@ const PRINT_DETAIL: Tessellation = Tessellation {
 
 /// What came of a step the last time, and what it was worked out from.
 struct Done {
+    /// The step as it was carried out, which for a cut depends on the changes to its holes.
+    command: KernelCommand,
     from: Vec<Option<Rc<Body>>>,
     made: Made,
 }
 
 impl Done {
-    fn is_from(&self, inputs: &[Option<Rc<Body>>]) -> bool {
+    fn is_from(&self, command: &KernelCommand, inputs: &[Option<Rc<Body>>]) -> bool {
         let is_same = |(a, b): (&Option<Rc<Body>>, &Option<Rc<Body>>)| match (a, b) {
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
             (None, None) => true,
             _ => false,
         };
-        self.from.iter().zip(inputs).all(is_same)
+        self.command == *command && self.from.iter().zip(inputs).all(is_same)
     }
 }
 
@@ -67,6 +73,24 @@ struct Built {
     assemblies: Assemblies,
     /// The edits that are not possible.
     troubles: HashMap<StepId, Trouble>,
+    /// What is to be different about cuts still to come.
+    changes: HashMap<StepId, Vec<HoleEdit>>,
+    /// Where turns still to come go about, by the latest of the edits that say so.
+    held: HashMap<StepId, (StepId, DVec3)>,
+}
+
+impl Built {
+    /// Takes note of what a change to a hole makes of later steps.
+    fn expect(&mut self, step: StepId, change: &HoleChange) {
+        let edits = self.changes.entry(change.cut).or_default();
+        edits.push(change.edit.clone());
+        for &(turn, pivot) in &change.turns {
+            let held = self.held.entry(turn).or_insert((step, pivot));
+            if held.0.0 <= step.0 {
+                *held = (step, pivot);
+            }
+        }
+    }
 }
 
 impl Modeler {
@@ -112,7 +136,12 @@ impl Modeler {
                     .map_err(explain)?;
                 save(path, &file)
             }
-            KernelCommand::Try(edit) => Ok(KernelResult::Tried(self.attempt(&edit))),
+            KernelCommand::Try(edit) => Ok(KernelResult::Tried(match *edit {
+                KernelCommand::ChangePart { whole, part, edit } => {
+                    self.attempt_part(whole, part, *edit)
+                }
+                edit => self.attempt(&edit),
+            })),
             KernelCommand::CheckFit { bodies } => {
                 let fit = Shape::fit(&self.shapes(&bodies)?)?;
                 Ok(KernelResult::FitChecked { bodies, fit })
@@ -120,6 +149,13 @@ impl Modeler {
             KernelCommand::CheckCut(plan) => {
                 let checked = cutting::check(plan, &self.bodies, &self.assemblies)?;
                 Ok(KernelResult::CutChecked(checked.into()))
+            }
+            KernelCommand::FindHole(spot) => {
+                let found = holes::find(spot, &self.assemblies);
+                Ok(KernelResult::HoleFound(
+                    spot,
+                    found.map(|hole| hole.map(Box::new)),
+                ))
             }
             KernelCommand::NewProject => {
                 Ok(self.replace(None, true, Setup::default(), Timeline::default()))
@@ -162,6 +198,7 @@ impl Modeler {
         Ok(Box::new(Tried {
             mesh: made.mesh.clone(),
             contact: made.contact.clone(),
+            others: Vec::new(),
         }))
     }
 
@@ -232,8 +269,12 @@ impl Modeler {
             from: &from,
         });
         self.merged = Arc::new(self.assemblies.described());
-        let made = Ok(made);
-        self.done.insert(step, Done { from, made });
+        let done = Done {
+            command: edit,
+            from,
+            made: Ok(made),
+        };
+        self.done.insert(step, done);
         Ok(result)
     }
 
@@ -249,6 +290,53 @@ impl Modeler {
 
     /// Makes an edit of a part of a merged body, unless that would leave any edit no longer possible.
     fn change_part(&mut self, whole: BodyId, part: PartId, edit: KernelCommand) -> KernelResult {
+        match self.with_part_changed(whole, part, edit) {
+            Ok((timeline, _, built)) => self.take_up(timeline, built),
+            Err(reason) => KernelResult::PartRefused {
+                body: whole,
+                reason,
+            },
+        }
+    }
+
+    /// Works out what such an edit would make of the whole body.
+    fn attempt_part(
+        &mut self,
+        whole: BodyId,
+        part: PartId,
+        edit: KernelCommand,
+    ) -> Outcome<Box<Tried>> {
+        let (_, step, built) = self.with_part_changed(whole, part, edit)?;
+        // The next one to be tried has the same number.
+        self.done.remove(&step);
+        let made = built.bodies.get(&whole).ok_or(GONE)?;
+        let mut others = updated(&self.bodies, &built.bodies);
+        others.retain(|updated| updated.body != whole);
+        Ok(Box::new(Tried {
+            mesh: made.mesh.clone(),
+            contact: made.contact.clone(),
+            others,
+        }))
+    }
+
+    fn with_part_changed(
+        &mut self,
+        whole: BodyId,
+        part: PartId,
+        mut edit: KernelCommand,
+    ) -> Outcome<(Timeline, StepId, Built)> {
+        if let KernelCommand::ChangeHole(HoleChange { cut, turns, .. }) = &mut edit {
+            let since = self.timeline.turns_since(*cut).into_iter();
+            let pivot = |turn| Some((turn, self.assemblies.pivot(turn)?));
+            *turns = since.filter_map(pivot).collect();
+        }
+        let is_moved_hole = matches!(
+            &edit,
+            KernelCommand::ChangeHole(HoleChange {
+                edit: HoleEdit::Reshape(_),
+                ..
+            })
+        );
         let mut timeline = self.timeline.clone();
         let step = timeline.insert(edit, Some(part.merge));
         let built = self.carry_out(&timeline);
@@ -258,28 +346,73 @@ impl Modeler {
             let mut steps = timeline.wanted().map(|step| step.id).filter(is_new);
             steps.find_map(|step| built.troubles.get(&step).cloned())
         };
-        if let Some(trouble) = trouble {
+        let refused = match trouble {
+            Some(Trouble::Failed(reason))
+                if is_moved_hole && reason == cutting::NOT_OVERLAPPING =>
+            {
+                Some(MISSED.to_owned())
+            }
+            Some(trouble) => Some(in_words(trouble)),
+            None if is_moved_hole && self.is_missed(whole, part.merge) => Some(MISSED.to_owned()),
+            None => None,
+        };
+        if let Some(reason) = refused {
             // The next one to be tried has the same number.
             self.done.remove(&step);
-            let reason = in_words(trouble);
-            return KernelResult::PartRefused {
-                body: whole,
-                reason,
-            };
+            return Err(reason);
         }
-        self.take_up(timeline, built)
+        Ok((timeline, step, built))
+    }
+
+    /// Whether a cut that was just carried out took nothing out of what a body came of.
+    fn is_missed(&self, whole: BodyId, cut: StepId) -> bool {
+        let Some(Done {
+            command,
+            from,
+            made: Ok(made),
+        }) = self.done.get(&cut)
+        else {
+            return true;
+        };
+        let holes = self.assemblies.holes(whole).iter();
+        let holes = holes.filter(|hole| hole.cut == cut);
+        let mut sites = holes.flat_map(|hole| &hole.sites);
+        let is_left_alone = |body: BodyId| {
+            let before = command.numbers().zip(from).find(|(own, _)| *own == body);
+            let after = made.iter().find(|(own, _)| *own == body);
+            match (before, after) {
+                (Some((_, Some(before))), Some((_, Some(after)))) => Rc::ptr_eq(before, after),
+                _ => true,
+            }
+        };
+        sites.all(|site| is_left_alone(site.body))
     }
 
     /// Works out what all the edits come to, and which of them are not possible.
     fn carry_out(&mut self, timeline: &Timeline) -> Built {
         let mut built = Built::default();
         for step in timeline.wanted() {
-            match self.recall(step, &built) {
+            let command = match &step.command {
+                KernelCommand::CutWith(cut) => {
+                    let changes = built.changes.remove(&step.id).unwrap_or_default();
+                    let cut = changes.iter().fold(cut.clone(), CutOut::changed);
+                    &KernelCommand::CutWith(cut)
+                }
+                &KernelCommand::RotateBody { body, mut rotation } => {
+                    rotation.held = built.held.get(&step.id).map(|(_, pivot)| *pivot);
+                    &KernelCommand::RotateBody { body, rotation }
+                }
+                command => command,
+            };
+            match self.recall(step.id, command, &built) {
                 Ok(made) => {
                     apply(made, &mut built.bodies);
+                    if let KernelCommand::ChangeHole(change) = command {
+                        built.expect(step.id, change);
+                    }
                     built.assemblies.follow(&Edit {
                         step: step.id,
-                        command: &step.command,
+                        command,
                         from: &self.done[&step.id].from,
                     });
                 }
@@ -328,23 +461,30 @@ impl Modeler {
     }
 
     /// What a step makes of these bodies, which is often what it made of them before.
-    fn recall(&mut self, step: &Step, so_far: &Built) -> Made {
-        let from = inputs(&step.command, &so_far.bodies);
-        if let Some(done) = self.done.get(&step.id).filter(|done| done.is_from(&from)) {
+    fn recall(&mut self, step: StepId, command: &KernelCommand, so_far: &Built) -> Made {
+        let from = inputs(command, &so_far.bodies);
+        let done = self.done.get(&step);
+        if let Some(done) = done.filter(|done| done.is_from(command, &from)) {
             return done.made.clone();
         }
-        let made = work_out(&step.command, &so_far.bodies, &so_far.assemblies);
+        let made = work_out(command, &so_far.bodies, &so_far.assemblies);
         let done = Done {
+            command: command.clone(),
             from,
             made: made.clone(),
         };
-        self.done.insert(step.id, done);
+        self.done.insert(step, done);
         made
     }
 
     #[cfg(test)]
     pub fn body(&self, body: BodyId) -> Option<&Rc<Body>> {
         self.bodies.get(&body)
+    }
+
+    #[cfg(test)]
+    pub fn holes_of(&self, body: BodyId) -> &[super::parts::HoleMade] {
+        self.assemblies.holes(body)
     }
 
     fn solids(&self, bodies: &[BodyId]) -> Outcome<Vec<&Solid>> {
@@ -403,7 +543,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::path::Path;
 
-    use glam::{DVec3, Vec3};
+    use glam::Vec3;
 
     use super::super::protocol::{Board, Boolean, Fit, RowState};
     use super::*;
@@ -893,6 +1033,7 @@ mod tests {
                 axis: Axis::X,
                 degrees: 40.0,
                 pivot: None,
+                held: None,
             },
         };
         let middle = |modeler: &Modeler| modeler.bodies[&BLOCK].shape.solid.center();
@@ -917,6 +1058,7 @@ mod tests {
                     axis: Axis::Z,
                     degrees,
                     pivot: None,
+                    held: None,
                 },
             }));
         }
@@ -1180,6 +1322,7 @@ mod tests {
                     axis: Axis::Z,
                     degrees: 30.0,
                     pivot: None,
+                    held: None,
                 },
             },
         ] {
@@ -1259,6 +1402,7 @@ mod tests {
                     axis,
                     degrees,
                     pivot: None,
+                    held: None,
                 };
                 updated(modeler.execute(KernelCommand::RotateBody { body, rotation }));
             }
@@ -1303,6 +1447,7 @@ mod tests {
                     axis,
                     degrees,
                     pivot: None,
+                    held: None,
                 };
                 updated(modeler.execute(KernelCommand::RotateBody { body, rotation }));
             }
@@ -1863,6 +2008,7 @@ mod tests {
                 axis: Axis::X,
                 degrees,
                 pivot: None,
+                held: None,
             };
             let turn = KernelCommand::RotateBody {
                 body: BLOCK,
