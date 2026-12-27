@@ -318,6 +318,11 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             format!("Duplicate {}", listed(&row.others)),
             format!("makes {name}"),
         ],
+        KernelCommand::RepeatBody { copies, by, .. } => {
+            let by = distances(*by, unit);
+            let makes = format!("makes {} more, each {by} further", copies.len());
+            [format!("Repeat {name}"), makes]
+        }
         KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
         KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
         KernelCommand::FilletEdges { radius, .. } => {
@@ -710,6 +715,15 @@ mod tests {
         (copy.name, copy.others) = ("box 2".to_owned(), vec!["box 1".to_owned()]);
         let copy = describe(&copy, UNIT).join(" | ");
         assert_eq!(copy, "Duplicate box 1 | makes box 2");
+        let repeated = KernelCommand::RepeatBody {
+            body: BodyId(6),
+            copies: vec![BodyId(7), BodyId(8)],
+            by: DVec3::X * -80.0,
+        };
+        assert_eq!(
+            millimetre(repeated),
+            "Repeat box 1 | makes 2 more, each X -80 mm further"
+        );
         let combined = |operation, tools: &[&str]| {
             let command = KernelCommand::BooleanOp {
                 body: BodyId(6),

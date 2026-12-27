@@ -37,7 +37,8 @@ pub fn live(
     limits: (f64, f64),
     unit: LengthUnit,
 ) -> (Response, Option<f64>) {
-    let (number, entered) = number(ui, shown, 0.0..=limits.1, &In(unit), Edit::Live);
+    let range = limits.0.min(0.0)..=limits.1;
+    let (number, entered) = number(ui, shown, range, &In(unit), Edit::Live);
     // Typing 0.5 starts with 0, which is no length at all.
     let is_usable = |entered: &Entered| entered.is_new && entered.length >= limits.0;
     (
@@ -83,6 +84,14 @@ pub fn unknown(ui: &mut Ui, name: &str, most: f64, unit: LengthUnit) -> (Respons
 pub fn count(ui: &mut Ui, shown: u32, most: u32) -> (Response, Option<u32>) {
     let (number, typed) = typed(ui, shown.into(), 0.0..=most.into(), &Count);
     (number, typed.map(|count| count.round() as u32))
+}
+
+/// How many there are of something, up to `most`. It takes effect as it is typed.
+pub fn live_count(ui: &mut Ui, shown: u32, most: u32) -> (Response, Option<u32>) {
+    let range = 0.0..=most.into();
+    let (number, entered) = number(ui, shown.into(), range, &Count, Edit::Live);
+    let entered = entered.filter(|entered| entered.is_new);
+    (number, entered.map(|entered| entered.length.round() as u32))
 }
 
 /// An angle in degrees that takes effect as it is typed.
@@ -274,7 +283,7 @@ fn number(
         let entered = entered.filter(|_| edit == Edit::Typed);
         entered.map_or(shown, |entered| entered.length) / scale
     })
-    .speed(shown / scale * drag_rate)
+    .speed(shown.abs() / scale * drag_rate)
     .range(range.start() / scale..=range.end() / scale)
     .clamp_existing_to_range(false)
     .custom_formatter(|value, _| kind.figure(value * scale))

@@ -369,6 +369,29 @@ mod tests {
     }
 
     #[test]
+    fn a_turned_copy_in_a_row_stays_where_it_is_and_has_the_hole_moved_too() {
+        let mut modeler = drilled(-5.0, 45.0);
+        let row = KernelCommand::RepeatBody {
+            body: FIRST,
+            copies: vec![BodyId(8), COPY],
+            by: DVec3::Y * 200.0,
+        };
+        let turned = KernelCommand::RotateBody {
+            body: COPY,
+            rotation: Rotation::new(Axis::Z, 30.0, None).expect("a turn"),
+        };
+        do_all(&mut modeler, [row, turned]);
+        let before = bounds(&modeler, COPY);
+        let in_copy = found(&mut modeler, BodyId(8), [40.0, 225.0, 9.0], -DVec3::X);
+        assert_eq!(in_copy.expect_err("only a copy"), A_COPY);
+        let removed = |modeler: &Modeler| modeler.holes_of(COPY)[0].removed.cutter();
+        let was = removed(&modeler).solid.center();
+        move_hole(&mut modeler, FIRST, DVec3::X * 40.0);
+        assert_stays(&modeler, COPY, before, "turned");
+        assert!((removed(&modeler).solid.center() - was).length() > 39.0);
+    }
+
+    #[test]
     fn a_turned_body_still_goes_along_with_a_move_that_is_switched_off() {
         let mut modeler = drilled(-5.0, 45.0);
         let shift = DVec3::new(300.0, 0.0, 0.0);

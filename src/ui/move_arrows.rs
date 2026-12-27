@@ -82,6 +82,13 @@ fn arrow(painter: &Painter, tail: Pos2, tip: Pos2, color: Color32, wider: f32) {
     ));
 }
 
+/// Says whatever is in `notes`, one thing to a line, beside an arrow. Returns the space that takes up.
+pub fn show_notes(ctx: &egui::Context, arrow: &Handle, notes: &[String], room: Rect) -> Rect {
+    let tip = to_point(arrow.ends[1], ctx.pixels_per_point());
+    let (side, color) = (Align2::LEFT_CENTER, to_color(arrow.axis.color()));
+    DragLabel::place(ctx, tip, side, color, notes.join("\n"), room).show(ctx)
+}
+
 /// Says how far a body has come and then whatever is in `notes`, one thing to a line, beside the arrow
 /// it is dragged by or else beside its dot.
 pub fn distance_label(

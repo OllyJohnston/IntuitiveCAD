@@ -1,4 +1,4 @@
-//! How far a hole is from the nearest edges, on lines across the side that it is in.
+//! Distances on lines between what they are measured from and to, such as from an edge to a hole.
 
 use egui::{Align2, LayerId, Pos2, Rect, Stroke, Vec2};
 
@@ -6,8 +6,8 @@ use super::drag_label::DragLabel;
 use super::size_labels::{LINE_WIDTH, OUTLINE_WIDTH};
 use super::turn_rings::Seen;
 use super::{BACKDROP, to_color, to_point};
-use crate::digging::Measure;
 use crate::units::LengthUnit;
+use crate::viewport::measure::Measure;
 
 /// Half as long as the marks at either end of a line, in points.
 const TICK: f32 = 5.0;

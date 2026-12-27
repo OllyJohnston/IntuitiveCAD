@@ -80,6 +80,7 @@ fn picture(
         selected: &[],
         only_edges: None,
         preview: None,
+        copies: (0, &[]),
         guides: &Guides::default(),
     };
     scene.draw(&gpu.queue, &mut encoder, targets, &view, &scene_shown);

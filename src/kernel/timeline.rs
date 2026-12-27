@@ -173,15 +173,19 @@ impl Timeline {
         let mut touched = HashSet::new();
         let later = self.in_effect().skip_while(|step| step.id != cut);
         for Step { id, command, .. } in later {
-            let mut uses = command.numbers().chain(command.copied());
+            if let Some((of, copies)) = command.copies() {
+                if touched.contains(&of) {
+                    touched.extend(copies.into_iter().map(|(body, _)| body));
+                }
+                continue;
+            }
             match command {
                 KernelCommand::CutWith(own) if *id == cut || touched.contains(&own.cutter) => {
                     touched.extend(own.from.iter().map(|site| site.body));
                 }
                 KernelCommand::RotateBody { body, .. } if touched.contains(body) => turns.push(*id),
                 KernelCommand::BooleanOp { body, .. }
-                | KernelCommand::DuplicateBody { body, .. }
-                    if uses.any(|used| touched.contains(&used)) =>
+                    if command.numbers().any(|used| touched.contains(&used)) =>
                 {
                     touched.insert(*body);
                 }
@@ -282,15 +286,20 @@ impl Timeline {
     fn automatic_names(&self) -> HashMap<BodyId, String> {
         let mut counts = HashMap::new();
         let mut kinds = HashMap::new();
-        let made = self.steps.iter().filter_map(|step| {
-            let body = step.command.body()?;
-            let of = step.command.copied();
-            let copied = of.and_then(|of| kinds.get(&of).copied());
-            let kind = step.command.kind_made().or(copied)?;
-            kinds.insert(body, kind);
-            let count = counts.entry(kind).or_insert(0);
-            *count += 1;
-            Some((body, format!("{kind} {count}")))
+        let made = self.steps.iter().flat_map(|Step { command, .. }| {
+            let copied = command.copies();
+            let copied = copied.and_then(|(of, _)| kinds.get(&of).copied());
+            let kind = command.kind_made().or(copied);
+            let made = kind.map(|kind| (kind, command.made()));
+            let named = made.into_iter().flat_map(|(kind, made)| {
+                let count = counts.entry(kind).or_insert(0);
+                kinds.extend(made.iter().map(|body| (*body, kind)));
+                let first = *count + 1;
+                *count += made.len();
+                let named = made.into_iter().zip(first..);
+                named.map(move |(body, count)| (body, format!("{kind} {count}")))
+            });
+            named.collect::<Vec<_>>()
         });
         made.collect()
     }
@@ -546,6 +555,24 @@ mod tests {
         timeline.undo();
         timeline.undo();
         assert_eq!(names(&timeline), expected, "even once undone");
+    }
+
+    #[test]
+    fn each_body_in_a_row_has_a_name_and_a_number_of_its_own() {
+        let mut timeline = Timeline::default();
+        timeline.add(block(BLOCK.0));
+        timeline.add(KernelCommand::RepeatBody {
+            body: BLOCK,
+            copies: vec![BodyId(2), BodyId(3)],
+            by: DVec3::X * 30.0,
+        });
+        assert_eq!(timeline.next_body(), BodyId(4));
+        timeline.add(block(4));
+        let past = timeline.past();
+        let names = (1..=4).map(|body| past.names.of(BodyId(body)).unwrap_or_default());
+        let expected = ["box 1", "box 2", "box 3", "box 4"];
+        assert_eq!(names.collect::<Vec<_>>(), expected);
+        assert_eq!(past.rows[1].name, "box 1", "it is about the first");
     }
 
     #[test]

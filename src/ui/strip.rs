@@ -115,7 +115,13 @@ fn enter_with_tab(ui: &Ui, id: Id) {
     let is_tab = ui.input(|input| {
         input.key_pressed(Key::Tab) && input.modifiers.matches_exact(Modifiers::NONE)
     });
-    let is_inside = before.is_inside || ui.ctx().text_edit_focused();
+    // A button on the strip has the numbers after it still to come.
+    let is_on_button = || {
+        let focused = ui.memory(|memory| memory.focused());
+        let focused = focused.and_then(|focused| ui.ctx().read_response(focused));
+        focused.is_some_and(|focused| focused.layer_id == ui.layer_id())
+    };
+    let is_inside = before.is_inside || ui.ctx().text_edit_focused() || is_on_button();
     if let Some(first) = before.first.filter(|_| is_tab && !is_inside) {
         ui.memory_mut(|memory| {
             memory.move_focus(FocusDirection::None);

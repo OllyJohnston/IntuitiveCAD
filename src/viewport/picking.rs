@@ -38,7 +38,7 @@ pub struct Ray {
 }
 
 impl Ray {
-    fn at(self, distance: f64) -> DVec3 {
+    pub fn at(self, distance: f64) -> DVec3 {
         self.origin + self.direction * distance
     }
 

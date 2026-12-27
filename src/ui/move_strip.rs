@@ -135,7 +135,7 @@ pub fn show(
                 entered.map(Entry::Blend)
             }
             // That has a strip of its own.
-            Edit::Cut | Edit::Hole => None,
+            Edit::Cut | Edit::Hole | Edit::Repeat => None,
         });
         rows.inner
     })

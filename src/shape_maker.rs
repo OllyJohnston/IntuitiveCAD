@@ -49,7 +49,7 @@ impl Sizes {
 }
 
 /// The tidiest length close to one in millimetres.
-fn tidy(length: f64, unit: LengthUnit) -> f64 {
+pub fn tidy(length: f64, unit: LengthUnit) -> f64 {
     let in_unit = length / unit.millimetres();
     let magnitude = 10_f64.powf(in_unit.log10().floor());
     let apart = |figure: f64| (figure * magnitude / in_unit).ln().abs();
@@ -224,6 +224,13 @@ impl ShapeMaker {
         }
         let body = self.expect_body(None);
         Some(KernelCommand::DuplicateBody { body, of, by })
+    }
+
+    /// Numbers so many bodies that are about to be asked for all at once.
+    pub fn number(&mut self, count: u32) -> Vec<BodyId> {
+        let first = self.next.0;
+        self.next = BodyId(first + count);
+        (first..first + count).map(BodyId).collect()
     }
 
     /// Takes note of what the kernel has done, if it is about the body last asked for.
@@ -437,6 +444,9 @@ mod tests {
             "no tool to bring back"
         );
         assert!(maker.copy(BodyId(6), DVec3::X).is_some());
+        // A whole row does not have to wait for that.
+        assert_eq!(maker.number(2), [BodyId(11), BodyId(12)]);
+        assert_eq!(maker.number(1), [BodyId(13)]);
     }
 
     #[test]

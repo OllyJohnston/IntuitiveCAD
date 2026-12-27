@@ -92,6 +92,13 @@ pub enum KernelCommand {
         /// How far it is from the other.
         by: DVec3,
     },
+    /// Makes a row of new bodies like `body`, which stays as it is.
+    RepeatBody {
+        body: BodyId,
+        copies: Vec<BodyId>,
+        /// How far the first copy is from it, and each of the others from the one before.
+        by: DVec3,
+    },
     /// Shifts a body without changing anything else about it.
     MoveBody {
         body: BodyId,
@@ -362,6 +369,7 @@ impl KernelCommand {
             | Self::SlopeBody { body, .. }
             | Self::SetMaterial { body, .. }
             | Self::DuplicateBody { body, .. }
+            | Self::RepeatBody { body, .. }
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
@@ -407,6 +415,19 @@ impl KernelCommand {
         }
     }
 
+    /// The body that this makes others like, if it does, and those others with how far each of them is
+    /// from it.
+    pub fn copies(&self) -> Option<(BodyId, Vec<(BodyId, DVec3)>)> {
+        match self {
+            Self::DuplicateBody { body, of, by } => Some((*of, vec![(*body, *by)])),
+            Self::RepeatBody { body, copies, by } => {
+                let places = (1..).map(|count| *by * f64::from(count));
+                Some((*body, copies.iter().copied().zip(places).collect()))
+            }
+            _ => None,
+        }
+    }
+
     /// The bodies that this takes something out of, each of them once.
     pub fn cut(&self) -> Vec<BodyId> {
         let mut bodies = Vec::new();
@@ -429,11 +450,21 @@ impl KernelCommand {
     pub fn numbers(&self) -> impl Iterator<Item = BodyId> {
         let own = self.body().into_iter();
         let used = self.tools().iter().copied().chain(self.copied());
-        own.chain(used).chain(self.cut())
+        let repeated: &[BodyId] = match self {
+            Self::RepeatBody { copies, .. } => copies,
+            _ => &[],
+        };
+        own.chain(used)
+            .chain(self.cut())
+            .chain(repeated.iter().copied())
     }
 
-    pub fn makes_a_new_body(&self) -> bool {
-        self.kind_made().is_some() || self.copied().is_some()
+    /// The bodies that there were none of before.
+    pub fn made(&self) -> Vec<BodyId> {
+        match self.copies() {
+            Some((_, copies)) => copies.into_iter().map(|(body, _)| body).collect(),
+            None => self.kind_made().and(self.body()).into_iter().collect(),
+        }
     }
 
     /// What kind of body this makes from nothing, if it does.
@@ -459,6 +490,7 @@ impl KernelCommand {
             Self::SlopeBody { .. } => "SlopeBody",
             Self::SetMaterial { .. } => "SetMaterial",
             Self::DuplicateBody { .. } => "DuplicateBody",
+            Self::RepeatBody { .. } => "RepeatBody",
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",

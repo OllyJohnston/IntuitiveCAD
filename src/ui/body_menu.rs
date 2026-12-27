@@ -55,6 +55,8 @@ pub enum Choice {
     SharpenBlend(u32),
     /// Call it something else.
     Rename,
+    /// Make an even row of more like it.
+    Repeat,
     /// Make another one like it.
     Duplicate,
     /// Choose what it is made of.
@@ -279,6 +281,7 @@ fn rows(
             row(None, REMOVE_HOLE, "One object at a time");
             row(Some(Choice::Material), "Material", material);
             row(None, "Rename", "One object at a time");
+            row(None, "Repeat", "One object at a time");
             row(Some(Choice::ClearSelection), "Clear selection", "Esc");
             return chosen;
         }
@@ -312,6 +315,7 @@ fn rows(
     }
     row(Some(Choice::Material), "Material", material);
     row(Some(Choice::Rename), "Rename", "");
+    row(Some(Choice::Repeat), "Repeat", "");
     row(Some(Choice::Duplicate), "Duplicate", "Ctrl+D");
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
@@ -402,6 +406,7 @@ mod tests {
             ("Change size", Choice::ChangeSize),
             ("Material", Choice::Material),
             ("Rename", Choice::Rename),
+            ("Repeat", Choice::Repeat),
             ("Duplicate", Choice::Duplicate),
             ("Delete object", Choice::Delete),
         ] {

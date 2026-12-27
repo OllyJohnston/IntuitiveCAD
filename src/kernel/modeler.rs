@@ -230,7 +230,8 @@ impl Modeler {
     /// Carries out something new. Only what works goes down in the history.
     fn edit(&mut self, edit: KernelCommand) -> Outcome<KernelResult> {
         let body = edit.body().ok_or("There is nothing to change.")?;
-        if edit.makes_a_new_body() && self.bodies.contains_key(&body) {
+        let mut taken: HashSet<_> = self.bodies.keys().copied().collect();
+        if !edit.made().into_iter().all(|new| taken.insert(new)) {
             return Err("There is already a body with that number.".into());
         }
         let consumed = edit.tools().to_vec();
@@ -244,7 +245,11 @@ impl Modeler {
         }
         let from = inputs(&edit, &self.bodies);
         let made = work_out(&edit, &self.bodies, &self.assemblies).map_err(in_words)?;
-        let before = matches!(edit, KernelCommand::CutWith(_)).then(|| self.bodies.clone());
+        let is_about_several = matches!(
+            edit,
+            KernelCommand::CutWith(_) | KernelCommand::RepeatBody { .. }
+        );
+        let before = is_about_several.then(|| self.bodies.clone());
         apply(made.clone(), &mut self.bodies);
         let is_renamed = matches!(edit, KernelCommand::RenameBody { .. });
         let step = self.timeline.add(edit.clone());
@@ -1295,6 +1300,46 @@ mod tests {
         assert_eq!(model(&modeler), after);
     }
 
+    fn repeat(body: BodyId, copies: &[BodyId], by: f64) -> KernelCommand {
+        KernelCommand::RepeatBody {
+            body,
+            copies: copies.into(),
+            by: DVec3::X * by,
+        }
+    }
+
+    #[test]
+    fn a_row_is_made_in_one_step_and_each_body_in_it_is_one_of_its_own() {
+        let mut modeler = Modeler::default();
+        updated(modeler.execute(block()));
+        let before = model(&modeler);
+        let (new, removed) = rebuilt(modeler.execute(repeat(BLOCK, &[NEXT, LAST], 30.0)));
+        assert_eq!((new, removed), (vec![NEXT, LAST], vec![]));
+        let left = |modeler: &Modeler, body| modeler.bodies[&body].contact.bounds[0].x;
+        let lefts = [BLOCK, NEXT, LAST].map(|body| left(&modeler, body));
+        assert_eq!(lefts, [0.0, 30.0, 60.0]);
+        updated(modeler.execute(resize(NEXT, 90.0)));
+        assert_eq!(only_heights(&modeler), [20.0, 90.0, 20.0]);
+        modeler.execute(KernelCommand::Undo);
+        let after = model(&modeler);
+        let (_, removed) = rebuilt(modeler.execute(KernelCommand::Undo));
+        assert_eq!(removed, [NEXT, LAST]);
+        assert_eq!(model(&modeler), before);
+        rebuilt(modeler.execute(KernelCommand::Redo));
+        assert_eq!(model(&modeler), after);
+        rebuilt(switch(&mut modeler, 0, false));
+        assert_eq!(modeler.past().rows[1].state, RowState::Resting);
+    }
+
+    #[test]
+    fn every_body_in_a_row_needs_a_number_of_its_own() {
+        let mut modeler = modeler();
+        assert_refused(modeler.execute(repeat(NEXT, &[LAST], 30.0)));
+        assert_refused(modeler.execute(repeat(BLOCK, &[NEXT, DRILL], 30.0)));
+        assert_refused(modeler.execute(repeat(BLOCK, &[NEXT, NEXT], 30.0)));
+        assert_eq!(modeler.bodies.len(), 2);
+    }
+
     #[test]
     fn there_is_no_copying_what_is_not_there_or_onto_another_body() {
         let mut modeler = modeler();
@@ -1348,7 +1393,8 @@ mod tests {
         };
         assert_eq!(colors(copy), colors(body));
         assert_eq!(colors(copy).len(), 2);
-        assert_eq!(copy.mesh.frame, body.mesh.frame);
+        let looks = |body: &Body| Axis::ALL.map(|axis| body.mesh.frame.direction(axis));
+        assert_eq!(looks(copy), looks(body));
     }
 
     #[test]

@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use glam::DVec3;
+
 use super::cutting;
 use super::parts::Assemblies;
 use super::protocol::{BodyId, KernelCommand};
 use super::shape::{Outcome, Shape, explain};
 use super::tessellator::{draft_of, mesh_of};
 use super::timeline::Trouble;
+use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::frame::OwnBox;
 use crate::viewport::mesh::Mesh;
@@ -25,6 +28,7 @@ pub struct Body {
     pub contact: FloorContact,
 }
 
+const NOTHING_LEFT: &str = "Nothing would be left of the body.";
 const NOT_A_TIMBER: &str = "Only an object with square sides all along it can be mitred.";
 
 impl Body {
@@ -36,7 +40,20 @@ impl Body {
 
     fn drawn(shape: Shape, mesh: Mesh) -> Outcome<Rc<Self>> {
         shape.check_blends(&mesh)?;
-        let contact = FloorContact::of(&mesh).ok_or("Nothing would be left of the body.")?;
+        let contact = FloorContact::of(&mesh).ok_or(NOTHING_LEFT)?;
+        Ok(Rc::new(Self {
+            shape,
+            mesh,
+            contact,
+        }))
+    }
+
+    /// Another one like it, so far away from it. What is drawn goes along, as working that out again
+    /// would take longer than all of the rest.
+    fn copied(&self, by: DVec3) -> Outcome<Rc<Self>> {
+        let shape = self.shape.duplicate(by)?;
+        let drawn = Change::Move(by).apply(&self.mesh, &self.contact);
+        let (mesh, contact) = drawn.ok_or(NOTHING_LEFT)?;
         Ok(Rc::new(Self {
             shape,
             mesh,
@@ -59,6 +76,14 @@ pub fn inputs(command: &KernelCommand, bodies: &Bodies) -> Vec<Option<Rc<Body>>>
 pub fn work_out(command: &KernelCommand, bodies: &Bodies, assemblies: &Assemblies) -> Made {
     if let KernelCommand::CutWith(cut) = command {
         return cutting::carry_out(cut, bodies, assemblies);
+    }
+    if let Some((of, copies)) = command.copies() {
+        let original = bodies.get(&of).ok_or(Trouble::Resting)?;
+        let made = copies.into_iter().map(|(body, by)| {
+            let copy = original.copied(by).map_err(Trouble::Failed)?;
+            Ok((body, Some(copy)))
+        });
+        return made.collect();
     }
     let Some(body) = command.body() else {
         return Ok(Vec::new());
@@ -143,7 +168,6 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             let own = OwnBox::of(&body.mesh, &body.contact);
             body.shape.coated(&own, *coat)
         }
-        KernelCommand::DuplicateBody { of, by, .. } => shape(of)?.duplicate(*by),
         KernelCommand::MoveBody { body, by } => shape(body)?.moved_by(*by),
         KernelCommand::SnapToFloor { body } => {
             let body = there(body)?;
@@ -175,6 +199,8 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             return Ok(None);
         }
         KernelCommand::RenameBody { .. }
+        | KernelCommand::DuplicateBody { .. }
+        | KernelCommand::RepeatBody { .. }
         | KernelCommand::CutWith(_)
         | KernelCommand::ChangeHole(_)
         | KernelCommand::NewProject
@@ -222,14 +248,14 @@ mod tests {
     use std::collections::BTreeMap;
     use std::slice;
 
-    use glam::{DVec3, Vec3};
+    use glam::Vec3;
 
     use super::super::protocol::Boolean;
     use super::*;
     use crate::viewport::axes::{Axis, WorkPlane};
     use crate::viewport::blends::{self, Blend, Blending};
     use crate::viewport::box_edges::Edge;
-    use crate::viewport::changes::{Change, End, Size};
+    use crate::viewport::changes::{End, Size};
     use crate::viewport::cuts::Cut;
     use crate::viewport::finish::{Coat, Finish, Material};
     use crate::viewport::floor_contact::Standing;
@@ -1488,5 +1514,67 @@ mod tests {
                 assert_shown_as_made(&example, &turns);
             }
         }
+    }
+
+    #[test]
+    fn a_copy_is_drawn_just_as_if_it_had_been_worked_out_by_itself() {
+        let by = DVec3::new(1234.5, -87.3, 41.7);
+        let coloured = patchwork(DVec3::ZERO, [Material::Oak, Material::Pine]);
+        let mut bodies: Vec<_> = examples().iter().map(|example| made(example)).collect();
+        bodies.push(made(&coloured));
+        for (blend, count) in [(Blend::Round, 12), (Blend::Bevel, 3)] {
+            bodies.push(blended(&examples()[0], blend, count));
+        }
+        let tilted: Vec<_> = bodies.iter().map(|body| after(body, &tilts()[3])).collect();
+        for (number, body) in bodies.iter().chain(&tilted).enumerate() {
+            let what = format!("body {number}");
+            let copy = body.copied(by).expect("copied");
+            let again = Body::new(copy.shape.duplicate(DVec3::ZERO).expect("the same"));
+            let again = again.expect("worked out");
+            assert_drawn_alike(&copy.mesh, &again.mesh, &what);
+            assert_stands_alike(&copy.contact, &again.contact, &what);
+            let sharp = [&copy, &again].map(|body| body.mesh.before_blends());
+            assert_drawn_alike(sharp[0], sharp[1], &what);
+            for end in 0..2 {
+                let corners = |body: &Body| {
+                    let own = OwnBox::of(&body.mesh, &body.contact);
+                    [body.contact.bounds[end], own.corner([End::ALL[end]; 3])]
+                };
+                for (one, other) in corners(&copy).into_iter().zip(corners(&again)) {
+                    assert!(one.abs_diff_eq(other, 1e-6), "{what}: {one} {other}");
+                }
+            }
+        }
+    }
+
+    fn assert_drawn_alike(one: &Mesh, other: &Mesh, what: &str) {
+        assert_same_grain(one, other, what);
+        let faces = |mesh: &Mesh| {
+            let faces = mesh.vertices.iter().map(|vertex| vertex.face);
+            faces.collect::<Vec<_>>()
+        };
+        assert_eq!(faces(one), faces(other), "{what}");
+        for (one, other) in one.vertices.iter().zip(&other.vertices) {
+            assert!(one.position.abs_diff_eq(other.position, 1e-3), "{what}");
+            assert!(one.normal.abs_diff_eq(other.normal, 1e-5), "{what}");
+        }
+        let points = |mesh: &Mesh| {
+            let sides = mesh.edges.iter().chain(&mesh.hollows);
+            let borders = mesh.borders.iter().flat_map(|border| border.points.clone());
+            let blends = mesh.blends.iter().flat_map(|blended| blended.before.iter());
+            let before = blends.flat_map(|border| border.points.clone());
+            let rounds = mesh.rounds.iter().flat_map(|round| round.ends);
+            let low = mesh.undersides.iter().flatten().copied();
+            let pieces = mesh.pieces().flat_map(|(_, ends)| ends);
+            let sides = sides.flat_map(|edge| edge.ends).chain(rounds).chain(low);
+            sides
+                .chain(borders)
+                .chain(before)
+                .chain(pieces)
+                .chain(mesh.middle)
+                .collect::<Vec<_>>()
+        };
+        let [one_points, other_points] = [one, other].map(points);
+        assert_same_points(&one_points, &other_points, what);
     }
 }

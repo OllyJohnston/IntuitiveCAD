@@ -229,6 +229,13 @@ impl Assemblies {
             let pivot = rotation.pivot_on(&before.mesh, &before.contact);
             self.pivots.insert(step, pivot - before.contact.middle());
         }
+        if let Some((of, copies)) = command.copies() {
+            for (body, by) in copies {
+                let copied = self.all.get(&of).map(|original| original.copied(by));
+                self.all.extend(copied.map(|copy| (body, copy)));
+            }
+            return;
+        }
         match command {
             KernelCommand::BooleanOp {
                 body,
@@ -263,24 +270,6 @@ impl Assemblies {
                         assembly.shift(*by);
                         assembly.is_resized |= !sizes.is_empty();
                     }
-                }
-            }
-            KernelCommand::DuplicateBody { body, of, by } => {
-                if let Some(original) = self.all.get(of) {
-                    let holes = original.holes.iter().cloned();
-                    let mut copy = Assembly {
-                        parts: Vec::new(),
-                        boards: original.boards.clone(),
-                        is_resized: original.is_resized,
-                        holes: holes
-                            .map(|hole| HoleMade {
-                                is_copy: true,
-                                ..hole
-                            })
-                            .collect(),
-                    };
-                    copy.shift(*by);
-                    self.all.insert(*body, copy);
                 }
             }
             KernelCommand::RenameBody { body, name } => self.names.give(*body, name),
@@ -407,6 +396,23 @@ impl Assembly {
             *count += 1;
             (BoardRef { id: piece.id, nth }, piece)
         })
+    }
+
+    /// What there is to know of a copy this far away.
+    fn copied(&self, by: DVec3) -> Self {
+        let holes = self.holes.iter().cloned();
+        let holes = holes.map(|hole| HoleMade {
+            is_copy: true,
+            ..hole
+        });
+        let mut copy = Self {
+            parts: Vec::new(),
+            boards: self.boards.clone(),
+            is_resized: self.is_resized,
+            holes: holes.collect(),
+        };
+        copy.shift(by);
+        copy
     }
 
     /// Takes note of what a cut took out of those of the boards of a `body` that it was about.

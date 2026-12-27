@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 12;
+const VERSION: u32 = 13;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -286,6 +286,16 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let repeat = KernelCommand::RepeatBody {
+            body: BODY,
+            copies: vec![BodyId(9), BodyId(10)],
+            by: DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7),
+        };
+        twelfth_edits().into_iter().chain([repeat]).collect()
+    }
+
+    /// Those of the twelfth version, in which nothing could be repeated.
+    fn twelfth_edits() -> Vec<KernelCommand> {
         let sizes = vec![
             (Size::Diameter(Axis::X), 0.1 + 0.2),
             (Size::Along(Axis::Y, End::Min), 12.0),
@@ -572,7 +582,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 12] = [
+        let versions: [(&[u8], _); 13] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -584,7 +594,8 @@ mod tests {
             (include_bytes!("testdata/version_9.icad"), tenth_edits()),
             (include_bytes!("testdata/version_10.icad"), tenth_edits()),
             (include_bytes!("testdata/version_11.icad"), eleventh_edits()),
-            (include_bytes!("testdata/version_12.icad"), every_edit()),
+            (include_bytes!("testdata/version_12.icad"), twelfth_edits()),
+            (include_bytes!("testdata/version_13.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

@@ -1,6 +1,7 @@
 //! Draws shaded solids into a multisampled target and resolves them to the window.
 
 use std::collections::HashMap;
+use std::ops::Range;
 
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec2, DVec3, Mat4, Vec2, Vec3, Vec4};
@@ -34,6 +35,7 @@ const OUTLINE_LIFT: f64 = 0.6;
 const BODY_TINT: f32 = 0.45;
 /// How solid a body looks before it is put in place.
 const PREVIEW_OPACITY: f32 = 0.45;
+const COPY_OPACITY: f32 = 0.6;
 
 /// What a corner of a triangle is made of, beside the [`Vertex`] itself.
 #[repr(C)]
@@ -130,12 +132,12 @@ impl GpuMesh {
 }
 
 impl GpuMesh {
-    /// Draws the triangles, given the place of the body's look among all the others.
-    fn draw_faces(&self, pass: &mut wgpu::RenderPass<'_>, look: u32) {
+    /// Draws the triangles once for each of these looks, given their places among all of them.
+    fn draw_faces(&self, pass: &mut wgpu::RenderPass<'_>, looks: Range<u32>) {
         pass.set_vertex_buffer(0, self.vertices.slice(..));
         pass.set_vertex_buffer(2, self.grains.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.index_count, 0, look..look + 1);
+        pass.draw_indexed(0..self.index_count, 0, looks);
     }
 }
 
@@ -196,6 +198,8 @@ pub struct Scene<'a> {
     pub only_edges: Option<usize>,
     /// A body not put in place yet, which is see-through.
     pub preview: Option<&'a GpuMesh>,
+    /// The place of a body among them, and how far from it each copy is that is about to be made.
+    pub copies: (usize, &'a [DVec3]),
     pub guides: &'a Guides,
 }
 
@@ -208,11 +212,13 @@ struct Look {
     tinted: [u32; 2],
     tint: f32,
     opacity: f32,
+    /// How far from its own place it is drawn.
+    offset: Vec3,
 }
 
 impl Look {
-    const ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-        wgpu::vertex_attr_array![4 => Uint32x3, 5 => Float32x2];
+    const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+        wgpu::vertex_attr_array![4 => Uint32x3, 5 => Float32x2, 9 => Float32x3];
 
     const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: size_of::<Self>() as wgpu::BufferAddress,
@@ -225,12 +231,22 @@ impl Look {
         tinted: [0, u32::MAX],
         tint: 0.0,
         opacity: 1.0,
+        offset: Vec3::ZERO,
     };
     const PREVIEW: Self = Self {
         opacity: PREVIEW_OPACITY,
         tint: 1.0,
         ..Self::PLAIN
     };
+
+    /// A copy shows what it is made of, unlike the body itself, which is selected.
+    fn copied(by: DVec3) -> Self {
+        Self {
+            opacity: COPY_OPACITY,
+            offset: by.as_vec3(),
+            ..Self::PLAIN
+        }
+    }
 
     fn lit(part: Part) -> Self {
         match part {
@@ -260,7 +276,7 @@ pub struct SceneRenderer {
     outlines: wgpu::RenderPipeline,
     view: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// One for each body, and then one for the preview.
+    /// One for each body, then one for the preview, and one for each copy.
     looks: wgpu::Buffer,
     guides: GuideRenderer,
 }
@@ -373,7 +389,8 @@ impl SceneRenderer {
         pass.set_pipeline(&self.solids);
         for (index, body) in scene.bodies.iter().enumerate() {
             if scene.only_edges != Some(index) {
-                body.draw_faces(&mut pass, index as u32);
+                let look = index as u32;
+                body.draw_faces(&mut pass, look..look + 1);
             }
         }
         pass.set_pipeline(&self.outlines);
@@ -382,11 +399,16 @@ impl SceneRenderer {
             pass.draw(0..PIECE_CORNERS, 0..body.piece_count);
         }
         self.guides.draw_planes(queue, &mut pass, scene.guides);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.set_vertex_buffer(1, self.looks.slice(..));
+        pass.set_pipeline(&self.previews);
+        let last = scene.bodies.len() as u32;
         if let Some(preview) = scene.preview {
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.set_vertex_buffer(1, self.looks.slice(..));
-            pass.set_pipeline(&self.previews);
-            preview.draw_faces(&mut pass, scene.bodies.len() as u32);
+            preview.draw_faces(&mut pass, last..last + 1);
+        }
+        let (original, copies) = scene.copies;
+        if let Some(original) = scene.bodies.get(original).filter(|_| !copies.is_empty()) {
+            original.draw_faces(&mut pass, last + 1..last + 1 + copies.len() as u32);
         }
         self.guides.draw_lines(queue, &mut pass, scene.guides);
     }
@@ -397,6 +419,7 @@ impl SceneRenderer {
             looks[body] = Look::lit(part);
         }
         looks.push(Look::PREVIEW);
+        looks.extend(scene.copies.1.iter().copied().map(Look::copied));
         let bytes: &[u8] = bytemuck::cast_slice(&looks);
         if self.looks.size() < bytes.len() as wgpu::BufferAddress {
             self.looks = look_buffer(&self.device, looks.len().next_power_of_two());
@@ -531,15 +554,16 @@ pub mod test_support {
         preview: Option<&Mesh>,
         guides: &Guides,
     ) -> Image {
-        render_all(camera, viewport, bodies, (selected, None), preview, guides)
+        let looks = (selected, None, &[][..]);
+        render_all(camera, viewport, bodies, looks, preview, guides)
     }
 
-    /// The same, with only the edges of one of the bodies.
+    /// The same, with only the edges of one of the bodies, and copies of the first one.
     pub fn render_all(
         camera: &Camera,
         viewport: DVec2,
         bodies: &[Mesh],
-        (selected, only_edges): (&[(usize, Part)], Option<usize>),
+        (selected, only_edges, copies): (&[(usize, Part)], Option<usize>, &[DVec3]),
         preview: Option<&Mesh>,
         guides: &Guides,
     ) -> Image {
@@ -567,6 +591,7 @@ pub mod test_support {
                 selected: if bodies.is_empty() { &[] } else { selected },
                 only_edges: only_edges.filter(|_| !bodies.is_empty()),
                 preview: preview.as_ref(),
+                copies: (0, copies),
                 guides,
             };
             renderer.draw(&gpu.queue, &mut encoder, &targets, &view, &scene);
@@ -654,6 +679,7 @@ mod tests {
                 selected: &[],
                 only_edges: None,
                 preview: None,
+                copies: (0, &[]),
                 guides: &Guides::default(),
             },
         );
@@ -883,13 +909,32 @@ mod tests {
         };
         let shot = |bodies: &[Mesh], only_edges| {
             let guides = Guides::default();
-            let looks = (&[][..], only_edges);
+            let looks = (&[][..], only_edges, &[][..]);
             let image = render_all(&camera, VIEWPORT, bodies, looks, None, &guides);
             image.at(front)
         };
         let both = [block(), inside.preview()];
         assert_eq!(shot(&both, None), shot(&[block()], None), "it is hidden");
         assert_eq!(shot(&both, Some(0)), shot(&[inside.preview()], None));
+    }
+
+    #[test]
+    fn copies_are_see_through_and_as_far_from_the_body_as_they_are_going_to_be() {
+        let camera = front_right(200.0);
+        let away = [DVec3::X * 40.0, DVec3::X * 80.0];
+        let looks = (&[][..], None, &away[..]);
+        let guides = Guides::default();
+        let image = render_all(&camera, VIEWPORT, &[block()], looks, None, &guides);
+        let contrast = |x: f64| {
+            let top = pixel_at(&camera, [x, 10.0, 20.0]);
+            image.contrast(image.at(top))
+        };
+        let [own, first, second] = [10.0, 50.0, 90.0].map(contrast);
+        assert!(
+            first > 20 && second > 20 && own > first + 20,
+            "{own} {first} {second}"
+        );
+        assert!(contrast(30.0) < 5, "there is nothing in between");
     }
 
     /// A board with its grain along X, as seen straight from above.

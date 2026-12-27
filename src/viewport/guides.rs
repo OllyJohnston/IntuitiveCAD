@@ -47,6 +47,8 @@ pub const MARKER_COLOR: [u8; 3] = [255, 210, 63];
 const ACCENT_COLOR: [u8; 3] = [255, 140, 26];
 const LIT_HALF_WIDTH: f32 = 1.6;
 const CUT_HALF_WIDTH: f32 = 1.2;
+/// Thin, as there can be a lot of them close together.
+const COPY_HALF_WIDTH: f32 = 0.5;
 const CONTACT_HALF_WIDTH: f32 = 2.0;
 const GAP_HALF_WIDTH: f32 = 1.0;
 
@@ -164,6 +166,16 @@ impl Guides {
         lines: impl Iterator<Item = [DVec3; 2]>,
     ) {
         self.add_beneath(camera, viewport, lines, (ACCENT_COLOR, LIT_HALF_WIDTH));
+    }
+
+    /// Draws the edges of copies that are about to be made, beneath the guides that are there already.
+    pub fn mark_copies(
+        &mut self,
+        camera: &Camera,
+        viewport: DVec2,
+        lines: impl Iterator<Item = [DVec3; 2]>,
+    ) {
+        self.add_beneath(camera, viewport, lines, (ACCENT_COLOR, COPY_HALF_WIDTH));
     }
 
     /// Draws what is about to be cut away, beneath the guides that are there already.

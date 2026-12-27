@@ -32,6 +32,8 @@ pub enum Edit {
     Cut,
     /// A hole in it is being moved or given another size.
     Hole,
+    /// A row is being made of it.
+    Repeat,
 }
 
 /// What the last click did, which decides what a second one just after it means.

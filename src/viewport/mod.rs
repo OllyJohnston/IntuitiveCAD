@@ -18,6 +18,7 @@ pub mod handles;
 pub mod joins;
 pub mod landing;
 pub mod landmarks;
+pub mod measure;
 pub mod mesh;
 pub mod navigation;
 pub mod outline;

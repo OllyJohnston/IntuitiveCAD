@@ -238,9 +238,14 @@ fn clear_places(taken: &[Rect], tag: Rect, room: Rect) -> impl Iterator<Item = R
         .chain([0.0])
         .collect();
     let down = taken.iter().copied().flat_map(past).chain([0.0]);
+    let is_clear = |by: &Vec2| {
+        let place = tag.translate(*by);
+        room.contains_rect(place) && !taken.iter().any(|other| other.intersects(place))
+    };
     let mut moves: Vec<_> = down
         .flat_map(|down| across.iter().map(move |&across| Vec2::new(across, down)))
-        .filter(|by| by.length() <= FURTHEST && room.contains_rect(tag.translate(*by)))
+        // With a great many tags, few of the places are left to put in order.
+        .filter(|by| by.length() <= FURTHEST && is_clear(by))
         .collect();
     // Of two that are as near, the lower one.
     let nearness = |by: &Vec2| (by.length(), -by.y);
@@ -248,8 +253,7 @@ fn clear_places(taken: &[Rect], tag: Rect, room: Rect) -> impl Iterator<Item = R
         let [(a, a_down), (b, b_down)] = [a, b].map(nearness);
         a.total_cmp(&b).then(a_down.total_cmp(&b_down))
     });
-    let places = moves.into_iter().map(move |by| tag.translate(by));
-    places.filter(move |place| !taken.iter().any(|other| other.intersects(*place)))
+    moves.into_iter().map(move |by| tag.translate(by))
 }
 
 /// Says how a body stands, never calling the smallest gap nothing.

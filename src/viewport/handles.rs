@@ -38,25 +38,32 @@ impl Handle {
 }
 
 /// The arrows for a body with these bounds. `scale` is how many pixels there are to a point.
-pub fn handles(
+pub fn handles(camera: &Camera, viewport: DVec2, bounds: [DVec3; 2], scale: f64) -> Vec<Handle> {
+    let arrow = |axis| arrow(camera, viewport, bounds, (axis, End::Max), scale);
+    Axis::ALL.into_iter().filter_map(arrow).collect()
+}
+
+/// The arrow that points away from one side of a body with these bounds, unless that is towards the
+/// eye or away from it.
+pub fn arrow(
     camera: &Camera,
     viewport: DVec2,
-    [min, max]: [DVec3; 2],
+    bounds: [DVec3; 2],
+    (axis, end): (Axis, End),
     scale: f64,
-) -> Vec<Handle> {
-    let arrow = |axis: Axis| {
-        let mut base = min.midpoint(max);
-        base[axis as usize] = max[axis as usize];
-        let pixel = camera.sight_to(base).length() * millimetres_per_pixel_at_unit_depth(viewport);
-        let at = |points: f64| {
-            let point = base + axis.direction() * points * scale * pixel;
-            camera.pixel_of(point, viewport)
-        };
-        let ends = [at(GAP)?, at(GAP + LENGTH)?];
-        let is_plain = ends[0].distance(ends[1]) >= SHORTEST * scale;
-        is_plain.then_some(Handle { axis, base, ends })
+) -> Option<Handle> {
+    let [min, max] = bounds;
+    let (side, outwards) = match end {
+        End::Min => (min, -axis.direction()),
+        End::Max => (max, axis.direction()),
     };
-    Axis::ALL.into_iter().filter_map(arrow).collect()
+    let mut base = min.midpoint(max);
+    base[axis as usize] = side[axis as usize];
+    let pixel = camera.sight_to(base).length() * millimetres_per_pixel_at_unit_depth(viewport);
+    let at = |points: f64| camera.pixel_of(base + outwards * points * scale * pixel, viewport);
+    let ends = [at(GAP)?, at(GAP + LENGTH)?];
+    let is_plain = ends[0].distance(ends[1]) >= SHORTEST * scale;
+    is_plain.then_some(Handle { axis, base, ends })
 }
 
 /// The arrow that the pointer is on.

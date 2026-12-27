@@ -2,12 +2,13 @@
 
 use egui::{
     Align, Area, Button, Color32, FontId, Frame, Galley, Id, Label, Layout, Painter, PointerButton,
-    Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui,
-    Vec2, WidgetInfo, WidgetText, pos2, vec2,
+    Pos2, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2,
+    WidgetInfo, WidgetText, pos2, vec2,
 };
 use glam::DVec2;
 use std::sync::Arc;
 
+use super::counter::{self, Counter};
 use super::icons::{Accent, Icon};
 use super::length_box;
 use super::move_strip::type_in_next;
@@ -47,15 +48,11 @@ const SIZE_BOX: Vec2 = Vec2::new(86.0, 22.0);
 /// Of a sheet, with how many of them on the same line.
 const SIDE_BOX: Vec2 = Vec2::new(78.0, 22.0);
 const TRIM_BOX: Vec2 = Vec2::new(62.0, 22.0);
-const COUNT_BOX: Vec2 = Vec2::new(40.0, 22.0);
 const SMALL_BUTTON: Vec2 = Vec2::splat(20.0);
-/// Between a number and the buttons on either side of it.
-const COUNTER_GAP: f32 = 4.0;
-const COUNTER_WIDTH: f32 = COUNT_BOX.x + 2.0 * (SMALL_BUTTON.x + COUNTER_GAP);
 /// For how many of each size are in stock and to buy.
 const WIDE_COLUMN: f32 = 110.0;
 /// For the stock and for what to buy.
-const NARROW_COLUMNS: [f32; 2] = [COUNTER_WIDTH, 44.0];
+const NARROW_COLUMNS: [f32; 2] = [counter::WIDTH, 44.0];
 const STOCK_HEIGHT: f32 = 20.0;
 /// To cut a part from the other kind of thing.
 const SWITCH_BUTTON: f32 = 18.0;
@@ -326,7 +323,7 @@ fn materials(ui: &mut Ui, plans: &[Plan], cuts: &mut Cuts, unit: LengthUnit) {
     }
     ui.separator();
     length_box::outline_boxes(ui);
-    ui.spacing_mut().interact_size = vec2(COUNT_BOX.x, STOCK_HEIGHT);
+    ui.spacing_mut().interact_size = vec2(counter::BOX.x, STOCK_HEIGHT);
     let heading = |ui: &mut Ui, words: &str| {
         ui.label(RichText::new(words).strong().size(HEADING_SIZE));
     };
@@ -358,13 +355,15 @@ fn materials(ui: &mut Ui, plans: &[Plan], cuts: &mut Cuts, unit: LengthUnit) {
                 },
                 |ui| {
                     ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - COUNTER_WIDTH) / 2.0);
+                        ui.add_space((ui.available_width() - counter::WIDTH) / 2.0);
                         let counter = Counter {
                             shown: own.in_stock,
                             fewest: 0,
+                            most: MOST_SHEETS,
                             why_no_fewer: "You have none of these",
                             purpose: "How many of these you have already",
                             is_to_type: false,
+                            is_live: false,
                         };
                         let (_, changed) = counter.show(ui);
                         now.in_stock = changed.unwrap_or(own.in_stock);
@@ -531,7 +530,7 @@ impl Shower<'_> {
                 }
             });
             ui.horizontal_top(|ui| {
-                ui.spacing_mut().interact_size.y = COUNT_BOX.y;
+                ui.spacing_mut().interact_size.y = counter::BOX.y;
                 self.number(ui, own, to_count == Some(index));
                 self.trim(ui, &mut own.trim);
             });
@@ -565,14 +564,16 @@ impl Shower<'_> {
         let used = needed.next().map_or(0, |own| own.from_stock + own.bought);
         let used = u32::try_from(used).unwrap_or(MOST_SHEETS);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = COUNTER_GAP;
-            ui.spacing_mut().interact_size = COUNT_BOX;
+            ui.spacing_mut().item_spacing.x = counter::GAP;
+            ui.spacing_mut().interact_size = counter::BOX;
             let counter = Counter {
                 shown: own.number.max(used),
                 fewest: used,
+                most: MOST_SHEETS,
                 why_no_fewer: "Every one of these is needed",
                 purpose: "How many to lay out. It is never fewer than it takes.",
                 is_to_type: is_to_count,
+                is_live: false,
             };
             let name = ui.label("Number").on_hover_text(counter.purpose);
             let (number, changed) = counter.show(ui);
@@ -588,7 +589,7 @@ impl Shower<'_> {
             "How much to cut off every edge first, if they are rough"
         };
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = COUNTER_GAP;
+            ui.spacing_mut().item_spacing.x = counter::GAP;
             ui.spacing_mut().interact_size = TRIM_BOX;
             let name = ui.label("Trim").on_hover_text(purpose);
             let (number, typed) = length_box::finished(ui, *trim, MOST_TRIM, self.unit);
@@ -1045,49 +1046,6 @@ fn at_pointer(ui: &Ui, words: &str) {
         .show(|ui| ui.label(words));
 }
 
-/// A number to type over, with a button on either side to make it one less or one more.
-struct Counter {
-    shown: u32,
-    /// What the button stops at. A smaller number can still be typed.
-    fewest: u32,
-    why_no_fewer: &'static str,
-    purpose: &'static str,
-    /// Whether to start typing it.
-    is_to_type: bool,
-}
-
-impl Counter {
-    /// Returns the box with the number in it, and what the user changes it to.
-    fn show(&self, ui: &mut Ui) -> (Response, Option<u32>) {
-        let shown = self.shown;
-        ui.spacing_mut().item_spacing.x = COUNTER_GAP;
-        // Leaves the buttons as wide as they are high.
-        ui.spacing_mut().button_padding.x = COUNTER_GAP / 2.0;
-        let fewer = blue_button(ui, "−", "One fewer", shown > self.fewest);
-        let fewer = fewer.on_disabled_hover_text(self.why_no_fewer);
-        if self.is_to_type {
-            type_in_next(ui);
-        }
-        let (number, typed) = length_box::count(ui, shown, MOST_SHEETS);
-        let more = blue_button(ui, "+", "One more", shown < MOST_SHEETS);
-        let stepped = match (fewer.clicked(), more.clicked()) {
-            (true, _) => Some(shown.saturating_sub(1)),
-            (_, true) => Some(shown + 1),
-            _ => None,
-        };
-        (number.on_hover_text(self.purpose), stepped.or(typed))
-    }
-}
-
-/// A button with a sign on it that only its `purpose` explains, in the same blue as what is chosen at
-/// the top.
-fn blue_button(ui: &mut Ui, sign: &str, purpose: &str, is_enabled: bool) -> Response {
-    let button = Button::new(sign).min_size(SMALL_BUTTON).selected(true);
-    let button = ui.add_enabled(is_enabled, button).on_hover_text(purpose);
-    button.widget_info(|| WidgetInfo::labeled(Role::Button, is_enabled, purpose));
-    button
-}
-
 fn side_box(ui: &mut Ui, side: &mut f64, (name, purpose): (&str, &str), unit: LengthUnit) {
     let most = SIDE_LIMITS.1;
     let (number, typed) = if *side == 0.0 {
@@ -1284,7 +1242,7 @@ mod tests {
         /// Does the same with how many of the first size to draw.
         fn enter_number(&mut self, text: &str) {
             let fewer = self.beside("Number", "−");
-            let number = fewer.center() + vec2((SMALL_BUTTON.x + COUNT_BOX.x) / 2.0 + 4.0, 0.0);
+            let number = fewer.center() + vec2((SMALL_BUTTON.x + counter::BOX.x) / 2.0 + 4.0, 0.0);
             self.enter_at(number, text);
         }
 

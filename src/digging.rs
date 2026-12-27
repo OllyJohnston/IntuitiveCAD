@@ -12,6 +12,7 @@ use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::frame::{Frame, OwnBox};
+use crate::viewport::measure::Measure;
 use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::{Part, Ray};
 use crate::viewport::sizes::{Sizes, round_about};
@@ -105,14 +106,6 @@ pub enum Number {
     Depth(Axis),
     /// How much room there is on each side of what stayed in the hole.
     Clearance,
-}
-
-/// How far a hole is from an edge, as a line to draw.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Measure {
-    pub along: Axis,
-    pub ends: [DVec3; 2],
-    pub length: f64,
 }
 
 /// Where the hole was taken hold of, as the sides of what it is in lie.

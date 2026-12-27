@@ -23,6 +23,7 @@ mod pivot;
 mod project;
 mod recent;
 mod redraw;
+mod repeating;
 mod sample_scene;
 mod selection;
 mod setup;

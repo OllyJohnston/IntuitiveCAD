@@ -26,6 +26,8 @@ struct VertexInput {
     @location(7) material: u32,
     /// Which way that X goes.
     @location(8) along: vec3<f32>,
+    /// How far the whole body is from where the rest says, for a copy of it.
+    @location(9) offset: vec3<f32>,
 }
 
 struct VertexOutput {
@@ -46,7 +48,8 @@ const ACCENT: vec3<f32> = vec3<f32>(1.0, 0.262, 0.010);
 @vertex
 fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
-    out.clip_position = scene.view_projection * vec4<f32>(in.position, 1.0);
+    let position = in.position + in.offset;
+    out.clip_position = scene.view_projection * vec4<f32>(position, 1.0);
     out.normal = in.normal;
     out.color = in.color;
     let is_tinted = in.face >= in.lit_and_tinted.y && in.face < in.lit_and_tinted.z;
@@ -56,7 +59,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     out.at = in.at;
     out.material = in.material;
     out.along = in.along;
-    out.to_viewer = scene.viewpoint.xyz - scene.viewpoint.w * in.position;
+    out.to_viewer = scene.viewpoint.xyz - scene.viewpoint.w * position;
     return out;
 }
 
