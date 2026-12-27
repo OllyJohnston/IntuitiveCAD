@@ -69,6 +69,8 @@ pub enum Entry {
     Blend(edge_strip::Entered),
     /// A new angle for the slope of a triangle.
     Slope(Steepness),
+    /// Enter was pressed with nothing new typed, to be done with moving, resizing or turning it.
+    Done,
 }
 
 /// Draws the strip above `toolbar` with only the numbers that `edit` is about, and returns the space
@@ -137,7 +139,10 @@ pub fn show(
             // That has a strip of its own.
             Edit::Cut | Edit::Hole | Edit::Repeat | Edit::Mirror => None,
         });
-        rows.inner
+        // The others have a button for that, which sees to Enter as well.
+        let is_plain = matches!(edit, Edit::Move | Edit::Size | Edit::Rotate);
+        let is_done = is_plain && numbers.are_entered(ui);
+        rows.inner.or(is_done.then_some(Entry::Done))
     })
 }
 
@@ -293,7 +298,7 @@ fn colored_name(ui: &mut Ui, name: &str, color: Color32) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Key, Vec2, pos2, vec2};
+    use egui::{Area, DragValue, Key, Vec2, pos2, vec2};
     use glam::Vec3;
 
     use super::*;
@@ -336,11 +341,15 @@ mod tests {
         blends: Blends,
         /// How many times it was said to keep one of those.
         kept: usize,
+        /// How many times it was said to be done with moving, resizing or turning.
+        done: usize,
         /// Every angle and pivot asked for.
         turns: Vec<Entry>,
         unit: LengthUnit,
         failure: Option<&'static str>,
         places: [Rect; 2],
+        /// A number to type that is not on the strip, and comes before it.
+        elsewhere: Option<f64>,
     }
 
     impl Rig {
@@ -379,10 +388,12 @@ mod tests {
                     most: 19.9,
                 },
                 kept: 0,
+                done: 0,
                 turns: Vec::new(),
                 unit: LengthUnit::Millimetre,
                 failure: None,
                 places: [Rect::ZERO; 2],
+                elsewhere: None,
             };
             rig.settle();
             rig
@@ -401,6 +412,10 @@ mod tests {
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
+                if let Some(number) = &mut self.elsewhere {
+                    let beside = Area::new(Id::unique("elsewhere")).fixed_pos(pos2(300.0, 300.0));
+                    beside.show(ctx, |ui| ui.add(DragValue::new(number)));
+                }
                 let (mut tools, past) = (Tools::default(), Past::default());
                 let bar = toolbar::show(ctx, &mut tools, &past, &[], WorkPlane::XY, self.unit).rect;
                 let place = Place {
@@ -433,6 +448,7 @@ mod tests {
                         self.kept += usize::from(entered.is_done);
                     }
                     Some(Entry::Slope(to)) => self.slopes.push((self.body, to)),
+                    Some(Entry::Done) => self.done += 1,
                     Some(turn @ (Entry::Turn(..) | Entry::Pivot(_))) => self.turns.push(turn),
                     Some(Entry::Change(change)) => {
                         self.resized.push(change);
@@ -529,6 +545,62 @@ mod tests {
             rig.settle();
             rig.with(|screen, ui| screen.click("Centre", 0, ui));
             assert_eq!(rig.turns, expected);
+        }
+    }
+
+    const PLAIN: [Edit; 3] = [Edit::Move, Edit::Size, Edit::Rotate];
+
+    #[test]
+    fn enter_with_nothing_typed_is_done_with_the_edit() {
+        for edit in PLAIN {
+            for is_in_box in [false, true] {
+                let mut rig = Rig::new(START);
+                rig.enter_sizes = is_in_box && edit == Edit::Size;
+                rig.change_to(edit);
+                if is_in_box && edit != Edit::Size {
+                    rig.press(Key::Tab);
+                }
+                assert_eq!(rig.done, 0);
+                rig.press(Key::Enter);
+                rig.settle();
+                assert_eq!(rig.done, 1, "{edit:?} {is_in_box}");
+                assert_eq!((&rig.moves[..], &rig.resized[..]), (&[][..], &[][..]));
+                assert_eq!(rig.turns, []);
+            }
+        }
+    }
+
+    #[test]
+    fn enter_enters_what_was_typed_first_and_is_done_the_next_time() {
+        for edit in PLAIN {
+            let mut rig = Rig::new(START);
+            rig.change_to(edit);
+            rig.type_at(0, "45");
+            rig.press(Key::Enter);
+            rig.settle();
+            let entered = rig.moves.len() + rig.resized.len() + rig.turns.len();
+            assert_eq!((entered, rig.done), (1, 0), "{edit:?}");
+            rig.press(Key::Enter);
+            rig.settle();
+            assert_eq!(rig.done, 1, "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn enter_for_a_box_somewhere_else_is_not_done_with_the_edit() {
+        let mut rig = Rig::resizing();
+        let mut elsewhere = 5.0;
+        for is_typing in [true, false] {
+            rig.elsewhere = Some(elsewhere);
+            rig.settle();
+            if is_typing {
+                rig.with(|screen, ui| screen.click("5", 0, ui));
+                rig.with(|screen, ui| screen.type_in("8", ui));
+            }
+            rig.press(Key::Enter);
+            rig.settle();
+            elsewhere = rig.elsewhere.expect("still there");
+            assert_eq!((elsewhere, rig.done), (8.0, usize::from(!is_typing)));
         }
     }
 

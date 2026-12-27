@@ -30,6 +30,8 @@ struct Focus {
 #[derive(Default)]
 pub struct Numbers {
     focus: Focus,
+    /// Whether Enter would be for one of them, even if that has just ended the typing in it.
+    takes_enter: bool,
 }
 
 impl Numbers {
@@ -41,7 +43,17 @@ impl Numbers {
     pub fn push(&mut self, number: &Response) {
         self.focus.first.get_or_insert(number.id);
         self.focus.is_inside |= number.has_focus();
+        self.takes_enter |= takes_enter(number);
     }
+
+    /// Whether Enter was pressed, and not for a list, a button or a box somewhere else.
+    pub fn are_entered(&self, ui: &Ui) -> bool {
+        is_entered(ui, self.takes_enter)
+    }
+}
+
+fn takes_enter(number: &Response) -> bool {
+    number.has_focus() || number.lost_focus()
 }
 
 /// Draws a strip above `toolbar` and returns the space it takes up along with whatever `contents`
@@ -69,7 +81,12 @@ pub fn show<R>(
             // With an id of its own, a reason that comes or goes does not end what is being typed.
             let own = UiBuilder::new().scope_id(id.with("contents"));
             let result = ui.scope_builder(own, |ui| contents(ui, &mut numbers)).inner;
-            ui.data_mut(|data| data.insert_temp(id, numbers.focus));
+            let is_elsewhere =
+                !numbers.focus.is_inside && ui.memory(|memory| memory.focused().is_some());
+            ui.data_mut(|data| {
+                data.insert_temp(id, numbers.focus);
+                data.insert_temp(elsewhere_id(), is_elsewhere);
+            });
             result
         });
         shown.inner
@@ -94,15 +111,22 @@ pub fn finish(
     numbers: &[&Response],
 ) -> bool {
     let button = ui.add_enabled(is_possible, button).on_hover_text(hint);
-    button.clicked() || (is_possible && is_entered(ui, numbers))
+    let is_here = numbers.iter().any(|number| takes_enter(number));
+    button.clicked() || (is_possible && is_entered(ui, is_here))
 }
 
-/// Whether Enter was pressed, and not for a list or a button somewhere else.
-fn is_entered(ui: &Ui, numbers: &[&Response]) -> bool {
-    let is_here = numbers
-        .iter()
-        .any(|number| number.has_focus() || number.lost_focus());
-    let is_free = is_here || ui.memory(|memory| memory.focused().is_none());
+/// Under which it is remembered whether something other than a number on the strip had the keyboard
+/// on the last frame.
+fn elsewhere_id() -> Id {
+    Id::unique("strip keyboard elsewhere")
+}
+
+/// Whether Enter was pressed, and either `is_here` or not for anything else.
+fn is_entered(ui: &Ui, is_here: bool) -> bool {
+    // A box drawn before the strip has let go by now of the Enter that ended the typing in it.
+    let was_elsewhere = || ui.data(|data| data.get_temp(elsewhere_id()).unwrap_or(false));
+    let is_nowhere = || ui.memory(|memory| memory.focused().is_none());
+    let is_free = is_here || (is_nowhere() && !was_elsewhere());
     is_free
         && !Popup::is_any_open(ui.ctx())
         && super::went_down(ui.ctx(), Key::Enter, Modifiers::is_none)

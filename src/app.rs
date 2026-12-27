@@ -1975,6 +1975,12 @@ impl Session {
                         self.pivot.reset();
                         None
                     }
+                    Some(Entry::Done) => {
+                        if !self.navigator.is_gripping() {
+                            self.selection.end_edit();
+                        }
+                        None
+                    }
                     Some(Entry::Mitre(entered)) => {
                         if let Some((mitring, cut)) = self.mitring.as_mut().zip(entered.cut) {
                             mitring.set_cut(cut);
