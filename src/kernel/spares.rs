@@ -5,10 +5,11 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use super::project_file::{self, Copied, trouble};
+use super::project_file::{self, Copied};
 use super::protocol::Found;
 use super::shape::Outcome;
 use super::timeline::Timeline;
+use crate::files::trouble;
 use crate::setup::Setup;
 
 const COPY: &str = "icad";

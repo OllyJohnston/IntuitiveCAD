@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use glam::{DVec2, DVec3};
 use rfd::FileDialog;
 use winit::application::ApplicationHandler;
@@ -19,6 +20,7 @@ use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::bodies::Bodies;
 use crate::copying;
+use crate::cut_list::pages::Handout;
 use crate::cut_list::parts::{Part as CutPart, Whereabouts};
 use crate::cut_list::planner::{CutList, Scope};
 use crate::cut_list::stock::Cuts;
@@ -32,6 +34,7 @@ use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
 use crate::mitring::Mitring;
 use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover, length_objection};
+use crate::paper::{self, PDF_FILES, Paper};
 use crate::pivot::Pivot;
 use crate::project::{Errand, Now, Project, Reply, Wish};
 use crate::recent::Recent;
@@ -125,6 +128,7 @@ pub enum AppEvent {
     CutListReady,
     /// The window for choosing a file is closed again.
     FileChosen(Option<PathBuf>),
+    CutListSaved(paper::Outcome),
 }
 
 /// The application before and after its window exists.
@@ -223,6 +227,10 @@ impl ApplicationHandler<AppEvent> for App {
             AppEvent::CutListReady => session.cut_list.take(),
             AppEvent::FileChosen(path) => {
                 session.file_chosen(path);
+                true
+            }
+            AppEvent::CutListSaved(outcome) => {
+                session.paper.hear(outcome, Instant::now());
                 true
             }
         };
@@ -356,6 +364,7 @@ struct Session {
     materials: MaterialPanel,
     swatches: Swatches,
     cut_list: CutList,
+    paper: Paper,
     /// Whether to start typing a new size as soon as the strip is there.
     enter_sizes: bool,
     marker: Marker,
@@ -449,6 +458,7 @@ impl Session {
             materials: MaterialPanel::default(),
             swatches,
             cut_list,
+            paper: Paper::default(),
             enter_sizes: false,
             marker: Marker::default(),
             focus: None,
@@ -667,6 +677,7 @@ impl Session {
     /// Goes on from whatever the user had to be told or asked.
     fn reply(&mut self, reply: Reply) {
         self.project.dismiss();
+        self.paper.dismiss();
         let now = now(&self.past, &self.setup, &self.kernel);
         if let Some(errand) = self.project.reply(reply, now) {
             self.run_errand(errand);
@@ -692,16 +703,49 @@ impl Session {
             Errand::LeaveApp => self.is_over = true,
             Errand::AskWhereToSave => {
                 let name = self.project.name();
-                self.ask_for_file(|dialog| dialog.set_file_name(name).save_file());
+                self.ask_for_project(|dialog| dialog.set_file_name(name).save_file());
             }
-            Errand::AskWhatToOpen => self.ask_for_file(FileDialog::pick_file),
+            Errand::AskWhatToOpen => self.ask_for_project(FileDialog::pick_file),
         }
     }
 
-    /// Shows the usual window for choosing a file. It has a thread of its own, as it only returns
-    /// once it is closed.
-    fn ask_for_file(&mut self, ask: impl FnOnce(FileDialog) -> Option<PathBuf> + Send + 'static) {
-        let (kind, endings) = PROJECT_FILES;
+    fn ask_for_project(
+        &mut self,
+        ask: impl FnOnce(FileDialog) -> Option<PathBuf> + Send + 'static,
+    ) {
+        let ask = |dialog| AppEvent::FileChosen(ask(dialog));
+        if !self.ask_for_file(PROJECT_FILES, ask) {
+            self.file_chosen(None);
+        }
+    }
+
+    /// Asks where to save the cut list as it is now, and does so.
+    fn save_cut_list(&mut self) {
+        let handout = Handout {
+            name: self.project.name(),
+            date: Local::now().format("%-d %B %Y").to_string(),
+            unit: self.setup.sheet.unit,
+            plans: self.cut_list.plans().to_vec(),
+            cuts: self.setup.cuts.clone(),
+            scope: self.cut_list.scope,
+        };
+        let is_asked = self.ask_for_file(PDF_FILES, move |dialog| {
+            let name = format!("{}.pdf", handout.name);
+            let chosen = dialog.set_file_name(name).save_file();
+            AppEvent::CutListSaved(paper::save(&handout, chosen, paper::open))
+        });
+        if !is_asked {
+            self.paper.hear(paper::Outcome::NotChosen, Instant::now());
+        }
+    }
+
+    /// Shows the usual window for choosing a file, and goes on with what `ask` does about it. That has
+    /// a thread of its own, as the window only returns once it is closed. Returns whether it could.
+    fn ask_for_file(
+        &self,
+        (kind, endings): (&str, &[&str]),
+        ask: impl FnOnce(FileDialog) -> AppEvent + Send + 'static,
+    ) -> bool {
         let mut dialog = FileDialog::new()
             .add_filter(kind, endings)
             .set_parent(&*self.window);
@@ -711,13 +755,15 @@ impl Session {
         let waker = self.waker.clone();
         let work = move || {
             // This only fails once the app has closed.
-            let _ = waker.send_event(AppEvent::FileChosen(ask(dialog)));
+            let _ = waker.send_event(ask(dialog));
         };
-        let thread = thread::Builder::new().name("file dialog".into());
-        if let Err(error) = thread.spawn(work) {
+        let thread = thread::Builder::new()
+            .name("file dialog".into())
+            .spawn(work);
+        if let Err(error) = &thread {
             log::error!(error:%; "File dialog could not be opened");
-            self.file_chosen(None);
         }
+        thread.is_ok()
     }
 
     /// Offers an event to the panels first, then to the camera.
@@ -1206,7 +1252,9 @@ impl Session {
         let mut on_materials = material_panel::Shown::default();
         let material_subject = MaterialPanel::is_open(&ctx).then(|| self.material_subject());
         let material_subject = material_subject.flatten();
-        let notice = self.project.notice();
+        let notice = self.project.notice().or_else(|| self.paper.notice());
+        let message = self.paper.message(Instant::now());
+        let mut is_to_save = false;
         let recent = self.recent.others(self.project.path());
         let is_carrying = self.navigator.is_carrying();
         let mut cut_from = Vec::new();
@@ -1543,10 +1591,25 @@ impl Session {
                 let room = cut_list::room(screen, compass, [bar, strip], left);
                 let (list, cuts) = (&mut self.cut_list, &mut self.setup.cuts);
                 follow_with(list, cuts, &self.bodies, &self.selection, &self.past);
-                cut_list::show(ctx, list, cuts, pointed_out, unit, room)
+                is_to_save |= self.paper.starts(list.is_up_to_date());
+                let message = message.as_ref().map(|(message, left)| {
+                    if let Some(left) = left {
+                        ctx.request_repaint_after(*left);
+                    }
+                    message.as_str()
+                });
+                cut_list::show(ctx, list, cuts, pointed_out, unit, room, message)
             });
-            if let Some(cutting) = &cutting {
-                cut_from.clone_from(&cutting.pointed_at);
+            match &cutting {
+                Some(cutting) => {
+                    cut_from.clone_from(&cutting.pointed_at);
+                    if cutting.is_to_save {
+                        // From the next frame on, the list has whatever was just typed.
+                        self.paper.ask();
+                        ctx.request_repaint();
+                    }
+                }
+                None => self.paper.never_mind(),
             }
             if let Some(objects) = &objects {
                 listed = objects.pointed_at.or(listed);
@@ -1791,6 +1854,9 @@ impl Session {
         }
         if let Some(reply) = reply {
             self.reply(reply);
+        }
+        if is_to_save {
+            self.save_cut_list();
         }
         if clears_recent {
             self.recent.clear();

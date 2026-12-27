@@ -287,6 +287,11 @@ impl Plan {
         }
     }
 
+    /// Whether there is anything to cut from yet.
+    pub fn has_stock(&self) -> bool {
+        !self.stock.piles.is_empty()
+    }
+
     /// Whether the user has moved anything, even if it could not stay there since.
     pub fn is_by_hand(&self) -> bool {
         self.by_hand.is_some()
@@ -358,6 +363,13 @@ impl CutList {
         &self.plans
     }
 
+    /// Whether that is for everything as it was when last followed.
+    pub fn is_up_to_date(&self) -> bool {
+        let is_shown = |(plan, job): (&Plan, &Job)| plan.is_of(job);
+        let mut shown = self.plans.iter().zip(&self.wanted);
+        self.plans.len() == self.wanted.len() && shown.all(is_shown)
+    }
+
     /// Whether there is nothing to cut at all.
     pub fn is_empty(&self) -> bool {
         self.parts.is_empty()
@@ -407,9 +419,7 @@ impl CutList {
             }
         }
         self.running = None;
-        let is_shown = |(plan, job): (&Plan, &Job)| plan.is_of(job);
-        let mut shown = self.plans.iter().zip(&self.wanted);
-        if self.plans.len() != self.wanted.len() || !shown.all(is_shown) {
+        if !self.is_up_to_date() {
             self.start();
         }
         true

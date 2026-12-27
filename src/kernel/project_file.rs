@@ -1,7 +1,7 @@
 //! Keeps a project in a file: every edit in its history, and whatever else is kept with it.
 
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::shape::Outcome;
 use super::timeline::Timeline;
 use crate::cut_list::stock::Cuts;
+use crate::files::{replace, trouble};
 use crate::setup::Setup;
 use crate::workspace::Workspace;
 
@@ -21,8 +22,6 @@ const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
 const NEWER: &str = "It was made with a newer version of IntuitiveCAD.";
 const UNWRITABLE: &str = "Something in the project cannot be put in a file.";
-/// What the name of a file ends with until all of it is there.
-const UNFINISHED: &str = "saving";
 
 /// What every version of the file starts with.
 #[derive(Deserialize)]
@@ -95,41 +94,6 @@ pub fn write_copy(
         log::warn!(error:%; "Project file could not be saved");
         trouble(&error, "The folder is no longer there.")
     })
-}
-
-/// Swaps a file for another once all of that is safely on the disk.
-fn replace(path: &Path, file: &[u8]) -> io::Result<()> {
-    if fs::metadata(path).is_ok_and(|there| there.permissions().readonly()) {
-        return Err(ErrorKind::ReadOnlyFilesystem.into());
-    }
-    let unfinished = path.with_added_extension(UNFINISHED);
-    let write = || {
-        let mut new = File::create(&unfinished)?;
-        new.write_all(file)?;
-        new.sync_all()?;
-        drop(new);
-        fs::rename(&unfinished, path)
-    };
-    write().inspect_err(|_| {
-        // It may not be there at all, and is of no use if it is.
-        let _ = fs::remove_file(&unfinished);
-    })
-}
-
-/// Why a file could not be used, in words for the user.
-pub fn trouble(error: &io::Error, gone: &str) -> String {
-    /// What Windows says of a file that another program has to itself.
-    const IN_USE: i32 = 32;
-    if error.raw_os_error() == Some(IN_USE) {
-        return "Another program is using the file.".into();
-    }
-    match error.kind() {
-        ErrorKind::NotFound => gone.into(),
-        ErrorKind::PermissionDenied => "Windows does not allow it there.".into(),
-        ErrorKind::ReadOnlyFilesystem => "The file is read-only.".into(),
-        ErrorKind::StorageFull => "The disk is full.".into(),
-        _ => format!("Windows says: {error}."),
-    }
 }
 
 /// Reads a project back, or says in words for the user why it cannot be.

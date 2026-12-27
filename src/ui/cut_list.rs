@@ -1,9 +1,9 @@
 //! The panel that shows how to cut every part from sheets or lengths.
 
 use egui::{
-    Align, Area, Button, Color32, FontId, Frame, Galley, Id, Layout, Painter, PointerButton, Pos2,
-    Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2,
-    WidgetInfo, WidgetText, pos2, vec2,
+    Align, Area, Button, Color32, FontId, Frame, Galley, Id, Label, Layout, Painter, PointerButton,
+    Pos2, Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui,
+    Vec2, WidgetInfo, WidgetText, pos2, vec2,
 };
 use glam::DVec2;
 use std::sync::Arc;
@@ -12,12 +12,17 @@ use super::icons::{Accent, Icon};
 use super::length_box;
 use super::move_strip::type_in_next;
 use super::{BACKDROP, MARGIN, PANEL_GAP};
+use crate::cut_list::hatching::hatches;
 use crate::cut_list::kind::{Across, Kind};
 use crate::cut_list::layout::{Place, Reason, Size};
 use crate::cut_list::parts::{Row, Whereabouts};
 use crate::cut_list::planner::{Cut, CutList, Drawing, Plan, Scope, Target};
 use crate::cut_list::stock::{
     Cuts, MOST_SHEETS, MOST_TRIM, Pile, SIDE_LIMITS, Supply, THICKEST_BLADE, size_of,
+};
+use crate::cut_list::wording::{
+    describe, describe_section, describe_size, describe_use, figures, names_of, noun, numbered,
+    trouble,
 };
 use crate::kernel::protocol::BodyId;
 use crate::units::LengthUnit;
@@ -156,6 +161,8 @@ pub struct Shown {
     pub area: Rect,
     /// The parts to pick out in the view.
     pub pointed_at: Vec<Whereabouts>,
+    /// Whether to save all of it as a PDF file.
+    pub is_to_save: bool,
 }
 
 /// Draws the panel at the right of `room`, in as much of that as it needs, and applies what was
@@ -167,6 +174,7 @@ pub fn show(
     seen: Option<BodyId>,
     unit: LengthUnit,
     room: Rect,
+    message: Option<&str>,
 ) -> Shown {
     let mut pointed_at = Vec::new();
     let width = room.width() - 2.0 * f32::from(PADDING);
@@ -178,6 +186,7 @@ pub fn show(
     let pointer = ctx.input(|input| input.pointer.latest_pos());
     let held_at = held.as_ref().zip(pointer);
     let can_move = list.scope == Scope::All;
+    let mut is_to_save = false;
     // Before its size is known, it would be moved over to make room for more than it takes.
     let area = Area::new(panel_id()).constrain(false);
     let area = area.fixed_pos(room.min).show(ctx, |ui| {
@@ -185,7 +194,13 @@ pub fn show(
         frame.inner_margin(PADDING).show(ui, |ui| {
             ui.set_width(width);
             title(ui, &mut list.scope);
-            blade_box(ui, &mut cuts.blade, unit);
+            is_to_save = top_row(ui, &mut cuts.blade, unit, !list.is_empty());
+            // In a scope, as it comes and goes above boxes that may be typed in.
+            ui.scope(|ui| {
+                if let Some(message) = message {
+                    ui.add(Label::new(RichText::new(message).color(GOOD)).truncate());
+                }
+            });
             if let Some(words) = nothing_to_show(list) {
                 ui.label(RichText::new(words).color(FAINT));
                 return;
@@ -231,6 +246,7 @@ pub fn show(
     Shown {
         area: area.response.rect,
         pointed_at,
+        is_to_save,
     }
 }
 
@@ -268,17 +284,33 @@ fn faint(words: impl Into<String>) -> RichText {
     RichText::new(words).color(FAINT).size(DETAIL_SIZE)
 }
 
-fn blade_box(ui: &mut Ui, blade: &mut f64, unit: LengthUnit) {
-    ui.horizontal(|ui| {
+/// The thickness of the blade to type over, and a button to save the list. Returns whether that was
+/// pressed.
+fn top_row(ui: &mut Ui, blade: &mut f64, unit: LengthUnit, has_parts: bool) -> bool {
+    let row = |ui: &mut Ui| {
         length_box::outline_boxes(ui);
-        ui.spacing_mut().interact_size = SIZE_BOX;
         let name = ui.label(faint("Blade thickness"));
         let (number, typed) = length_box::finished(ui, *blade, THICKEST_BLADE, unit);
         let number = number.labelled_by(name.id);
         number.on_hover_text("How much wood each cut turns into dust");
         *blade = typed.filter(|typed| *typed >= 0.0).unwrap_or(*blade);
+        let to_the_right = Layout::right_to_left(Align::Center);
+        ui.with_layout(to_the_right, |ui| {
+            let button = Button::new("Save as PDF").selected(true);
+            let button = ui.add_enabled(has_parts, button);
+            let button = button.on_hover_text("Saves what to buy and cut, ready to print");
+            let button = button.on_disabled_hover_text("There is nothing to cut yet");
+            button.clicked()
+        })
+        .inner
+    };
+    let is_pressed = ui.scope(|ui| {
+        // Before the row, for all of it to be as high.
+        ui.spacing_mut().interact_size = SIZE_BOX;
+        ui.horizontal(row).inner
     });
     ui.add_space(4.0);
+    is_pressed.inner
 }
 
 /// Every size that there is for all of the parts together: how many it takes, how many of those are
@@ -315,10 +347,8 @@ fn materials(ui: &mut Ui, plans: &[Plan], cuts: &mut Cuts, unit: LengthUnit) {
             let needed = needed.iter().find(|needed| needed.size == size);
             let (from_stock, bought) =
                 needed.map_or((0, 0), |needed| (needed.from_stock, needed.bought));
-            let long = if kind.is_length() { " long" } else { "" };
-            let (what, size) = (describe(&kind, unit), figures(&kind, size, unit));
             let count = from_stock + bought;
-            let what = format!("{count} × {what}, {size} {}{long}", unit.symbol());
+            let what = format!("{count} × {}", describe_size(&kind, size, unit));
             let color = |count: usize, some: Color32| if count == 0 { FAINT } else { some };
             materials_line(
                 ui,
@@ -383,33 +413,6 @@ fn materials_line(
     });
 }
 
-fn describe(kind: &Kind, unit: LengthUnit) -> String {
-    let material = kind.material.map_or("Mixed", Material::name);
-    format!("{material}, {}", describe_section(kind, unit))
-}
-
-fn describe_section(kind: &Kind, unit: LengthUnit) -> String {
-    let thickness = unit.describe(kind.thickness);
-    match kind.across {
-        None => format!("{thickness} thick"),
-        Some(Across::Round) => format!("{thickness} round"),
-        Some(Across::Flat(width)) => {
-            let [thickness, width] = [kind.thickness, width].map(|own| unit.figure(own));
-            format!("{thickness} × {width} {}", unit.symbol())
-        }
-    }
-}
-
-/// The size of something that is laid out, without the unit. Of a length, that is only how long it is.
-fn figures(kind: &Kind, size: Size, unit: LengthUnit) -> String {
-    let [length, width] = [size.length, size.width].map(|own| unit.figure(own as f64 / 1000.0));
-    if kind.is_length() {
-        length
-    } else {
-        format!("{length} × {width}")
-    }
-}
-
 /// Parts from the same sheets or lengths, and how to cut those.
 struct Shower<'a> {
     index: usize,
@@ -428,15 +431,6 @@ struct Shower<'a> {
 impl Shower<'_> {
     fn kind(&self) -> &Kind {
         &self.plan.group.kind
-    }
-
-    /// What to call one of those that parts are cut from.
-    fn noun(&self) -> &'static str {
-        if self.kind().is_length() {
-            "length"
-        } else {
-            "sheet"
-        }
     }
 
     fn show(&self, ui: &mut Ui, cuts: &mut Cuts, pointed_at: &mut Vec<Whereabouts>) {
@@ -529,7 +523,7 @@ impl Shower<'_> {
                 }
                 self.size_boxes(ui, &mut own.size);
                 let remove = Button::new("×").min_size(SMALL_BUTTON);
-                let purpose = format!("Remove this {}", self.noun());
+                let purpose = format!("Remove this {}", noun(self.kind()));
                 let remove = ui.add(remove).on_hover_text(&purpose);
                 remove.widget_info(|| WidgetInfo::labeled(Role::Button, true, &purpose));
                 if remove.clicked() {
@@ -613,13 +607,9 @@ impl Shower<'_> {
         side_box(ui, y, ("Width", "Width, across the grain"), self.unit);
     }
 
-    fn has_stock(&self) -> bool {
-        !self.plan.stock.piles.is_empty()
-    }
-
     /// Whether anything is still without a sheet or a length, and what to do about it.
     fn summary(&self, ui: &mut Ui) {
-        if !self.has_stock() {
+        if !self.plan.has_stock() {
             return;
         }
         let left_out = &self.plan.layout.left_out;
@@ -629,7 +619,7 @@ impl Shower<'_> {
             1 => "1 part does not fit".to_owned(),
             _ => format!("{count} parts do not fit"),
         };
-        let words = format!("{what}. Add another {}.", self.noun());
+        let words = format!("{what}. Add another {}.", noun(self.kind()));
         ui.label(RichText::new(words).color(BAD).size(DETAIL_SIZE));
     }
 
@@ -641,7 +631,7 @@ impl Shower<'_> {
         cuts: &mut Cuts,
         pointed_at: &mut Vec<Whereabouts>,
     ) {
-        let trouble = self.trouble(index, row);
+        let trouble = trouble(self.plan, index);
         let height = trouble
             .as_ref()
             .map_or(ROW_HEIGHT, |_| ROW_HEIGHT + REASON_HEIGHT);
@@ -722,33 +712,10 @@ impl Shower<'_> {
         format!("{length} × {width} {}", self.unit.symbol())
     }
 
-    /// Why some of the parts are left out.
-    fn trouble(&self, index: usize, row: &Row) -> Option<String> {
-        if row.is_against_grain {
-            let way = if self.kind().is_length() {
-                "across its length"
-            } else {
-                "through its thickness"
-            };
-            return Some(format!("The grain runs {way}"));
-        }
-        let noun = self.noun();
-        // With nothing to cut from yet, there is nothing wrong with any of them.
-        let left_out = self.plan.left_out(index);
-        let (count, reason) = left_out.filter(|_| self.has_stock())?;
-        Some(match reason {
-            Reason::TooLong => format!("Longer than any of these {noun}s"),
-            Reason::TooWide => format!("Wider than any of these {noun}s"),
-            Reason::AgainstGrain => "Only fits across the grain".into(),
-            Reason::NoRoom if count < row.parts.len() => format!("No room for {count} of them"),
-            Reason::NoRoom => format!("No room on the {noun}s you have"),
-        })
-    }
-
     fn sheets(&self, ui: &mut Ui, cuts: &mut Cuts, pointed_at: &mut Vec<Whereabouts>) {
         let is_length = self.kind().is_length();
         if self.drawings.is_empty() {
-            ui.label(faint(match (self.has_stock(), is_length) {
+            ui.label(faint(match (self.plan.has_stock(), is_length) {
                 (true, true) => "Nothing here can be cut from these lengths.",
                 (true, false) => "Nothing here can be cut from these sheets.",
                 (false, true) => "Add the lengths this comes in, and any you have in stock. The best cuts and how many to buy are worked out here.",
@@ -822,16 +789,14 @@ impl Shower<'_> {
                 (_, true) => ", to buy",
                 (_, false) => ", in stock",
             };
-            let which = numbered(self.kind().is_length(), before, drawing.count);
+            let which = numbered(self.kind(), before, drawing.count);
             let which = format!("{which}: {size}{from}");
             ui.label(RichText::new(which).size(DETAIL_SIZE).color(BRIGHT));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let used = 100.0 * sheet.used();
                 let (words, color) = match (drawing.is_blank(), drawing.is_extra) {
                     (true, true) => ("One more".into(), FAINT),
                     (true, false) => ("Not used".into(), FAINT),
-                    (false, _) if used < 1.0 => ("Under 1% used".into(), GOOD),
-                    (false, _) => (format!("{used:.0}% used"), GOOD),
+                    (false, _) => (describe_use(sheet.used()), GOOD),
                 };
                 ui.label(RichText::new(words).size(DETAIL_SIZE).color(color));
             });
@@ -1028,7 +993,7 @@ impl Shower<'_> {
             }
             is_chosen
         };
-        let noun = self.noun();
+        let noun = noun(self.kind());
         if !self.can_move {
             let name = format!("Move to another {noun}");
             row(false, &name, "Choose All objects first");
@@ -1066,33 +1031,10 @@ impl Shower<'_> {
 
 /// Hatches the edges of a sheet that are trimmed off around the `room` that this leaves.
 fn hatch_around(painter: &Painter, sheet: Rect, room: Rect) {
-    let beside = Rect::from_x_y_ranges(sheet.x_range(), room.y_range());
-    let edges = [
-        sheet.with_max_y(room.top()),
-        sheet.with_min_y(room.bottom()),
-        beside.with_max_x(room.left()),
-        beside.with_min_x(room.right()),
-    ];
-    let start = sheet.min.x + sheet.min.y;
     let line = Stroke::new(1.0, TRIM_LINES);
-    for edge in edges.into_iter().filter(|edge| edge.is_positive()) {
-        // Every line has the same sum of x and y all along, so that those of all edges match up.
-        let first = ((edge.min.x + edge.min.y - start) / HATCH_GAP).ceil() as i32;
-        let last = ((edge.max.x + edge.max.y - start) / HATCH_GAP).floor() as i32;
-        for nth in first..=last {
-            let sum = start + nth as f32 * HATCH_GAP;
-            let left = edge.left().max(sum - edge.bottom());
-            let right = edge.right().min(sum - edge.top());
-            let ends = [left, right].map(|x| pos2(x, sum - x));
-            painter.line_segment(ends, line);
-        }
+    for ends in hatches(sheet, room, HATCH_GAP) {
+        painter.line_segment(ends, line);
     }
-}
-
-fn names_of(cut: &Cut<'_>) -> String {
-    let mut names: Vec<_> = cut.parts.iter().map(|(_, name)| *name).collect();
-    names.dedup();
-    names.join(", ")
 }
 
 /// Says something next to the pointer.
@@ -1176,17 +1118,6 @@ fn side_box(ui: &mut Ui, side: &mut f64, (name, purpose): (&str, &str), unit: Le
     let typed = typed.filter(|typed| *typed >= SIDE_LIMITS.0);
     *side = typed.unwrap_or(*side);
     number.on_hover_text(purpose);
-}
-
-/// Which ones a drawing is of, given how many there were before it.
-fn numbered(is_length: bool, before: usize, count: usize) -> String {
-    let noun = if is_length { "Length" } else { "Sheet" };
-    let (first, last) = (before + 1, before + count);
-    match count {
-        1 => format!("{noun} {first}"),
-        2 => format!("{noun}s {first} and {last}"),
-        _ => format!("{noun}s {first} to {last}"),
-    }
 }
 
 /// Words cut short to fit.
@@ -1273,6 +1204,8 @@ mod tests {
         seen: Option<BodyId>,
         pointed_at: Vec<BodyId>,
         room: Rect,
+        message: Option<&'static str>,
+        saves: usize,
     }
 
     impl Rig {
@@ -1314,6 +1247,8 @@ mod tests {
                 seen: None,
                 pointed_at: Vec::new(),
                 room: Rect::from_min_size(corner, vec2(FULL_WIDTH, 600.0)),
+                message: None,
+                saves: 0,
             };
             // Until it is there for good, it is still a little transparent.
             for _ in 0..4 {
@@ -1332,7 +1267,8 @@ mod tests {
                 let parts = &self.parts;
                 self.list.follow(&bodies, &self.cuts, |_| parts.clone());
                 let (list, cuts) = (&mut self.list, &mut self.cuts);
-                let shown = show(ctx, list, cuts, self.seen, UNIT, self.room);
+                let shown = show(ctx, list, cuts, self.seen, UNIT, self.room, self.message);
+                self.saves += usize::from(shown.is_to_save);
                 assert!(self.room.expand(0.5).contains_rect(shown.area), "{shown:?}");
                 self.pointed_at = shown.pointed_at.iter().map(|at| at.body).collect();
             });
@@ -1341,7 +1277,9 @@ mod tests {
         /// Waits for the cut list to be worked out as well.
         fn settle(&mut self) {
             self.with(|screen, ui| screen.settle(ui));
-            while self.woken.recv_timeout(Duration::from_millis(100)).is_ok() {
+            while !self.list.is_up_to_date() {
+                let soon = Duration::from_secs(20);
+                self.woken.recv_timeout(soon).expect("an answer");
                 self.list.take();
                 self.with(|screen, ui| screen.settle(ui));
             }
@@ -1909,6 +1847,32 @@ mod tests {
     }
 
     #[test]
+    fn a_blue_button_saves_the_list_once_there_is_one() {
+        let mut empty = Rig::new(&[]);
+        empty.with(|screen, ui| screen.click("Save as PDF", 0, ui));
+        assert_eq!(empty.saves, 0);
+        let mut rig = Rig::bookcase();
+        rig.with(|screen, ui| screen.click("Save as PDF", 0, ui));
+        assert_eq!(rig.saves, 1);
+        let blade = rig.screen.space_of("Blade thickness", 0);
+        let button = rig.screen.space_of("Save as PDF", 0);
+        let aside = blade.center().y - button.center().y;
+        assert!(aside.abs() < 1.5, "{aside}");
+
+        // What was being typed counts as well.
+        rig.with(|screen, ui| screen.click("3", 0, ui));
+        rig.with(|screen, ui| {
+            screen.type_in("5", ui);
+            screen.click("Save as PDF", 0, ui);
+        });
+        assert_eq!((rig.saves, rig.cuts.blade), (2, 5.0));
+
+        rig.message = Some("Saved as Bookcase.pdf");
+        rig.settle();
+        assert!(rig.screen.shows("Saved as Bookcase.pdf"));
+    }
+
+    #[test]
     fn it_keeps_to_the_room_there_is() {
         let screen = Rect::from_min_size(Pos2::ZERO, crate::ui::SMALLEST_WINDOW);
         let bar = Rect::from_min_max(pos2(20.0, 352.0), pos2(820.0, 400.0));
@@ -1927,6 +1891,11 @@ mod tests {
             rig.room = room;
             rig.settle();
             assert!(rig.screen.shows("Oak, 18 mm thick"));
+            let button = rig.screen.space_of("Save as PDF", 0);
+            let blade = rig.screen.space_of("Blade thickness", 0);
+            // There is a box between them.
+            assert!(button.left() > blade.right() + SIZE_BOX.x, "{button:?}");
+            assert!(room.contains_rect(button), "{button:?} {room:?}");
             let row = rig.screen.space_of("Side", 0);
             assert!(room.contains_rect(row), "{row:?} {room:?}");
         }
