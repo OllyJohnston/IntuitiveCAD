@@ -47,6 +47,13 @@ impl Size {
     pub(super) fn grown(self, by: i64) -> Self {
         Self::new(self.length + by, self.width + by)
     }
+
+    /// What is left once `trim` is cut off both ends and both sides. That is next to nothing rather
+    /// than nothing at all if there is too much to cut off.
+    pub fn trimmed(self, trim: Self) -> Self {
+        let left = |side: i64, trim: i64| (side - 2 * trim).max(1);
+        Self::new(left(self.length, trim.length), left(self.width, trim.width))
+    }
 }
 
 /// Pieces of one size.
@@ -70,8 +77,17 @@ impl Pieces {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pile {
     pub size: Size,
+    /// What to cut off each end and each side before anything else.
+    pub trim: Size,
     /// `None` for ones to buy, as many as it takes.
     pub count: Option<usize>,
+}
+
+impl Pile {
+    /// How much of a sheet there is to cut from.
+    fn room(&self) -> Size {
+        self.size.trimmed(self.trim)
+    }
 }
 
 /// All that there is to cut from.
@@ -97,6 +113,13 @@ impl Stock {
         is_bought.then_some(true)
     }
 
+    /// What to cut off a sheet of this size.
+    pub fn trim_of(&self, size: Size) -> Size {
+        let mut piles = self.piles.iter();
+        let pile = piles.find(|pile| pile.size == size);
+        pile.map_or_else(Size::default, |pile| pile.trim)
+    }
+
     fn is_bought(&self, pile: usize) -> bool {
         self.piles[pile].count.is_none()
     }
@@ -117,15 +140,22 @@ pub struct Place {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sheet {
+    /// Before anything is trimmed off.
     pub size: Size,
+    pub trim: Size,
     pub is_bought: bool,
-    /// Each with which of the sizes it is.
+    /// Each with which of the sizes it is, and where in the room that trimming leaves.
     pub pieces: Vec<(usize, Place)>,
     /// The largest first.
     pub left_over: Vec<Place>,
 }
 
 impl Sheet {
+    /// How much of it there is to cut from.
+    pub fn room(&self) -> Size {
+        self.size.trimmed(self.trim)
+    }
+
     /// How much of the sheet ends up in pieces, from 0 to 1.
     pub fn used(&self) -> f64 {
         let used: i128 = self.pieces.iter().map(|(_, own)| own.size.area()).sum();
@@ -204,14 +234,16 @@ fn smallest_for(sheet: Sheet, stock: &Stock, pieces: &[Pieces]) -> Sheet {
         .iter()
         .map(|own| own.count as i128 * own.size.area())
         .sum();
-    let is_candidate = |size: &Size| size.area() < sheet.size.area() && size.area() >= needed;
-    let bought = stock.piles.iter().filter(|pile| pile.count.is_none());
-    let mut sizes: Vec<_> = bought.map(|pile| pile.size).filter(is_candidate).collect();
-    sizes.sort_by_key(|size| size.area());
-    let smaller = sizes.into_iter().find_map(|size| {
+    let is_candidate = |pile: &&Pile| {
+        let is_smaller = pile.size.area() < sheet.size.area();
+        pile.count.is_none() && is_smaller && pile.size.area() >= needed
+    };
+    let mut piles: Vec<_> = stock.piles.iter().filter(is_candidate).collect();
+    piles.sort_by_key(|pile| pile.size.area());
+    let smaller = piles.into_iter().find_map(|pile| {
         let count = Some(1);
         let one = Stock {
-            piles: vec![Pile { size, count }],
+            piles: vec![Pile { count, ..*pile }],
             blade: stock.blade,
         };
         let layout = lay_out(&one, &own);
@@ -231,7 +263,7 @@ fn objection(stock: &Stock, own: Pieces) -> Option<Reason> {
         .piles
         .iter()
         .filter(|pile| pile.count != Some(0))
-        .map(|pile| pile.size)
+        .map(Pile::room)
         .collect();
     sizes.sort_by_key(|size| Reverse(size.area()));
     let mut reasons = Vec::new();
@@ -245,8 +277,9 @@ fn objection(stock: &Stock, own: Pieces) -> Option<Reason> {
     Some(reason.unwrap_or(Reason::NoRoom))
 }
 
-pub(super) fn objection_to(sheet: Size, own: Pieces) -> Option<Reason> {
-    let room = sheet.grown(SLACK);
+/// Why a piece would not even fit in this much room if nothing else was there.
+pub(super) fn objection_to(room: Size, own: Pieces) -> Option<Reason> {
+    let room = room.grown(SLACK);
     let turned = own.size.turned();
     if own.size.fits_in(room) || own.can_turn && turned.fits_in(room) {
         return None;
@@ -567,8 +600,8 @@ impl Attempt {
     /// nothing in stock will do.
     fn next_pile(&self, stock: &Stock, piece: Pieces, opening: Opening) -> Option<usize> {
         let fits = |pile: &usize| {
-            let size = stock.piles[*pile].size;
-            objection_to(size, piece).is_none() && !self.is_out_of(stock, *pile)
+            let room = stock.piles[*pile].room();
+            objection_to(room, piece).is_none() && !self.is_out_of(stock, *pile)
         };
         let area = |pile: &usize| stock.piles[*pile].size.area();
         let best = |is_bought: bool| {
@@ -591,7 +624,7 @@ impl Attempt {
     fn add_sheet(&mut self, stock: &Stock, pile: usize) {
         let whole = Place {
             at: Size::default(),
-            size: stock.piles[pile].size.grown(stock.blade + SLACK),
+            size: stock.piles[pile].room().grown(stock.blade + SLACK),
         };
         self.free.push((self.sheets.len(), whole));
         self.sheets.push(Open {
@@ -697,8 +730,8 @@ impl Attempt {
         });
         let left_over = self.free.iter().filter_map(|(sheet, place)| {
             let own = &self.sheets[*sheet];
-            let sheet = stock.piles[own.pile].size;
-            left_of(sheet, stock.blade, *place).filter(|_| !own.pieces.is_empty())
+            let room = stock.piles[own.pile].room();
+            left_of(room, stock.blade, *place).filter(|_| !own.pieces.is_empty())
         });
         Score {
             missing: Reverse(self.missing.iter().sum()),
@@ -720,6 +753,7 @@ impl Attempt {
         let sheets = self.sheets.into_iter().map(|Open { pile, pieces }| {
             let sheet = Sheet {
                 size: stock.piles[pile].size,
+                trim: stock.piles[pile].trim,
                 is_bought: stock.is_bought(pile),
                 pieces: pieces.into_iter().map(really).collect(),
                 left_over: Vec::new(),
@@ -729,7 +763,7 @@ impl Attempt {
         let mut sheets: Vec<_> = sheets.collect();
         for (sheet, place) in self.free {
             let (_, sheet) = &mut sheets[sheet];
-            let left = left_of(sheet.size, stock.blade, place);
+            let left = left_of(sheet.room(), stock.blade, place);
             sheet.left_over.extend(left);
         }
         sheets.retain(|(_, sheet)| !sheet.pieces.is_empty());
@@ -742,12 +776,12 @@ impl Attempt {
     }
 }
 
-/// What there really is of a free place once it is cut off.
-pub(super) fn left_of(sheet: Size, blade: i64, Place { at, size }: Place) -> Option<Place> {
-    let end = |at: i64, size: i64, sheet: i64| (at + size - blade).min(sheet) - at;
+/// What there really is of a free place once it is cut off, with this much `room` on the sheet.
+pub(super) fn left_of(room: Size, blade: i64, Place { at, size }: Place) -> Option<Place> {
+    let end = |at: i64, size: i64, room: i64| (at + size - blade).min(room) - at;
     let size = Size::new(
-        end(at.length, size.length, sheet.length),
-        end(at.width, size.width, sheet.width),
+        end(at.length, size.length, room.length),
+        end(at.width, size.width, room.width),
     );
     (size.length >= DUST && size.width >= DUST).then_some(Place { at, size })
 }
@@ -767,6 +801,7 @@ mod tests {
     fn having(piles: &[(Size, usize)]) -> Stock {
         let piles = piles.iter().map(|&(size, count)| Pile {
             size,
+            trim: Size::default(),
             count: Some(count),
         });
         Stock {
@@ -778,7 +813,11 @@ mod tests {
     /// The same, with sizes that can be bought as well.
     fn buying(piles: &[(Size, usize)], sizes: &[Size]) -> Stock {
         let mut stock = having(piles);
-        let to_buy = sizes.iter().map(|&size| Pile { size, count: None });
+        let to_buy = sizes.iter().map(|&size| Pile {
+            size,
+            trim: Size::default(),
+            count: None,
+        });
         stock.piles.extend(to_buy);
         stock
     }
@@ -870,15 +909,15 @@ mod tests {
             for Place { at, size } in &all {
                 assert!(at.length >= 0 && at.width >= 0);
                 let end = Size::new(at.length + size.length, at.width + size.width);
-                assert!(end.fits_in(sheet.size.grown(SLACK)), "{end:?}");
+                assert!(end.fits_in(sheet.room().grown(SLACK)), "{end:?}");
             }
             assert!(can_be_cut(all, stock.blade), "{sheet:?}");
             // The user may go on from here.
             let pieces: Vec<_> = sheet.pieces.iter().map(|(_, place)| *place).collect();
-            assert!(placing::can_be_cut(sheet.size, &pieces, stock.blade));
-            let left = placing::left_over(sheet.size, &pieces, stock.blade);
+            assert!(placing::can_be_cut(sheet.room(), &pieces, stock.blade));
+            let left = placing::left_over(sheet.room(), &pieces, stock.blade);
             let all: Vec<_> = pieces.into_iter().chain(left).collect();
-            assert!(placing::can_be_cut(sheet.size, &all, stock.blade));
+            assert!(placing::can_be_cut(sheet.room(), &all, stock.blade));
         }
         for (index, count, _) in &layout.left_out {
             counts[*index] += count;
@@ -1069,6 +1108,7 @@ mod tests {
         // A frame, with a leg from an offcut.
         let mut sizes = lengths(&[2400, 3600]);
         sizes.piles.push(Pile {
+            trim: Size::default(),
             size: mm(1000, 1),
             count: Some(1),
         });
@@ -1116,5 +1156,42 @@ mod tests {
         assert!(full.count() < layout.sheets.len());
         let many = checked(&plenty(), &[plain(50, 40, 3000)]);
         assert_eq!(many.sheets.len(), 3);
+    }
+
+    #[test]
+    fn nothing_is_cut_from_what_is_trimmed_off() {
+        let trimmed = |length: i64, width: i64, sheets: &[Size]| {
+            let mut stock = buying(&[], sheets);
+            stock.piles[0].trim = mm(length, width);
+            stock
+        };
+        let sheet = mm(1000, 500);
+        // It would have the whole sheet to itself, but for its edges.
+        for (stock, piece, left_out) in [
+            (trimmed(0, 0, &[sheet]), (1000, 500), None),
+            (trimmed(10, 10, &[sheet]), (980, 480), None),
+            (trimmed(10, 10, &[sheet]), (981, 480), Some(Reason::TooLong)),
+            (trimmed(10, 10, &[sheet]), (980, 481), Some(Reason::TooWide)),
+            // Only the ends of a length are trimmed.
+            (trimmed(10, 0, &[sheet]), (980, 500), None),
+            (trimmed(600, 600, &[sheet]), (5, 5), Some(Reason::TooLong)),
+        ] {
+            let layout = checked(&stock, &[grained(piece.0, piece.1, 1)]);
+            let found = layout.left_out.first().map(|(.., reason)| *reason);
+            assert_eq!(found, left_out, "{piece:?}");
+            if let Some(own) = layout.sheets.first() {
+                assert_eq!((own.size, own.trim), (sheet, stock.piles[0].trim));
+            }
+        }
+        // What to buy is the whole sheet, and a smaller one only does if it does once trimmed.
+        let sizes = [mm(500, 500), sheet];
+        for (trim, expected) in [(0, sizes[0]), (10, sizes[1])] {
+            let layout = checked(&trimmed(trim, trim, &sizes), &[grained(490, 490, 1)]);
+            assert_eq!(bought(&layout), [expected], "{trim}");
+        }
+        // The second no longer goes beside the first.
+        let two = [grained(490, 400, 2)];
+        assert_eq!(checked(&trimmed(0, 0, &[sheet]), &two).sheets.len(), 1);
+        assert_eq!(checked(&trimmed(10, 10, &[sheet]), &two).sheets.len(), 2);
     }
 }

@@ -13,6 +13,8 @@ use super::layout::{self, Size, Stock};
 pub const SIDE_LIMITS: (f64, f64) = (1.0, 100_000.0);
 pub const THICKEST_BLADE: f64 = 50.0;
 pub const MOST_SHEETS: u32 = 9999;
+/// In millimetres.
+pub const MOST_TRIM: f64 = 1000.0;
 /// Lengths are laid out like sheets that are this wide, as each is always cut right through.
 pub const LANE: i64 = 1000;
 const USUAL_BLADE: f64 = 3.0;
@@ -29,6 +31,10 @@ pub struct Pile {
     /// How many to draw at least, even if it takes fewer.
     #[serde(default = "one")]
     pub number: u32,
+    /// How much to cut off every edge first, as those may be rough, or off both ends of a length. In
+    /// millimetres.
+    #[serde(default)]
+    pub trim: f64,
 }
 
 fn one() -> u32 {
@@ -88,7 +94,9 @@ impl Supply {
             let is_bought = own.in_stock == 0 || own.number > own.in_stock || is_largest;
             let in_stock = (own.in_stock > 0).then_some(Some(own.in_stock as usize));
             let counts = in_stock.into_iter().chain(is_bought.then_some(None));
-            counts.map(move |count| layout::Pile { size, count })
+            let trim = whole(own.trim);
+            let trim = Size::new(trim, if self.kind.is_length() { 0 } else { trim });
+            counts.map(move |count| layout::Pile { size, trim, count })
         });
         Stock {
             piles: piles.collect(),
@@ -102,6 +110,7 @@ impl Supply {
             size: DVec2::ZERO,
             in_stock: 0,
             number: 1,
+            trim: 0.0,
         });
     }
 
@@ -199,7 +208,9 @@ impl Cuts {
         let is_sound = |supply: &Supply| {
             let is_pile = |own: &Pile| {
                 let mut sides = own.size.to_array().into_iter();
-                sides.all(is_side) && own.in_stock.max(own.number) <= MOST_SHEETS
+                sides.all(is_side)
+                    && own.in_stock.max(own.number) <= MOST_SHEETS
+                    && (0.0..=MOST_TRIM).contains(&own.trim)
             };
             let mut by_hand = supply.by_hand.iter();
             supply.kind.is_usable()
@@ -239,6 +250,7 @@ mod tests {
             size: DVec2::new(length, width),
             in_stock,
             number: 1,
+            trim: 0.0,
         }
     }
 
@@ -363,7 +375,11 @@ mod tests {
         let size = Size::new(2_400_000, LANE);
         assert_eq!(
             supply.to_stock(3.0).piles,
-            [layout::Pile { size, count: None }]
+            [layout::Pile {
+                size,
+                trim: Size::default(),
+                count: None
+            }]
         );
         cuts.change(supply.clone());
         let about = |across| Kind { across, ..BATTEN };
@@ -426,6 +442,34 @@ mod tests {
             let mut cuts = Cuts::default();
             cuts.cut_from_lengths(Kind { across, ..BATTEN }, true);
             assert!(!cuts.is_usable(), "{width}");
+        }
+    }
+
+    #[test]
+    fn sheets_are_trimmed_all_round_and_lengths_at_both_ends() {
+        for (kind, trim) in [
+            (sheets(None, 18.0), Size::new(10_500, 10_500)),
+            (BATTEN, Size::new(10_500, 0)),
+        ] {
+            let mut supply = Supply::usual(kind);
+            let trimmed = Pile {
+                trim: 10.5,
+                ..pile(2400.0, 1200.0, 1)
+            };
+            supply.own = vec![trimmed];
+            let stock = supply.to_stock(3.0);
+            assert!(stock.piles.iter().all(|own| own.trim == trim), "{kind:?}");
+            assert_eq!(stock.piles.len(), 2, "one that there is, and any to buy");
+        }
+        for (trim, is_usable) in [(0.0, true), (MOST_TRIM, true), (-1.0, false), (1e6, false)] {
+            let mut supply = Supply::usual(BATTEN);
+            supply.own = vec![Pile {
+                trim,
+                ..pile(2400.0, 0.0, 1)
+            }];
+            let mut cuts = Cuts::default();
+            cuts.change(supply);
+            assert_eq!(cuts.is_usable(), is_usable, "{trim}");
         }
     }
 }

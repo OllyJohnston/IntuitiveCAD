@@ -1,8 +1,8 @@
 //! The panel that shows how to cut every part from sheets or lengths.
 
 use egui::{
-    Align, Area, Button, Color32, FontId, Frame, Galley, Id, Layout, PointerButton, Pos2, Rect,
-    Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2,
+    Align, Area, Button, Color32, FontId, Frame, Galley, Id, Layout, Painter, PointerButton, Pos2,
+    Rect, Response, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2,
     WidgetInfo, WidgetText, pos2, vec2,
 };
 use glam::DVec2;
@@ -17,7 +17,7 @@ use crate::cut_list::layout::{Place, Reason, Size};
 use crate::cut_list::parts::{Row, Whereabouts};
 use crate::cut_list::planner::{Cut, CutList, Drawing, Plan, Scope, Target};
 use crate::cut_list::stock::{
-    Cuts, MOST_SHEETS, Pile, SIDE_LIMITS, Supply, THICKEST_BLADE, size_of,
+    Cuts, MOST_SHEETS, MOST_TRIM, Pile, SIDE_LIMITS, Supply, THICKEST_BLADE, size_of,
 };
 use crate::kernel::protocol::BodyId;
 use crate::units::LengthUnit;
@@ -25,6 +25,8 @@ use crate::viewport::finish::Material;
 
 const PADDING: i8 = 10;
 const SPACING: f32 = 16.0;
+/// Between the lines over what is trimmed off, from one to the next along an edge.
+const HATCH_GAP: f32 = 5.0;
 /// Of the parts, and of the sheets beside them. In a narrow window, they are below them instead.
 const PARTS_WIDTH: f32 = 252.0;
 const SHEET_WIDTH: f32 = 332.0;
@@ -39,6 +41,7 @@ const REASON_HEIGHT: f32 = 16.0;
 const SIZE_BOX: Vec2 = Vec2::new(86.0, 22.0);
 /// Of a sheet, with how many of them on the same line.
 const SIDE_BOX: Vec2 = Vec2::new(78.0, 22.0);
+const TRIM_BOX: Vec2 = Vec2::new(62.0, 22.0);
 const COUNT_BOX: Vec2 = Vec2::new(40.0, 22.0);
 const SMALL_BUTTON: Vec2 = Vec2::splat(20.0);
 /// Between a number and the buttons on either side of it.
@@ -58,6 +61,7 @@ const DETAIL_SIZE: f32 = 12.0;
 const PIECE_SIZE: f32 = 11.0;
 
 const BRIGHT: Color32 = Color32::from_rgb(235, 237, 242);
+const TRIM_LINES: Color32 = Color32::from_rgb(120, 126, 140);
 const FAINT: Color32 = Color32::from_rgb(150, 153, 162);
 const EDGE: Color32 = Color32::from_rgb(70, 74, 86);
 const SHEET_FILL: Color32 = Color32::from_rgb(34, 37, 45);
@@ -532,7 +536,11 @@ impl Shower<'_> {
                     removed = Some(index);
                 }
             });
-            self.number(ui, own, to_count == Some(index));
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().interact_size.y = COUNT_BOX.y;
+                self.number(ui, own, to_count == Some(index));
+                self.trim(ui, &mut own.trim);
+            });
             ui.add_space(4.0);
         }
         if let Some(index) = removed {
@@ -576,6 +584,22 @@ impl Shower<'_> {
             let (number, changed) = counter.show(ui);
             number.labelled_by(name.id);
             own.number = changed.unwrap_or(own.number);
+        });
+    }
+
+    fn trim(&self, ui: &mut Ui, trim: &mut f64) {
+        let purpose = if self.kind().is_length() {
+            "How much to cut off both ends first, if they are rough"
+        } else {
+            "How much to cut off every edge first, if they are rough"
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = COUNTER_GAP;
+            ui.spacing_mut().interact_size = TRIM_BOX;
+            let name = ui.label("Trim").on_hover_text(purpose);
+            let (number, typed) = length_box::finished(ui, *trim, MOST_TRIM, self.unit);
+            number.labelled_by(name.id).on_hover_text(purpose);
+            *trim = typed.filter(|typed| *typed >= 0.0).unwrap_or(*trim);
         });
     }
 
@@ -832,8 +856,11 @@ impl Shower<'_> {
         let painter = ui.painter();
         painter.rect_filled(space, 0.0, SHEET_FILL);
         painter.rect_stroke(space, 0.0, Stroke::new(1.0, EDGE), StrokeKind::Outside);
+        // Going by the space, which was rounded, leaves no trace of an edge if nothing is trimmed off.
+        let room = space.shrink2(to_scale(sheet.trim).min(space.size() / 2.0));
+        hatch_around(painter, space, room);
         let on_screen = |Place { at, size }: Place| {
-            Rect::from_min_size(space.min + to_scale(at), to_scale(size)).intersect(space)
+            Rect::from_min_size(room.min + to_scale(at), to_scale(size)).intersect(space)
         };
         for place in &sheet.left_over {
             let own = on_screen(*place);
@@ -854,7 +881,7 @@ impl Shower<'_> {
         }
         if let Some((held, at)) = self.held_at {
             let is_over = space.contains(at) && ui.clip_rect().contains(at);
-            let from_corner = (at - space.min) / scale;
+            let from_corner = (at - room.min) / scale;
             let wish = Size::new(
                 from_corner.x as i64 - held.grip.length,
                 from_corner.y as i64 - held.grip.width,
@@ -1033,6 +1060,31 @@ impl Shower<'_> {
             {
                 self.move_part(cuts, part, drawing.target, place);
             }
+        }
+    }
+}
+
+/// Hatches the edges of a sheet that are trimmed off around the `room` that this leaves.
+fn hatch_around(painter: &Painter, sheet: Rect, room: Rect) {
+    let beside = Rect::from_x_y_ranges(sheet.x_range(), room.y_range());
+    let edges = [
+        sheet.with_max_y(room.top()),
+        sheet.with_min_y(room.bottom()),
+        beside.with_max_x(room.left()),
+        beside.with_min_x(room.right()),
+    ];
+    let start = sheet.min.x + sheet.min.y;
+    let line = Stroke::new(1.0, TRIM_LINES);
+    for edge in edges.into_iter().filter(|edge| edge.is_positive()) {
+        // Every line has the same sum of x and y all along, so that those of all edges match up.
+        let first = ((edge.min.x + edge.min.y - start) / HATCH_GAP).ceil() as i32;
+        let last = ((edge.max.x + edge.max.y - start) / HATCH_GAP).floor() as i32;
+        for nth in first..=last {
+            let sum = start + nth as f32 * HATCH_GAP;
+            let left = edge.left().max(sum - edge.bottom());
+            let right = edge.right().min(sum - edge.top());
+            let ends = [left, right].map(|x| pos2(x, sum - x));
+            painter.line_segment(ends, line);
         }
     }
 }
@@ -1237,6 +1289,7 @@ mod tests {
                 size: DVec2::from(*size),
                 in_stock: 1,
                 number: 1,
+                trim: 0.0,
             }));
             cuts.change(sheets);
             let (wake, woken) = crossbeam_channel::unbounded();
@@ -1348,6 +1401,12 @@ mod tests {
             button.expect("a button").1
         }
 
+        /// Does the same with how much to trim off the first size.
+        fn enter_trim(&mut self, text: &str) {
+            let name = self.screen.space_of("Trim", 0);
+            self.enter_at(name.right_center() + vec2(20.0, 0.0), text);
+        }
+
         /// Does the same with how many of the first size are in stock.
         fn enter_stock(&mut self, text: &str) {
             let stock = self.below("Stock").1.center();
@@ -1441,6 +1500,7 @@ mod tests {
             size,
             in_stock: 0,
             number: 1,
+            trim: 0.0,
         };
         assert_eq!(own, [pile]);
         for words in [
@@ -1609,6 +1669,7 @@ mod tests {
             size,
             in_stock: 1,
             number: 2,
+            trim: 0.0,
         };
         assert_eq!(rig.sheets().own, [pile]);
         assert_eq!(rig.cuts.blade, 2.5);
@@ -1693,6 +1754,65 @@ mod tests {
             ],
             &[],
         )
+    }
+
+    #[test]
+    fn rough_edges_are_trimmed_off_all_round() {
+        let mut rig = Rig::with_sheets(&BOOKCASE, &[[2000.0, 1000.0]]);
+        let side = |rig: &Rig| rig.screen.box_around("Side\n1800 × 300").1.min;
+        let before = side(&rig);
+        let [number, trim] = ["Number", "Trim"].map(|name| rig.screen.space_of(name, 0).center().y);
+        assert!((number - trim).abs() < 0.6, "on one line: {number} {trim}");
+        rig.enter_trim("50");
+        assert_eq!(rig.sheets().own[0].trim, 50.0);
+        // To the same scale as before, as the sheet itself is no smaller.
+        let scale = SHEET_WIDTH / 2000.0;
+        let moved = side(&rig) - before;
+        assert!(
+            (moved - Vec2::splat(50.0 * scale)).length() < 0.1,
+            "{moved:?}"
+        );
+        assert!(rig.screen.shows("Sheet 1: 2000 × 1000, in stock"));
+        // With this much, it no longer fits.
+        rig.enter_trim("150");
+        assert!(rig.screen.shows("Longer than any of these sheets"));
+        for (typed, trim) in [("-5", 150.0), ("0", 0.0)] {
+            rig.enter_trim(typed);
+            assert_eq!(rig.sheets().own[0].trim, trim, "{typed}");
+        }
+        assert_eq!(side(&rig), before);
+    }
+
+    #[test]
+    fn only_what_is_trimmed_off_is_hatched() {
+        let sizes = [[2500.0, 1800.0], [1500.0, 1000.0], [1100.0, 700.0]];
+        let mut rig = Rig::with_sheets(&BOOKCASE, &sizes);
+        let lines = |rig: &Rig| {
+            let is_line = |shape: &&egui::Shape| matches!(shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == TRIM_LINES);
+            rig.screen.shapes.iter().filter(is_line).count()
+        };
+        assert_eq!(lines(&rig), 0);
+        rig.enter_trim("10");
+        assert!(lines(&rig) > 0);
+    }
+
+    #[test]
+    fn a_part_lands_where_it_is_dropped_on_a_trimmed_sheet() {
+        let mut rig = Rig::with_sheets(&BOOKCASE, &[[2000.0, 1000.0]]);
+        rig.enter_trim("50");
+        rig.step_number("+");
+        rig.settle();
+        let name = "Shelf\n764 × 280";
+        let from = rig.screen.find(name, 0);
+        let blank = around(&rig, "Drag parts here");
+        drag(&mut rig, from, blank.center());
+        let_go(&mut rig, blank.center());
+        let corner = around_last(&rig, name).min - blank.min;
+        let expected = Vec2::splat(50.0 * SHEET_WIDTH / 2000.0);
+        assert!(
+            (corner - expected).length() < 1.1,
+            "{corner:?} {expected:?}"
+        );
     }
 
     #[test]

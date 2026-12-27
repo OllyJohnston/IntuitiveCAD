@@ -205,6 +205,7 @@ impl Plan {
             blanks.push(Drawing {
                 sheet: Cow::Owned(Sheet {
                     size,
+                    trim: self.stock.trim_of(size),
                     is_bought,
                     pieces: Vec::new(),
                     left_over: Vec::new(),
@@ -220,7 +221,7 @@ impl Plan {
         blanks
     }
 
-    /// Where a part goes that is moved as close to `wish` as there is room, or why it cannot.
+    /// Where in the room on a sheet a part goes that is moved as close to `wish` as there is room, or why it cannot.
     pub fn spot_for(&self, part: Whereabouts, target: Target, wish: Size) -> Result<Place, Reason> {
         let mut rows = self.group.rows.iter();
         let row = rows.position(|row| row.parts.iter().any(|(at, _)| *at == part));
@@ -243,12 +244,13 @@ impl Plan {
         if let Target::Another(own) = target {
             size = Some(own);
         }
-        let sheet = size.ok_or(Reason::NoRoom)?;
+        let size = size.ok_or(Reason::NoRoom)?;
+        let room = size.trimmed(self.stock.trim_of(size));
         // It stays the way round that it is if possible.
         let ways = now.into_iter().chain(piece.ways());
         let blade = self.stock.blade;
-        let mut spots = ways.filter_map(|size| nearest_spot(sheet, &others, size, wish, blade));
-        let reason = || layout::objection_to(sheet, piece).unwrap_or(Reason::NoRoom);
+        let mut spots = ways.filter_map(|size| nearest_spot(room, &others, size, wish, blade));
+        let reason = || layout::objection_to(room, piece).unwrap_or(Reason::NoRoom);
         spots.next().ok_or_else(reason)
     }
 
@@ -449,6 +451,7 @@ mod tests {
     use glam::{DVec2, DVec3};
 
     use super::super::kind::Kind;
+    use super::super::stock::whole;
     use super::*;
     use crate::viewport::axes::Axis;
     use crate::viewport::finish::Material;
@@ -681,6 +684,14 @@ mod tests {
         assert_eq!(names(0), stayed.collect::<Vec<_>>());
         assert_eq!(plan.needed()[0].bought, 2);
         assert_eq!(plan.moved, [part]);
+
+        // It still fits on a blank sheet with a little trimmed off, but not with so much.
+        for (trim, expected) in [(20.0, Ok(Size::default())), (500.0, Err(Reason::TooWide))] {
+            let mut trimmed = plan.clone();
+            trimmed.stock.piles[0].trim = Size::new(whole(trim), whole(trim));
+            let spot = trimmed.spot_for(part, another, Size::default());
+            assert_eq!(spot.map(|place| place.at), expected, "{trim}");
+        }
 
         // Back to where it came from, after which the other sheet is not needed.
         let back = Target::Used(0);

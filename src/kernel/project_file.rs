@@ -14,8 +14,8 @@ use crate::setup::Setup;
 use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
-/// Goes up whenever files from before could no longer be read as they are.
-const VERSION: u32 = 9;
+/// Goes up whenever there is something new in files, as older versions would lose it without a word.
+const VERSION: u32 = 10;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -243,6 +243,7 @@ mod tests {
         let mut cuts = eighth_cuts();
         let mut sheets = cuts.supply_of(SHEETS);
         sheets.own[0].number = 5;
+        sheets.own[0].trim = 12.7;
         let put = |board, is_moved| Put {
             part: Whereabouts {
                 body: BodyId(3),
@@ -260,6 +261,15 @@ mod tests {
                 parts: vec![put(None, false), put(Some(2), true)],
             }],
         });
+        cuts.change(sheets);
+        cuts
+    }
+
+    /// Those of the ninth version, in which nothing was trimmed.
+    fn ninth_cuts() -> Cuts {
+        let mut cuts = cuts();
+        let mut sheets = cuts.supply_of(SHEETS);
+        sheets.own[0].trim = 0.0;
         cuts.change(sheets);
         cuts
     }
@@ -292,6 +302,7 @@ mod tests {
                 size: DVec2::new(1250.5, 100.0 / 3.0),
                 in_stock: count,
                 number: 1,
+                trim: 0.0,
             });
             sheets.keep_grain = material.is_some();
             cuts.change(sheets);
@@ -537,7 +548,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 9] = [
+        let versions: [(&[u8], _); 10] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -547,6 +558,7 @@ mod tests {
             (include_bytes!("testdata/version_7.icad"), every_edit()),
             (include_bytes!("testdata/version_8.icad"), every_edit()),
             (include_bytes!("testdata/version_9.icad"), every_edit()),
+            (include_bytes!("testdata/version_10.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();
@@ -557,6 +569,7 @@ mod tests {
                 ..7 => Cuts::default(),
                 7 => seventh_cuts(),
                 8 => eighth_cuts(),
+                9 => ninth_cuts(),
                 _ => cuts(),
             };
             assert_eq!(setup.cuts, cuts);
@@ -635,12 +648,15 @@ mod tests {
             changed("1219.2", "1e9"),
             changed("1250.5", "-1.0"),
             changed(r#""blade":3.2"#, r#""blade":-1.0"#),
+            changed(r#""trim":12.7"#, r#""trim":-1.0"#),
             changed(r#"{"Own":12.7}"#, r#"{"Own":0.0}"#),
             changed(r#"{"Own":12.7}"#, r#"{"Preset":8}"#),
         ] {
             assert_eq!(damaged.as_deref(), Some(UNREADABLE));
         }
-        let newer = changed(r#""version":9"#, r#""extra":[],"version":10"#);
+        let version = |version: u32| format!(r#""version":{version}"#);
+        let newer = format!(r#""extra":[],{}"#, version(VERSION + 1));
+        let newer = changed(&version(VERSION), &newer);
         assert_eq!(newer.as_deref(), Some(NEWER));
     }
 }

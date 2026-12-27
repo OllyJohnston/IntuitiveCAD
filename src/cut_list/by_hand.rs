@@ -62,12 +62,17 @@ impl Assigned {
 /// A sheet while parts are being put on it.
 struct Open {
     size: Size,
+    trim: Size,
     is_bought: bool,
     /// Which row each comes from, which one of that it is, and where it goes.
     pieces: Vec<(usize, usize, Place)>,
 }
 
 impl Open {
+    fn room(&self) -> Size {
+        self.size.trimmed(self.trim)
+    }
+
     fn places(&self) -> Vec<Place> {
         self.pieces.iter().map(|(.., place)| *place).collect()
     }
@@ -107,7 +112,9 @@ impl Arrangement {
         let mut moved = Vec::new();
         let mut open: Vec<Open> = Vec::new();
         for sheet in &self.sheets {
-            let kept = still_fitting(sheet, &pieces, &loose, stock.blade);
+            let trim = stock.trim_of(sheet.size);
+            let room = sheet.size.trimmed(trim);
+            let kept = still_fitting((sheet, room), &pieces, &loose, stock.blade);
             if kept.is_empty() {
                 continue;
             }
@@ -116,6 +123,7 @@ impl Arrangement {
             };
             let mut own = Open {
                 size: sheet.size,
+                trim,
                 is_bought,
                 pieces: Vec::new(),
             };
@@ -136,9 +144,9 @@ impl Arrangement {
             let place = open.iter().enumerate().find_map(|(sheet, own)| {
                 let mut sizes = pieces[row].ways().into_iter();
                 let corner = Size::default();
-                let places = own.places();
-                let spot = sizes
-                    .find_map(|size| nearest_spot(own.size, &places, size, corner, stock.blade));
+                let (room, places) = (own.room(), own.places());
+                let spot =
+                    sizes.find_map(|size| nearest_spot(room, &places, size, corner, stock.blade));
                 Some((sheet, spot?))
             });
             if let Some((sheet, place)) = place {
@@ -170,8 +178,9 @@ impl Arrangement {
             parts.push(own.pieces.iter().map(|(_, index, _)| *index).collect());
             sheets.push(Sheet {
                 size: own.size,
+                trim: own.trim,
                 is_bought: own.is_bought,
-                left_over: left_over(own.size, &own.places(), stock.blade),
+                left_over: left_over(own.room(), &own.places(), stock.blade),
                 pieces: own
                     .pieces
                     .into_iter()
@@ -192,9 +201,9 @@ impl Arrangement {
     }
 }
 
-/// The parts of a sheet that can stay where they are, going by those that the user put there first.
+/// The parts of a sheet with this much room that can stay where they are, going by those that the user put there first.
 fn still_fitting<'a>(
-    sheet: &'a Filled,
+    (sheet, room): (&'a Filled, Size),
     pieces: &[Pieces],
     loose: &HashMap<Whereabouts, (usize, usize)>,
     blade: i64,
@@ -205,7 +214,7 @@ fn still_fitting<'a>(
     };
     let same: Vec<_> = sheet.parts.iter().filter(is_as_it_was).collect();
     let places: Vec<_> = same.iter().map(|put| put.place).collect();
-    if can_be_cut(sheet.size, &places, blade) {
+    if can_be_cut(room, &places, blade) {
         return same;
     }
     let (first, second): (Vec<&Put>, Vec<&Put>) = same.into_iter().partition(|put| put.is_moved);
@@ -213,7 +222,7 @@ fn still_fitting<'a>(
     let mut places = Vec::new();
     for put in first.into_iter().chain(second) {
         places.push(put.place);
-        if can_be_cut(sheet.size, &places, blade) {
+        if can_be_cut(room, &places, blade) {
             kept.push(put);
         } else {
             places.pop();
@@ -269,6 +278,7 @@ mod tests {
     fn stock(counts: &[Option<usize>]) -> Stock {
         let piles = counts.iter().map(|&count| Pile {
             size: mm(1000, 600),
+            trim: Size::default(),
             count,
         });
         Stock {
@@ -369,5 +379,21 @@ mod tests {
         assert_eq!(kept.moved, [part(2)]);
         assert_eq!(found(&group, &kept)[0][0], (2, mm(403, 0)));
         assert_eq!(kept.layout.sheets[0].pieces.len(), 2);
+    }
+
+    #[test]
+    fn parts_stay_when_the_edges_are_trimmed_for_as_long_as_there_is_room() {
+        let group = group(&[([400.0, 200.0], &[1, 2, 3])]);
+        // The one that the user moved reaches to 803 mm, so that with 100 mm off there is no room.
+        for (trim, moved) in [(10, &[part(2)][..]), (98, &[part(2)]), (100, &[])] {
+            let mut stock = stock(&[None]);
+            stock.piles[0].trim = mm(trim, trim);
+            let kept = arrangement().keep_to(&group, &stock, true).expect("room");
+            assert_eq!(kept.moved, moved, "{trim}");
+            assert_eq!(found(&group, &kept)[0][0], (1, mm(0, 0)));
+            let mut sheets = kept.layout.sheets.iter();
+            assert!(sheets.all(|own| own.trim == mm(trim, trim)));
+            assert_eq!(kept.layout.left_out, []);
+        }
     }
 }
