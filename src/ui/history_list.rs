@@ -255,8 +255,10 @@ pub fn describe_turn(past: &Past, turn: Turn, is_undo: bool, unit: LengthUnit) -
 fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
     let name = &row.name;
     let sides = |size: DVec3| {
-        let [x, y, z] = size.to_array().map(|side| unit.figure(side));
-        format!("{x} × {y} × {z} {}", unit.symbol())
+        let mut sides = size.to_array();
+        sides.sort_by(|a, b| b.total_cmp(a));
+        let [length, width, depth] = sides.map(|side| unit.figure(side));
+        format!("{length} × {width} × {depth} {}", unit.symbol())
     };
     let nothing = String::new;
     match &row.command {
@@ -647,10 +649,10 @@ mod tests {
             format!("{what} | {how}")
         };
         let millimetre = |command| told(command, UNIT);
-        assert_eq!(millimetre(block()), "Add box 1 | 25 × 30.5 × 20 mm");
+        assert_eq!(millimetre(block()), "Add box 1 | 30.5 × 25 × 20 mm");
         assert_eq!(
             told(block(), LengthUnit::Centimetre),
-            "Add box 1 | 2.5 × 3.05 × 2 cm"
+            "Add box 1 | 3.05 × 2.5 × 2 cm"
         );
         let round = KernelCommand::CreateCylinder {
             body: BodyId(6),

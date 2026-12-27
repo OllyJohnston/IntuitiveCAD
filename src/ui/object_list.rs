@@ -663,9 +663,16 @@ fn size_boxes(
     sizes.inner
 }
 
-/// All the sizes on one line.
+/// All the sizes on one line, from the longest to the shortest whichever way the object stands. What is
+/// round starts with how far across it is.
 fn describe(sizes: [Option<Listed>; 3], unit: LengthUnit) -> String {
-    let sizes = sizes.into_iter().flatten().map(|listed| {
+    let mut sizes: Vec<_> = sizes.into_iter().flatten().collect();
+    sizes.sort_by(|a, b| {
+        let is_across = |own: &Listed| matches!(own.size, Size::Diameter(_));
+        let across_first = is_across(b).cmp(&is_across(a));
+        across_first.then(b.length.total_cmp(&a.length))
+    });
+    let sizes = sizes.into_iter().map(|listed| {
         let figure = unit.figure(listed.length);
         match listed.size {
             Size::Diameter(_) => format!("Ø {figure}"),
@@ -1025,7 +1032,7 @@ mod tests {
             "none of it is that big"
         );
         rig.select(BOX);
-        assert!(rig.screen.shows("20 × 80 × 25 mm") && rig.screen.shows("20 × 80 × 41 mm"));
+        assert!(rig.screen.shows("80 × 25 × 20 mm") && rig.screen.shows("80 × 41 × 20 mm"));
         assert!(rig.screen.shows("Overall 60 × 45 × 30.5 mm"));
         assert!(!rig.screen.shows("Height"), "none is open yet");
         assert_eq!(rig.part, None);
@@ -1057,7 +1064,7 @@ mod tests {
             rig.screen
                 .shows("All of it was resized, so its parts cannot be changed.")
         );
-        assert!(rig.screen.shows("Width") && !rig.screen.shows("20 × 80 × 25 mm"));
+        assert!(rig.screen.shows("Width") && !rig.screen.shows("80 × 25 × 20 mm"));
         rig.click("60");
         rig.type_and_press("80", Key::Enter);
         assert!(matches!(rig.asked[..], [(BOX, Ask::Change(_))]));
