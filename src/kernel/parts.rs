@@ -261,10 +261,13 @@ impl Assemblies {
                 operation,
             } => self.join(step, [body].into_iter().chain(tools), from, *operation),
             KernelCommand::CutWith(cut) => {
-                let cutter = from.first().and_then(Option::as_ref);
-                let reshaped = cutter.map(|cutter| cutting::reshaped(cutter, &cut.reshaped));
+                let was = |wanted| {
+                    let mut bodies = command.numbers().zip(from);
+                    let body = bodies.find(|(body, _)| *body == wanted);
+                    body.and_then(|(_, body)| body.as_ref())
+                };
                 // It could be cut with just now.
-                let Some(Ok(cutter)) = reshaped else {
+                let Ok(cutter) = cutting::cutter_of(cut, was) else {
                     return;
                 };
                 let places = cut.places().into_iter();

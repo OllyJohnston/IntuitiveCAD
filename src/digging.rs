@@ -11,6 +11,7 @@ use crate::kernel::protocol::{
     BodyId, Hole, HoleChange, HoleEdit, HoleSpot, KernelCommand, KernelResult, PartId, Reshape,
 };
 use crate::shape_maker::SIZE_LIMITS;
+use crate::sketching::Sketching;
 use crate::snap::Snap;
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
@@ -734,23 +735,28 @@ impl Digging {
 }
 
 /// What is being done to a hole.
-#[derive(Clone, Debug)]
 pub enum HoleWork {
     Changing(Box<Digging>),
     Repeating(Box<Drilling>),
+    /// One that is not there yet, as a shape on a side.
+    Drawing(Box<Sketching>),
+}
+
+/// Where the pointer takes hold of a hole.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Grasp {
+    /// The point on what is there that it is on, which may be what stayed in the hole.
+    pub on: Option<DVec3>,
+    pub is_on_arrow: bool,
 }
 
 impl HoleWork {
-    /// The hole that it is about, which the change is made to if there is one.
-    pub fn digging(&self) -> &Digging {
-        match self {
-            Self::Changing(digging) => digging,
-            Self::Repeating(drilling) => drilling.digging(),
-        }
-    }
-
     pub fn body(&self) -> BodyId {
-        self.digging().body()
+        match self {
+            Self::Changing(digging) => digging.body(),
+            Self::Repeating(drilling) => drilling.digging().body(),
+            Self::Drawing(drawn) => drawn.body(),
+        }
     }
 
     /// Whether whatever made the hole is still in it, and goes wherever that does.
@@ -763,6 +769,7 @@ impl HoleWork {
         match self {
             Self::Changing(digging) => digging.command(),
             Self::Repeating(drilling) => Some(drilling.command()),
+            Self::Drawing(drawn) => drawn.command(),
         }
     }
 
@@ -771,6 +778,7 @@ impl HoleWork {
         match self {
             Self::Changing(digging) => digging.outline(eye),
             Self::Repeating(drilling) => drilling.outline(eye),
+            Self::Drawing(drawn) => drawn.outline(eye),
         }
     }
 
@@ -780,6 +788,7 @@ impl HoleWork {
         match self {
             Self::Changing(digging) => digging.measures(eye),
             Self::Repeating(drilling) => drilling.measures(eye, beside),
+            Self::Drawing(drawn) => drawn.measures(),
         }
     }
 
@@ -788,6 +797,7 @@ impl HoleWork {
         match self {
             Self::Changing(digging) => digging.grip_under(ray),
             Self::Repeating(drilling) => drilling.grip_under(ray),
+            Self::Drawing(drawn) => drawn.grip_under(ray),
         }
     }
 
@@ -799,14 +809,16 @@ impl HoleWork {
                 let (tip, towards) = drilling.tip(eye)?;
                 Some((tip, towards, drilling.along()))
             }
+            Self::Drawing(drawn) => drawn.tip(),
         }
     }
 
-    /// Takes hold of it, perhaps at a point `on` what stayed in it.
-    pub fn grab(&mut self, ray: Ray, on: Option<DVec3>) {
+    /// Takes hold of it, or starts a new shape there.
+    pub fn grab(&mut self, ray: Ray, grasp: Grasp, snap: Snap, unit: LengthUnit) {
         match self {
-            Self::Changing(digging) => digging.grab(ray, on),
+            Self::Changing(digging) => digging.grab(ray, grasp.on),
             Self::Repeating(drilling) => drilling.grab(ray),
+            Self::Drawing(drawn) => drawn.grab(ray, grasp.is_on_arrow, snap, unit),
         }
     }
 
@@ -814,6 +826,7 @@ impl HoleWork {
         match self {
             Self::Changing(digging) => digging.is_held(),
             Self::Repeating(drilling) => drilling.row().is_held(),
+            Self::Drawing(drawn) => drawn.is_held(),
         }
     }
 
@@ -821,6 +834,7 @@ impl HoleWork {
         match self {
             Self::Changing(digging) => digging.drag(ray, snap, unit),
             Self::Repeating(drilling) => drilling.drag(ray, snap, unit),
+            Self::Drawing(drawn) => drawn.drag(ray, snap, unit),
         }
     }
 
@@ -829,6 +843,7 @@ impl HoleWork {
         match self {
             Self::Changing(digging) => digging.let_go(put_back),
             Self::Repeating(drilling) => drilling.row_mut().let_go(put_back),
+            Self::Drawing(drawn) => drawn.let_go(put_back),
         }
     }
 }

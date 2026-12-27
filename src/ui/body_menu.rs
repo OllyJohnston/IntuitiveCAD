@@ -24,6 +24,7 @@ const WIDTH: f32 = 170.0;
 /// Above and below a menu that is as high as the window lets it be.
 const MARGIN: f32 = 12.0;
 const CUT: &str = "Cut with this object";
+const DRAW: &str = "Draw on this face";
 const CHANGE_HOLE: &str = "Change hole";
 const REMOVE_HOLE: &str = "Remove hole";
 const REPEAT_HOLE: &str = "Repeat hole";
@@ -43,6 +44,8 @@ pub enum Choice {
     Rotate,
     /// Take the room that it has out of others.
     Cut,
+    /// Draw a shape on the face that was right-clicked, by its number, and push it in.
+    Draw(u32),
     /// Move the hole that was right-clicked, or give it another size.
     ChangeHole,
     /// Fill it in again.
@@ -122,6 +125,8 @@ pub struct Spot {
     /// Where that is.
     pub near: DVec3,
     pub face: Option<u32>,
+    /// Whether that is flat, so that it can be drawn on.
+    pub is_flat: bool,
     /// Whether that is an end that can be mitred.
     pub is_end: bool,
     pub corner: Option<Landmark>,
@@ -222,6 +227,7 @@ fn rows(
 ) -> Option<Choice> {
     let Spot {
         face,
+        is_flat,
         is_end,
         corner,
         edge,
@@ -300,6 +306,7 @@ fn rows(
             };
             row(merge, &format!("Merge {count} objects"), &reason);
             row(None, CUT, "One object at a time");
+            row(None, DRAW, "One object at a time");
             row(None, CHANGE_HOLE, "One object at a time");
             row(None, REPEAT_HOLE, "One object at a time");
             row(None, REMOVE_HOLE, "One object at a time");
@@ -327,6 +334,12 @@ fn rows(
         }
     };
     row(cut, CUT, &aside);
+    let aside = match face {
+        None => "Not on a face",
+        Some(_) if !is_flat => "Round side",
+        Some(_) => "",
+    };
+    row(face.filter(|_| is_flat).map(Choice::Draw), DRAW, aside);
     let (is_hole, aside) = match hollow {
         Hollow::Unsure => (false, String::new()),
         Hollow::NoHole => (false, "Not a hole".to_owned()),
@@ -381,6 +394,7 @@ mod tests {
     const ON_FACE: Spot = Spot {
         near: DVec3::ZERO,
         face: Some(3),
+        is_flat: true,
         is_end: false,
         corner: None,
         edge: None,
@@ -402,7 +416,7 @@ mod tests {
 
     impl Rig {
         fn opened_at(at: Pos2) -> Self {
-            Self::in_window(vec2(640.0, 600.0), at)
+            Self::in_window(vec2(640.0, 640.0), at)
         }
 
         fn in_window(size: egui::Vec2, at: Pos2) -> Self {
@@ -444,6 +458,7 @@ mod tests {
             ("Move", Choice::Move),
             ("Rotate", Choice::Rotate),
             ("Change size", Choice::ChangeSize),
+            ("Draw on this face", Choice::Draw(3)),
             ("Material", Choice::Material),
             ("Rename", Choice::Rename),
             ("Repeat", Choice::Repeat),
@@ -475,6 +490,23 @@ mod tests {
             rig.settle();
             assert!(rig.screen.shows(reason));
             rig.with(|screen, ui| screen.click("Mirror", 0, ui));
+            assert_eq!(rig.chosen, []);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_drawn_on_says_why() {
+        for (face, reason) in [(None, "Not on a face"), (Some(3), "Round side")] {
+            let mut rig = Rig::opened_at(AT);
+            let on = Spot {
+                face,
+                is_flat: false,
+                ..ON_FACE
+            };
+            rig.menu.open(&rig.screen.ctx, AT, on);
+            rig.settle();
+            assert!(rig.screen.shows(reason));
+            rig.with(|screen, ui| screen.click(DRAW, 0, ui));
             assert_eq!(rig.chosen, []);
         }
     }
@@ -748,7 +780,7 @@ mod tests {
         let rig = Rig::opened_at(AT);
         let area = rig.screen.area(BodyMenu::id());
         assert!(area.min.distance(AT) < 4.0, "{area}");
-        for at in [pos2(638.0, 598.0), pos2(638.0, 2.0), pos2(1.0, 598.0)] {
+        for at in [pos2(638.0, 638.0), pos2(638.0, 2.0), pos2(1.0, 638.0)] {
             let rig = Rig::opened_at(at);
             let area = rig.screen.area(BodyMenu::id());
             let screen = egui::Rect::from_min_size(Pos2::ZERO, rig.screen.size);

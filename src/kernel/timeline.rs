@@ -195,6 +195,14 @@ impl Timeline {
         turns
     }
 
+    /// Whether what a cut was made with was only drawn, so that there never was a body of that.
+    pub fn is_drawn(&self, cut: StepId) -> bool {
+        let cut = self.steps.iter().find(|step| step.id == cut);
+        cut.is_some_and(
+            |step| matches!(&step.command, KernelCommand::CutWith(cut) if cut.drawn.is_some()),
+        )
+    }
+
     pub fn has(&self, step: StepId) -> bool {
         self.steps.iter().any(|own| own.id == step)
     }
@@ -615,6 +623,7 @@ mod tests {
             cutter: BodyId(1),
             from: Vec::new(),
             clearance: None,
+            drawn: None,
             reshaped: Vec::new(),
             rows: Vec::new(),
         }));

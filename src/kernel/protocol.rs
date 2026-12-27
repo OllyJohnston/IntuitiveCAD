@@ -12,6 +12,7 @@ use crate::setup::Setup;
 use crate::viewport::axes::Axis;
 use crate::viewport::blends::{Blend, BlendRef, Blending};
 use crate::viewport::changes::{Change, Size};
+use crate::viewport::drawing::Drawing;
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
@@ -197,6 +198,10 @@ pub enum KernelCommand {
     },
     /// Finds out what one body would cut out of others, without changing anything.
     CheckCut(CutPlan),
+    /// Finds out which boards a body was merged from, without changing anything.
+    FindBoards {
+        body: BodyId,
+    },
     /// Finds out which hole there is at some point of a body, without changing anything.
     FindHole(HoleSpot),
     ExportStep {
@@ -236,6 +241,9 @@ pub struct CutOut {
     /// How much room to leave on each side of the cutter, in millimetres, if that is to stay there.
     /// Otherwise it is used up.
     pub clearance: Option<f64>,
+    /// What the cutter is, if it was only drawn on the first of those. There is never a body of that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawn: Option<Box<Drawing>>,
     /// What to make of the cutter before that, which comes of the edits ahead of this one.
     #[serde(skip)]
     pub reshaped: Vec<Reshape>,
@@ -411,7 +419,7 @@ impl KernelCommand {
     /// Whether this goes on without the user having any part in it.
     pub fn is_in_passing(&self) -> bool {
         match self {
-            Self::Try(_) | Self::CheckCut(_) | Self::FindHole(_) => true,
+            Self::Try(_) | Self::CheckCut(_) | Self::FindBoards { .. } | Self::FindHole(_) => true,
             Self::Spare(command) => *command != SpareCommand::Recover,
             _ => false,
         }
@@ -455,9 +463,23 @@ impl KernelCommand {
             | Self::Try(_)
             | Self::CheckFit { .. }
             | Self::CheckCut(_)
+            | Self::FindBoards { .. }
             | Self::FindHole(_)
             | Self::ExportStep { .. }
             | Self::ExportStl { .. } => None,
+        }
+    }
+
+    /// The body to say something of if it is not possible.
+    pub fn subject(&self) -> Option<BodyId> {
+        match self {
+            // There is no body of what cuts.
+            Self::CutWith(CutOut {
+                drawn: Some(_),
+                from,
+                ..
+            }) => from.first().map(|site| site.body),
+            _ => self.body(),
         }
     }
 
@@ -542,12 +564,15 @@ impl KernelCommand {
         }
     }
 
-    /// What kind of body this makes from nothing, if it does.
+    /// What kind of body this makes from nothing, if it does, or draws to cut with.
     pub fn kind_made(&self) -> Option<&'static str> {
         match self {
             Self::CreateBox { .. } => Some("box"),
             Self::CreateCylinder { .. } => Some("cylinder"),
             Self::CreatePrism { .. } => Some("shape"),
+            Self::CutWith(CutOut { drawn, .. }) => {
+                drawn.as_ref().map(|drawing| drawing.figure.name())
+            }
             _ => None,
         }
     }
@@ -597,6 +622,7 @@ impl KernelCommand {
             Self::Try(_) => "Try",
             Self::CheckFit { .. } => "CheckFit",
             Self::CheckCut(_) => "CheckCut",
+            Self::FindBoards { .. } => "FindBoards",
             Self::FindHole(_) => "FindHole",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
@@ -656,6 +682,8 @@ pub enum KernelResult {
         fit: Fit,
     },
     CutChecked(Box<CutChecked>),
+    /// The boards of a body, of which there are none unless it was merged.
+    BoardsFound(BodyId, Vec<Plank>),
     /// The hole that was looked for, if there is one, or why it cannot be changed.
     HoleFound(HoleSpot, Result<Option<Box<Hole>>, String>),
     ExportComplete {
@@ -728,6 +756,7 @@ impl KernelResult {
             Self::Tried(_)
             | Self::FitChecked { .. }
             | Self::CutChecked(_)
+            | Self::BoardsFound(..)
             | Self::HoleFound(..)
             | Self::ExportComplete { .. }
             | Self::ProjectGone { .. }
@@ -749,6 +778,16 @@ pub struct CutChecked {
     pub bites: Vec<Bite>,
     /// The first of the bodies that could not be cut, and why, in words for the user.
     pub refused: Option<(BodyId, String)>,
+}
+
+/// A board of a merged body, which can be cut by itself.
+#[derive(Clone, Debug)]
+pub struct Plank {
+    pub site: CutSite,
+    /// The body that it was made as, and what the user called that, if anything.
+    pub named: (BodyId, Option<String>),
+    /// What there is of it, in as many pieces as that is.
+    pub meshes: Vec<Mesh>,
 }
 
 /// What a cut takes out of a body, or out of one of its boards.

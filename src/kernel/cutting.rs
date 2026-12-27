@@ -7,8 +7,9 @@ use std::slice;
 
 use glam::DVec3;
 
+use super::drawn;
 use super::parts::Assemblies;
-use super::protocol::{Bite, BodyId, CutChecked, CutOut, CutPlan, CutSite, Reshape};
+use super::protocol::{Bite, BodyId, CutChecked, CutOut, CutPlan, CutSite, Plank, Reshape};
 use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body, Made, draw};
 use super::tessellator::mesh_of;
@@ -23,14 +24,15 @@ use crate::viewport::sizes::{Sizes, round_about};
 
 const GONE: &str = "That object is no longer there.";
 const BOARD_GONE: &str = "A part that it cuts is no longer there.";
-pub const NOT_OVERLAPPING: &str = "The objects do not overlap any more.";
+const NOT_OVERLAPPING: &str = "The objects do not overlap any more.";
+/// The same for something that was only drawn.
+const MISSES: &str = "The shape misses the object.";
 /// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
 const CLOSE: f64 = 1e-3;
 
 /// Cuts all that there is to cut, or nothing if any of that is not possible.
 pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
-    let cutter = bodies.get(&cut.cutter).ok_or(Trouble::Resting)?;
-    let cutter = &reshaped(cutter, &cut.reshaped).map_err(Trouble::Failed)?;
+    let cutter = &cutter_of(cut, |body| bodies.get(&body))?;
     let mut jobs = Vec::new();
     for (id, sites) in by_body(&cut.from) {
         let body = bodies.get(&id).ok_or(Trouble::Resting)?;
@@ -56,11 +58,37 @@ pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made
         made.push((id, Some(left)));
     }
     if !is_any_cut && !cut.from.is_empty() {
-        return Err(Trouble::Failed(NOT_OVERLAPPING.into()));
+        let reason = match cut.drawn {
+            Some(_) => MISSES,
+            None => NOT_OVERLAPPING,
+        };
+        return Err(Trouble::Failed(reason.into()));
     }
     let is_kept = cut.clearance.is_some();
     made.push((cut.cutter, is_kept.then(|| Rc::clone(cutter))));
     Ok(made)
+}
+
+/// Whether this is the reason that a cut gives if there is nothing where it would be.
+pub fn is_miss(reason: &str) -> bool {
+    [NOT_OVERLAPPING, MISSES].contains(&reason)
+}
+
+/// What cuts, as it is by then. One that was only drawn is made for that.
+pub fn cutter_of<'a>(
+    cut: &CutOut,
+    body: impl Fn(BodyId) -> Option<&'a Rc<Body>>,
+) -> Result<Rc<Body>, Trouble> {
+    let cutter = match &cut.drawn {
+        None => Rc::clone(body(cut.cutter).ok_or(Trouble::Resting)?),
+        Some(drawing) => {
+            let from = cut.from.iter().filter_map(|site| body(site.body));
+            let from: Vec<_> = from.map(|body| &body.shape).collect();
+            let tool = drawn::tool(drawing, &from).and_then(Body::new);
+            tool.map_err(Trouble::Failed)?
+        }
+    };
+    reshaped(&cutter, &cut.reshaped).map_err(Trouble::Failed)
 }
 
 /// All that is to be cut away by a cutter that is as it has to be, wherever there is anything. None of
@@ -89,7 +117,7 @@ pub fn has_idle_holes(
 }
 
 /// What a cutter is like by the time it cuts, which is the very same if nothing is to change.
-pub fn reshaped(cutter: &Rc<Body>, changes: &[Reshape]) -> Outcome<Rc<Body>> {
+fn reshaped(cutter: &Rc<Body>, changes: &[Reshape]) -> Outcome<Rc<Body>> {
     let mut cutter = Rc::clone(cutter);
     for Reshape { by, sizes, .. } in changes {
         for &(size, length) in sizes {
@@ -225,6 +253,22 @@ pub fn check(plan: CutPlan, bodies: &Bodies, assemblies: &Assemblies) -> Outcome
         bites,
         refused,
     })
+}
+
+/// Finds the boards that a body was merged from, if it was.
+pub fn planks_of(body: BodyId, assemblies: &Assemblies) -> Outcome<Vec<Plank>> {
+    let boards = assemblies.boards(body)?.into_iter().map(|board| {
+        let meshes = board.shapes.iter().map(mesh_of).collect::<Result<_, _>>();
+        Ok(Plank {
+            site: CutSite {
+                body,
+                board: Some(board.at),
+            },
+            named: board.named,
+            meshes: meshes.map_err(explain)?,
+        })
+    });
+    boards.collect()
 }
 
 /// Whether the boxes around two bodies overlap, without which they cannot either.
@@ -455,6 +499,7 @@ mod tests {
             cutter: TOOL,
             from: kept.map(|(_, bite)| bite.site).collect(),
             clearance,
+            drawn: None,
             reshaped: Vec::new(),
             rows: Vec::new(),
         });
@@ -711,6 +756,7 @@ mod tests {
                 cutter: TOOL,
                 from: vec![site],
                 clearance: None,
+                drawn: None,
                 reshaped: Vec::new(),
                 rows: Vec::new(),
             });

@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 15;
+const VERSION: u32 = 16;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -186,6 +186,7 @@ mod tests {
     use crate::viewport::axes::Axis;
     use crate::viewport::blends::{Blend, BlendRef, Blending};
     use crate::viewport::changes::{End, Size};
+    use crate::viewport::drawing::{Drawing, Figure, Pull};
     use crate::viewport::finish::{Coat, Material};
     use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
@@ -287,6 +288,37 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let odd = DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7);
+        let drawn = [
+            (Figure::Rectangle([0.1 + 0.2, 40.0]), Pull::By(-1.0 / 3.0)),
+            (Figure::Circle { radius: 1.1 }, Pull::Through),
+        ];
+        let drawn = drawn.map(|(figure, pull)| {
+            KernelCommand::CutWith(CutOut {
+                cutter: BodyId(12),
+                from: vec![CutSite {
+                    body: BodyId(5),
+                    board: None,
+                }],
+                clearance: None,
+                drawn: Some(
+                    Drawing {
+                        ways: [DVec3::Y, DVec3::X, DVec3::NEG_Z],
+                        middle: odd,
+                        figure,
+                        pull,
+                    }
+                    .into(),
+                ),
+                reshaped: Vec::new(),
+                rows: Vec::new(),
+            })
+        });
+        fifteenth_edits().into_iter().chain(drawn).collect()
+    }
+
+    /// Those of the fifteenth version, in which nothing could be drawn on a side.
+    fn fifteenth_edits() -> Vec<KernelCommand> {
         let repeat = KernelCommand::ChangeHole(HoleChange {
             cut: StepId(0),
             cutter: BODY,
@@ -371,6 +403,7 @@ mod tests {
                 cutter: BODY,
                 from: vec![site(5, None), site(6, Some(board))],
                 clearance,
+                drawn: None,
                 reshaped: Vec::new(),
                 rows: Vec::new(),
             })
@@ -611,7 +644,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 15] = [
+        let versions: [(&[u8], _); 16] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -632,7 +665,11 @@ mod tests {
                 include_bytes!("testdata/version_14.icad"),
                 fourteenth_edits(),
             ),
-            (include_bytes!("testdata/version_15.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_15.icad"),
+                fifteenth_edits(),
+            ),
+            (include_bytes!("testdata/version_16.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

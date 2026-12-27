@@ -52,6 +52,14 @@ const COPY_HALF_WIDTH: f32 = 0.5;
 /// The edges of a mirror, as an sRGB colour.
 const MIRROR_COLOR: [u8; 3] = [170, 210, 255];
 const MIRROR_HALF_WIDTH: f32 = 0.7;
+/// The squares on a side that is being drawn on, which must not hide what it is made of, and its
+/// edges.
+const PAPER_COLOR: [u8; 3] = [214, 232, 255];
+const PAPER_OPACITY: f32 = 0.35;
+const PAPER_HALF_WIDTH: f32 = 0.5;
+const PAPER_EDGE_HALF_WIDTH: f32 = 0.9;
+/// The lines through the middle of it.
+const MIDDLE_HALF_WIDTH: f32 = 0.7;
 const CONTACT_HALF_WIDTH: f32 = 2.0;
 const GAP_HALF_WIDTH: f32 = 1.0;
 
@@ -168,7 +176,7 @@ impl Guides {
         viewport: DVec2,
         lines: impl Iterator<Item = [DVec3; 2]>,
     ) {
-        self.add_beneath(camera, viewport, lines, (ACCENT_COLOR, LIT_HALF_WIDTH));
+        self.add_beneath(camera, viewport, lines, (ACCENT_COLOR, 1.0, LIT_HALF_WIDTH));
     }
 
     /// Draws the edges of copies that are about to be made, beneath the guides that are there already.
@@ -178,7 +186,12 @@ impl Guides {
         viewport: DVec2,
         lines: impl Iterator<Item = [DVec3; 2]>,
     ) {
-        self.add_beneath(camera, viewport, lines, (ACCENT_COLOR, COPY_HALF_WIDTH));
+        self.add_beneath(
+            camera,
+            viewport,
+            lines,
+            (ACCENT_COLOR, 1.0, COPY_HALF_WIDTH),
+        );
     }
 
     /// Draws the edges of a mirror, beneath the guides that are there already.
@@ -188,7 +201,38 @@ impl Guides {
         viewport: DVec2,
         lines: impl Iterator<Item = [DVec3; 2]>,
     ) {
-        self.add_beneath(camera, viewport, lines, (MIRROR_COLOR, MIRROR_HALF_WIDTH));
+        self.add_beneath(
+            camera,
+            viewport,
+            lines,
+            (MIRROR_COLOR, 1.0, MIRROR_HALF_WIDTH),
+        );
+    }
+
+    /// Draws a side of a body as graph paper, by its squares, its edges and lines through the middle.
+    pub fn mark_paper(
+        &mut self,
+        camera: &Camera,
+        viewport: DVec2,
+        [squares, edges, middle]: [Vec<[DVec3; 2]>; 3],
+    ) {
+        let squares = squares.into_iter();
+        let edges = edges.into_iter();
+        let middle = middle.into_iter();
+        self.add_beneath(
+            camera,
+            viewport,
+            middle,
+            (Standing::Touching.color(), 1.0, MIDDLE_HALF_WIDTH),
+        );
+        let edge = (PAPER_COLOR, 1.0, PAPER_EDGE_HALF_WIDTH);
+        self.add_beneath(camera, viewport, edges, edge);
+        self.add_beneath(
+            camera,
+            viewport,
+            squares,
+            (PAPER_COLOR, PAPER_OPACITY, PAPER_HALF_WIDTH),
+        );
     }
 
     /// Draws what is about to be cut away, beneath the guides that are there already.
@@ -198,7 +242,12 @@ impl Guides {
         viewport: DVec2,
         lines: impl Iterator<Item = [DVec3; 2]>,
     ) {
-        self.add_beneath(camera, viewport, lines, (OVERHANG_COLOR, CUT_HALF_WIDTH));
+        self.add_beneath(
+            camera,
+            viewport,
+            lines,
+            (OVERHANG_COLOR, 1.0, CUT_HALF_WIDTH),
+        );
     }
 
     fn add_beneath(
@@ -206,11 +255,11 @@ impl Guides {
         camera: &Camera,
         viewport: DVec2,
         lines: impl Iterator<Item = [DVec3; 2]>,
-        (color, half_width): ([u8; 3], f32),
+        (color, opacity, half_width): ([u8; 3], f32, f32),
     ) {
         let pen = Pen::new(camera, viewport);
         let color = linear(color);
-        let added = lines.filter_map(|ends| pen.line(ends, color, [1.0; 2], half_width));
+        let added = lines.filter_map(|ends| pen.line(ends, color, [opacity; 2], half_width));
         self.lines.splice(0..0, added);
     }
 }
@@ -247,15 +296,17 @@ pub fn visible_squares(camera: &Camera, viewport: DVec2, sheet: Sheet) -> Square
         let are_hidden = size < HIDDEN_GAP * pixel;
         return Squares { size, are_hidden };
     }
-    let spacings = grid.spacings(unit);
-    let size = spacings
-        .into_iter()
-        .find(|&spacing| spacing >= EASY_GAP * pixel)
-        .unwrap_or(spacings[spacings.len() - 1]);
     Squares {
-        size,
+        size: easy_square(grid.spacings(unit), pixel),
         are_hidden: false,
     }
+}
+
+/// The smallest of these squares that are easy to see where a pixel is this large.
+pub fn easy_square(spacings: [f64; 8], pixel: f64) -> f64 {
+    let mut sizes = spacings.into_iter();
+    let size = sizes.find(|&spacing| spacing >= EASY_GAP * pixel);
+    size.unwrap_or(spacings[spacings.len() - 1])
 }
 
 /// How strongly to show each plane: only the locked one, if there is one. Otherwise side planes

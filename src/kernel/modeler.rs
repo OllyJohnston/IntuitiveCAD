@@ -22,7 +22,7 @@ use super::protocol::{
 };
 use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
-use super::steps::{Bodies, Body, Made, apply, drafts, draw, inputs, try_out, work_out};
+use super::steps::{Bodies, Body, Drawn, Made, apply, drafts, draw, inputs, try_out, work_out};
 use super::timeline::{Timeline, Trouble};
 use crate::setup::Setup;
 
@@ -105,7 +105,7 @@ impl Modeler {
 
     /// Carries out a command, or changes nothing and says why.
     pub fn execute(&mut self, command: KernelCommand) -> KernelResult {
-        let (name, body) = (command.name(), command.body());
+        let (name, body) = (command.name(), command.subject());
         self.try_execute(command)
             .unwrap_or_else(|message| KernelResult::KernelError {
                 body,
@@ -151,6 +151,10 @@ impl Modeler {
                 let checked = cutting::check(plan, &self.bodies, &self.assemblies)?;
                 Ok(KernelResult::CutChecked(checked.into()))
             }
+            KernelCommand::FindBoards { body } => {
+                let boards = cutting::planks_of(body, &self.assemblies)?;
+                Ok(KernelResult::BoardsFound(body, boards))
+            }
             KernelCommand::FindHole(spot) => {
                 let found = holes::find(spot, &self.assemblies);
                 Ok(KernelResult::HoleFound(
@@ -194,6 +198,14 @@ impl Modeler {
 
     /// Works out what an edit would make of its body.
     fn attempt(&self, edit: &KernelCommand) -> Outcome<Box<Tried>> {
+        if let KernelCommand::CutWith(cut) = edit {
+            let made = cutting::carry_out(cut, &self.bodies, &self.assemblies).map_err(in_words)?;
+            let whole = cut.from.first().ok_or(GONE)?.body;
+            let made = made
+                .iter()
+                .filter_map(|(id, body)| Some((*id, body.as_ref()?)));
+            return tried(whole, drafts(made)?);
+        }
         let made = try_out(edit, &self.bodies).map_err(in_words)?;
         let made = made.ok_or(GONE)?;
         Ok(Box::new(Tried {
@@ -321,27 +333,11 @@ impl Modeler {
         let (_, step, built) = self.with_part_changed(whole, part, edit, Self::follow)?;
         // The next one to be tried has the same number.
         self.done.remove(&step);
-        let mut others = drafts(changed(&self.bodies, &built.bodies))?;
-        let made = others.iter().position(|(body, _)| *body == whole);
-        let made = match made {
-            Some(at) => others.swap_remove(at).1,
-            None => {
-                drafts([(whole, built.bodies.get(&whole).ok_or(GONE)?)])?
-                    .pop()
-                    .ok_or(GONE)?
-                    .1
-            }
-        };
-        let others = others.into_iter().map(|(body, drawn)| Updated {
-            body,
-            mesh: drawn.mesh,
-            contact: drawn.contact,
-        });
-        Ok(Box::new(Tried {
-            mesh: made.mesh,
-            contact: made.contact,
-            others: others.collect(),
-        }))
+        let mut made = changed(&self.bodies, &built.bodies);
+        if !made.iter().any(|(body, _)| *body == whole) {
+            made.push((whole, built.bodies.get(&whole).ok_or(GONE)?));
+        }
+        tried(whole, drafts(made)?)
     }
 
     /// Works out the whole history with such an edit in it. How that is done says whether all of it is
@@ -375,9 +371,7 @@ impl Modeler {
             steps.find_map(|step| built.troubles.get(&step).cloned())
         };
         let refused = match trouble {
-            Some(Trouble::Failed(reason))
-                if is_moved_hole && reason == cutting::NOT_OVERLAPPING =>
-            {
+            Some(Trouble::Failed(reason)) if is_moved_hole && cutting::is_miss(&reason) => {
                 Some(MISSED.to_owned())
             }
             Some(trouble) => Some(in_words(trouble)),
@@ -461,6 +455,11 @@ impl Modeler {
         let mut built = Built::default();
         for step in timeline.wanted() {
             let command = match &step.command {
+                KernelCommand::ChangeHole(change) if timeline.is_drawn(change.cut) => {
+                    // There is no body that it would have to wait for.
+                    built.expect(step.id, change);
+                    continue;
+                }
                 KernelCommand::CutWith(cut) => {
                     let changes = built.changes.remove(&step.id).unwrap_or_default();
                     let cut = changes.iter().fold(cut.clone(), CutOut::changed);
@@ -571,6 +570,22 @@ impl Modeler {
     }
 }
 
+/// What there is to show of an edit to a body, given all that would be different.
+fn tried(whole: BodyId, mut made: Vec<(BodyId, Drawn)>) -> Outcome<Box<Tried>> {
+    let at = made.iter().position(|(body, _)| *body == whole);
+    let (_, Drawn { mesh, contact }) = made.swap_remove(at.ok_or(GONE)?);
+    let others = made.into_iter().map(|(body, drawn)| Updated {
+        body,
+        mesh: drawn.mesh,
+        contact: drawn.contact,
+    });
+    Ok(Box::new(Tried {
+        mesh,
+        contact,
+        others: others.collect(),
+    }))
+}
+
 /// Draws the bodies that a step goes by the looks of, which for a cut is only what cuts.
 fn drawn_for(command: &KernelCommand, from: &[Option<Rc<Body>>]) -> Result<(), Trouble> {
     let count = match command {
@@ -600,7 +615,6 @@ fn changes(before: &Bodies, after: &Bodies) -> KernelResult {
     KernelResult::Rebuilt { updated, removed }
 }
 
-/// The bodies that are new or no longer the same, in the order that they were made.
 /// The bodies that are new or no longer the same, in the order of their numbers.
 fn changed<'a>(before: &Bodies, after: &'a Bodies) -> Vec<(BodyId, &'a Rc<Body>)> {
     let is_new = |(id, body): &(BodyId, &Rc<Body>)| {
@@ -636,7 +650,6 @@ mod tests {
     use glam::Vec3;
 
     use super::super::protocol::{Board, Boolean, Fit, RowState};
-    use super::super::steps::Drawn;
     use super::*;
     use crate::mover::Anchor;
     use crate::viewport::axes::Axis;

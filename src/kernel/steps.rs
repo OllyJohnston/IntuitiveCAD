@@ -297,6 +297,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::CheckCut(_)
+        | KernelCommand::FindBoards { .. }
         | KernelCommand::FindHole(_)
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => unreachable!("no change of shape"),

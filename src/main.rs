@@ -29,6 +29,7 @@ mod sample_scene;
 mod selection;
 mod setup;
 mod shape_maker;
+mod sketching;
 mod snap;
 mod support;
 mod trials;

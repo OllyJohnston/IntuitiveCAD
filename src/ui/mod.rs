@@ -9,6 +9,7 @@ mod cut_marks;
 pub mod cut_outline;
 pub mod cut_strip;
 pub mod drag_label;
+pub mod draw_strip;
 pub mod edge_marks;
 pub mod edge_numbers;
 pub mod edge_strip;

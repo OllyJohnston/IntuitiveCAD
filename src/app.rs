@@ -26,7 +26,7 @@ use crate::cut_list::parts::{Part as CutPart, Whereabouts};
 use crate::cut_list::planner::{CutList, Scope};
 use crate::cut_list::stock::Cuts;
 use crate::digging::row::Drilling;
-use crate::digging::{self, Digging, Finder, HoleWork};
+use crate::digging::{self, Digging, Finder, Grasp, HoleWork};
 use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
@@ -48,6 +48,7 @@ use crate::repeating::{self, Repeating};
 use crate::selection::{Edit, Selected, Selection};
 use crate::setup::Setup;
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
+use crate::sketching::{Manner, Sketching, Touch};
 use crate::snap::Snap;
 use crate::support::{Support, without_marks};
 use crate::trials::{Trial, Trials};
@@ -72,9 +73,9 @@ use crate::ui::swatches::Swatches;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    cut_list, cut_outline, cut_strip, edge_marks, edge_numbers, floor_tags, history_list,
-    hole_strip, measure_lines, merge_strip, mirror_strip, mitre_marks, move_arrows, move_strip,
-    notices, repeat_strip, shape_strip, size_handles, stats_readout, toolbar,
+    cut_list, cut_outline, cut_strip, draw_strip, edge_marks, edge_numbers, floor_tags,
+    history_list, hole_strip, measure_lines, merge_strip, mirror_strip, mitre_marks, move_arrows,
+    move_strip, notices, repeat_strip, shape_strip, size_handles, stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -86,7 +87,7 @@ use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
 use crate::viewport::frame::OwnBox;
-use crate::viewport::guides::{Guides, visible_plane, visible_squares};
+use crate::viewport::guides::{Guides, easy_square, visible_plane, visible_squares};
 use crate::viewport::handles::{
     self, EndHandle, Handle, SizeHandle, end_handle_under, handle_under, size_handle_under,
 };
@@ -101,6 +102,7 @@ use crate::viewport::renderer::{Ghost, GhostKind, GpuMesh, Scene, SceneRenderer,
 use crate::viewport::rings::{self, Rings, reach_of};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sheet::{Pointing, Sheet};
+use crate::viewport::side;
 use crate::viewport::sizes::{Sizes, position_of, round_about};
 use crate::viewport::surroundings::{Share, Surroundings, share_on_screen};
 use crate::viewport::targets::{RenderTargets, TargetSize};
@@ -129,6 +131,9 @@ const LANDMARK_REACH: f64 = 12.0;
 /// How near to touching another body, or to being in line with it, one being moved goes there of its
 /// own accord.
 const PULL_REACH: f64 = 10.0;
+/// How much larger the squares on a side that is drawn on look than those of the floor, so as not to
+/// hide what it is made of.
+const PAPER_SQUARES: f64 = 2.0;
 
 /// What the files of projects are called in the windows for choosing one, and their names end with.
 const PROJECT_FILES: (&str, &[&str]) = ("IntuitiveCAD project", &["icad"]);
@@ -376,6 +381,8 @@ struct Session {
     /// Which hole the menu was opened on, and one being changed.
     finder: Finder,
     digging: Option<HoleWork>,
+    /// How to draw the next shape, which is how the last one was drawn.
+    manner: Manner,
     /// The row being made of a body, or its mirror image, if there is one.
     repeating: Option<Repeating>,
     /// The one that the kernel was asked for, until it is there.
@@ -482,6 +489,7 @@ impl Session {
             edging: None,
             finder: Finder::default(),
             digging: None,
+            manner: Manner::default(),
             repeating: None,
             repeated: None,
             image: None,
@@ -575,6 +583,11 @@ impl Session {
             self.mover.hear(&result);
             self.merger.hear(&result);
             self.finder.hear(&result);
+            if let KernelResult::BoardsFound(body, planks) = &result
+                && let Some(drawn) = drawn_on(&mut self.digging).filter(|on| on.body() == *body)
+            {
+                drawn.hear(planks.clone());
+            }
             match self.carver.hear(&result) {
                 Some(carver::Outcome::Cut(body)) => self.selection.select_body(body),
                 Some(carver::Outcome::Refused(body, reason)) => self.mover.refuse(body, &reason),
@@ -863,6 +876,7 @@ impl Session {
         {
             self.press_closed_list = egui::Popup::is_any_open(ctx);
         }
+        self.look_at_drawing();
         let was_held = self.navigator.is_button_held();
         let (was_gripping, was_carrying) =
             (self.navigator.is_gripping(), self.navigator.is_carrying());
@@ -889,9 +903,13 @@ impl Session {
                     }
                 }
                 (Held::Hole, _) => {
+                    let grasp = Grasp {
+                        on: surface_under(ray, self.bodies.meshes()),
+                        is_on_arrow: self.is_on_hole_arrow(self.navigator.cursor()),
+                    };
+                    let (snap, unit) = (self.snap(), self.setup.sheet.unit);
                     if let Some(digging) = &mut self.digging {
-                        let on = surface_under(ray, self.bodies.meshes());
-                        digging.grab(ray, on);
+                        digging.grab(ray, grasp, snap, unit);
                     }
                 }
                 (Held::Row(by, near), _) => {
@@ -910,7 +928,16 @@ impl Session {
             if let Some(mitring) = self.mitring.as_mut().filter(|_| !was_carrying) {
                 mitring.choose_held();
             }
-            self.let_go(!was_carrying || matches!(event, WindowEvent::Focused(false)));
+            let is_lost = matches!(event, WindowEvent::Focused(false));
+            if let Some(drawn) = drawn_on(&mut self.digging) {
+                if !was_carrying && !is_lost {
+                    drawn.click();
+                } else if drawn.is_starting() && !is_lost {
+                    // How deep is what comes next.
+                    self.enter_sizes = true;
+                }
+            }
+            self.let_go(!was_carrying || is_lost);
         }
         if self.navigator.is_button_held() && !was_held {
             // Movement keys must not type into a text field that was being edited.
@@ -941,9 +968,10 @@ impl Session {
         else {
             return None;
         };
-        // With Shift, the left button pans. With Ctrl, it adds to what is selected.
+        // With Shift, the left button pans. With Ctrl, it adds to what is selected, or draws the other way.
         let modifiers = self.navigator.modifiers();
-        if modifiers.shift_key() || modifiers.control_key() {
+        let is_drawing = matches!(self.digging, Some(HoleWork::Drawing(_)));
+        if modifiers.shift_key() || (modifiers.control_key() && !is_drawing) {
             return None;
         }
         let (camera, viewport) = (self.navigator.camera(), self.viewport());
@@ -1035,8 +1063,7 @@ impl Session {
         if digging.is_filled_by(under.and_then(|index| self.bodies.id(index))) {
             return true;
         }
-        let arrow = self.hole_arrow(digging);
-        if handle_under(arrow.as_slice(), cursor, self.window.scale_factor()).is_some() {
+        if self.is_on_hole_arrow(cursor) {
             return true;
         }
         let nearest = under.and_then(|index| meshes[index].nearest_to(ray));
@@ -1044,7 +1071,27 @@ impl Session {
         grip.is_some_and(|grip| nearest.is_none_or(|nearest| grip <= nearest + IN_FRONT))
     }
 
-    /// The arrow to drag the last hole of a row by.
+    fn is_on_hole_arrow(&self, cursor: DVec2) -> bool {
+        let arrow = self.digging.as_ref().and_then(|work| self.hole_arrow(work));
+        handle_under(arrow.as_slice(), cursor, self.window.scale_factor()).is_some()
+    }
+
+    /// Lets what is being drawn know how large things on that side look, and whether Ctrl is down.
+    fn look_at_drawing(&mut self) {
+        let (camera, viewport) = (self.navigator.camera(), self.viewport());
+        let reach = PULL_REACH * self.window.scale_factor();
+        let is_swapped = self.navigator.modifiers().control_key();
+        let ray = camera.ray(self.navigator.cursor(), viewport);
+        if let Some(drawn) = drawn_on(&mut self.digging) {
+            let side = drawn.side();
+            let at = side.met(ray).map_or_else(|| side.middle(), |(at, _)| at);
+            let depth = camera.sight_to(side.place(at, 0.0)).length();
+            let pixel = depth * millimetres_per_pixel_at_unit_depth(viewport);
+            drawn.look(reach * pixel, is_swapped);
+        }
+    }
+
+    /// The arrow to drag the last hole of a row by, or a shape into the side that it is on.
     fn hole_arrow(&self, work: &HoleWork) -> Option<Handle> {
         let camera = self.navigator.camera();
         let scale = self.window.scale_factor();
@@ -1190,6 +1237,7 @@ impl Session {
 
     /// Takes the hole in hand to where the pointer is.
     fn drag_hole(&mut self) {
+        self.look_at_drawing();
         let camera = self.navigator.camera();
         let ray = camera.ray(self.navigator.cursor(), self.viewport());
         let (snap, unit) = (self.snap(), self.setup.sheet.unit);
@@ -1608,6 +1656,7 @@ impl Session {
         };
         let mut pointing = Pointing::Elsewhere;
         let mut chosen_view = None;
+        let mut faced = None;
         let mut covered = 0.0;
         let mut delete = false;
         let mut asked = Vec::new();
@@ -1634,6 +1683,7 @@ impl Session {
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
             .and_then(|cursor| self.handle_at(cursor));
+        let is_on_arrow = hovered.is_some() && self.is_on_hole_arrow(self.navigator.cursor());
         let is_stepping = self.snap().is_on;
         let is_on_sliding = cursor.is_some_and(|cursor| self.is_on_sliding(cursor));
         // Whatever a body is dragged by is in front of what is behind it.
@@ -1768,6 +1818,25 @@ impl Session {
                             drilling.set_along(along);
                         }
                         entered.lay_out(drilling.row_mut());
+                        is_edit_done = entered.is_done;
+                        if entered.is_cancelled {
+                            self.selection.end_edit();
+                        }
+                    }
+                    HoleWork::Drawing(drawn) => {
+                        let scale = f64::from(ctx.pixels_per_point());
+                        let arrow = drawn.tip();
+                        let arrow =
+                            arrow.and_then(|tip| handles::arrow_from(camera, viewport, tip, scale));
+                        let shown = draw_strip::Shown {
+                            has_arrow: arrow.is_some(),
+                            ..drawn_in(drawn, &self.past.names, refused)
+                        };
+                        let (space, entered) = draw_strip::show(ctx, bar, &shown, unit, enter);
+                        strip = space;
+                        entered.draw(drawn);
+                        self.manner = drawn.manner();
+                        faced = entered.looks_straight.then(|| drawn.facing());
                         is_edit_done = entered.is_done;
                         if entered.is_cancelled {
                             self.selection.end_edit();
@@ -2300,7 +2369,11 @@ impl Session {
                 let scale = f64::from(ctx.pixels_per_point());
                 let tip = work.tip(camera.eye());
                 let arrow = tip.and_then(|tip| handles::arrow_from(camera, viewport, tip, scale));
-                let lit = arrow.filter(|_| work.is_held() || hovered.is_some());
+                let is_lit = match work {
+                    HoleWork::Drawing(drawn) => is_on_arrow || drawn.is_pulling(),
+                    _ => work.is_held() || hovered.is_some(),
+                };
+                let lit = arrow.filter(|_| is_lit);
                 let lit = lit.map(|arrow| arrow.axis);
                 taken.extend(move_arrows::show(ctx, arrow.as_slice(), lit, None));
                 let beside = tip.map_or(0.0, |(tip, ..)| {
@@ -2314,7 +2387,9 @@ impl Session {
                 if work.is_held() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if hovered.is_some() {
-                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    let touched = drawing_touched(work, seen, self.navigator.cursor());
+                    let touched = touched.filter(|_| !is_on_arrow);
+                    ctx.set_cursor_icon(touched.unwrap_or(egui::CursorIcon::Grab));
                 }
             }
             if let Some(row) = self.repeating.as_ref().filter(|_| is_repeating) {
@@ -2441,6 +2516,10 @@ impl Session {
         self.navigator.set_workspace(self.setup.sheet);
         if let Some(view) = chosen_view {
             self.navigator.show(view, self.bodies.meshes());
+        }
+        if let Some((ways, middle)) = faced {
+            self.navigator.face(ways, middle);
+            self.window.request_redraw();
         }
         if self.tools.stay_above_floor != was_locked {
             self.navigator
@@ -2580,6 +2659,10 @@ impl Session {
         let is_strip_open = self.digging.is_some() || self.repeating.is_some();
         if is_strip_open && self.tools.shape.is_none() {
             // Nor must a click beside it lose what was done to a hole, or a row.
+            let ray = camera.ray(click.cursor, self.viewport());
+            if let Some(drawn) = drawn_on(&mut self.digging) {
+                drawn.toggle(ray);
+            }
             return;
         }
         if self.is_cutting() {
@@ -2670,11 +2753,13 @@ impl Session {
             let side = mirror::facing(mesh, face);
             side.map_or_else(Side::Unfit, |(axis, end)| Side::Square(axis, end))
         });
+        let is_flat = shown_side(&self.bodies, on.body, face).is_some();
         let near = self.bodies.index_of(on.body);
         let near = near.map(|index| self.point_at(click.cursor, index));
         let spot = Spot {
             near: near.unwrap_or_default(),
             face,
+            is_flat,
             is_end,
             corner,
             edge: edge.map(|(_, edge)| edge),
@@ -2763,6 +2848,24 @@ impl Session {
             let drilling = Drilling::start(hole, mesh, contact, unit);
             self.start_on_hole(HoleWork::Repeating(drilling.into()));
         }
+    }
+
+    /// Starts drawing on a side of a body.
+    fn start_drawing(&mut self, body: BodyId, face: u32) {
+        let side = shown_side(&self.bodies, body, Some(face));
+        let Some((side, index)) = side.zip(self.bodies.index_of(body)) else {
+            return;
+        };
+        let (mesh, contact) = self.bodies.standing_as_made(index);
+        let coat = Coat::on(mesh, &OwnBox::of(mesh, contact));
+        let whole = (mesh.clone(), coat.map(|coat| coat.material));
+        let cutter = self.shapes.number(1)[0];
+        let near = self.menu.near();
+        let drawn = Sketching::start((body, cutter), side, whole, near, self.manner);
+        self.start_on_hole(HoleWork::Drawing(drawn.into()));
+        // There is nothing to type before there is a shape.
+        self.enter_sizes = false;
+        self.kernel.send(KernelCommand::FindBoards { body });
     }
 
     fn start_on_hole(&mut self, work: HoleWork) {
@@ -2959,6 +3062,7 @@ impl Session {
                 self.selection.start_edit(body, Edit::Cut);
                 self.tools.select = true;
             }
+            (Choice::Draw(face), Some(body)) => self.start_drawing(body, face),
             (Choice::ChangeHole, Some(_)) => {
                 if let Ok(Some(hole)) = self.finder.found() {
                     self.start_digging(hole.clone());
@@ -3356,6 +3460,19 @@ impl Session {
             guides.light(camera, viewport, lit);
             return;
         }
+        if let Some(HoleWork::Drawing(drawn)) = &self.digging {
+            let middle = drawn.side().place(drawn.side().middle(), 0.0);
+            let depth = camera.sight_to(middle).length();
+            let pixel = depth * millimetres_per_pixel_at_unit_depth(viewport);
+            let sheet = &self.setup.sheet;
+            let squares = easy_square(sheet.grid.spacings(sheet.unit), PAPER_SQUARES * pixel);
+            let paper = drawn.paper(squares);
+            guides.mark_paper(
+                camera,
+                viewport,
+                [paper, drawn.side().edges(), drawn.middle_lines()],
+            );
+        }
         if self.digging.is_some() {
             return;
         }
@@ -3543,6 +3660,40 @@ fn work_on(edited: Option<Edited>, work: &mut Option<HoleWork>) -> Option<(BodyI
     Some((edited.body, work.as_mut()?))
 }
 
+/// What is being drawn, if anything is.
+fn drawn_on(work: &mut Option<HoleWork>) -> Option<&mut Sketching> {
+    match work {
+        Some(HoleWork::Drawing(drawn)) => Some(drawn),
+        _ => None,
+    }
+}
+
+/// A side of a body as it was made, if that is flat.
+fn shown_side(bodies: &Bodies<GpuMesh>, body: BodyId, face: Option<u32>) -> Option<side::Side> {
+    let (mesh, contact) = bodies.standing_as_made(bodies.index_of(body)?);
+    side::Side::new(mesh, contact, face?)
+}
+
+/// What the pointer looks like on a side that is being drawn on.
+fn drawing_touched(work: &HoleWork, seen: Seen<'_>, cursor: DVec2) -> Option<egui::CursorIcon> {
+    let HoleWork::Drawing(drawn) = work else {
+        return None;
+    };
+    let Seen { camera, viewport } = seen;
+    Some(match drawn.touched(camera.ray(cursor, viewport))? {
+        Touch::Blank => egui::CursorIcon::Crosshair,
+        Touch::Shape => egui::CursorIcon::Grab,
+        Touch::Corner(at, middle) => {
+            let off = camera.pixel_of(at, viewport)? - camera.pixel_of(middle, viewport)?;
+            if off.x * off.y > 0.0 {
+                egui::CursorIcon::ResizeNwSe
+            } else {
+                egui::CursorIcon::ResizeNeSw
+            }
+        }
+    })
+}
+
 /// What a body is called.
 fn titled(names: &Names, body: BodyId) -> String {
     object_list::title_of(names, body, names.given.get(&body))
@@ -3607,6 +3758,44 @@ fn dug_out(
         values: values.collect(),
         refused: refused.map(str::to_owned),
         can_keep,
+    }
+}
+
+/// What the strip says of a shape being drawn.
+fn drawn_in(
+    drawn: &Sketching,
+    names: &Names,
+    (refused, can_keep): (Option<&str>, bool),
+) -> draw_strip::Shown {
+    let named = drawn.named();
+    let mut named = named.map(|(body, given)| object_list::title_of(names, *body, given.as_ref()));
+    let on = named.next();
+    let others: Vec<_> = named.collect();
+    let is_merged = on.is_some();
+    let also = (!others.is_empty()).then(|| format!("Cuts {} as well", ui::listed(&others)));
+    let values = drawn.numbers().into_iter();
+    let values = values.map(|number| draw_strip::Value {
+        number,
+        length: drawn.length(number),
+        limits: drawn.limits(number),
+    });
+    let wood = |material| Material::WOODS.contains(&material);
+    draw_strip::Shown {
+        body: on.unwrap_or_else(|| titled(names, drawn.body())),
+        also,
+        is_merged,
+        manner: drawn.manner(),
+        has_shape: drawn.has_shape(),
+        centred: drawn.centred(),
+        behind: drawn.behind(),
+        is_wood: drawn.made_of.is_some_and(wood),
+        values: values.collect(),
+        depth: drawn.depth(),
+        depth_limits: drawn.depth_limits(),
+        can_go_through: drawn.can_go_through(),
+        has_arrow: false,
+        refused: refused.map(str::to_owned),
+        can_keep: can_keep && drawn.command().is_some(),
     }
 }
 

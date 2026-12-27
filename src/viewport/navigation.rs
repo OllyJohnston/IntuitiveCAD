@@ -142,6 +142,13 @@ impl Navigator {
         self.camera.show(view);
     }
 
+    /// Turns the view square to a side of a body, which has these ways along it and out of it, with a
+    /// point on that in the middle.
+    pub fn face(&mut self, ways: [DVec3; 3], middle: DVec3) {
+        self.camera.center_on(middle);
+        self.camera.face(ways);
+    }
+
     /// Starts afresh with a view of everything between two corners, still kept above the floor if it
     /// was.
     pub fn frame(&mut self, min: DVec3, max: DVec3) {

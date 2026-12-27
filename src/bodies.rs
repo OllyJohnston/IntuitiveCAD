@@ -230,6 +230,7 @@ impl<G> Bodies<G> {
             KernelResult::Tried(_)
             | KernelResult::FitChecked { .. }
             | KernelResult::CutChecked(_)
+            | KernelResult::BoardsFound(..)
             | KernelResult::HoleFound(..)
             | KernelResult::Spare(_) => {}
             KernelResult::KernelError {

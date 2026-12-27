@@ -10,11 +10,12 @@ use glam::DVec3;
 
 use super::{BACKDROP, MARGIN, PANEL_GAP, listed, to_color};
 use crate::kernel::protocol::{
-    BodyId, Boolean, HoleEdit, HoleRow, KernelCommand, Past, Row, RowState, StepId, Turn,
+    BodyId, Boolean, CutOut, HoleEdit, HoleRow, KernelCommand, Past, Row, RowState, StepId, Turn,
 };
 use crate::units::{LengthUnit, degrees, percentage};
 use crate::viewport::axes::Axis;
 use crate::viewport::changes;
+use crate::viewport::drawing::{Figure, Pull};
 use crate::viewport::guides::OVERHANG_COLOR;
 
 const PADDING: i8 = 10;
@@ -364,6 +365,26 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             };
             [what, format!("with {}", listed(&row.others))]
         }
+        KernelCommand::CutWith(CutOut {
+            drawn: Some(drawing),
+            ..
+        }) => {
+            let across = match drawing.figure {
+                Figure::Rectangle([one, other]) => {
+                    let sides = [one.max(other), one.min(other)].map(|side| unit.figure(side));
+                    format!("{} {}", sides.join(" × "), unit.symbol())
+                }
+                Figure::Circle { radius } => format!("Ø {}", unit.describe(2.0 * radius)),
+            };
+            let depth = match drawing.pull {
+                Pull::By(by) => format!("{} deep", unit.describe(by.abs())),
+                Pull::Through => "right through".to_owned(),
+            };
+            [
+                format!("Cut {name} into {}", listed(&row.others)),
+                format!("{across}, {depth}"),
+            ]
+        }
         KernelCommand::CutWith(cut) => {
             let room = match cut.clearance {
                 None => String::new(),
@@ -420,6 +441,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
         | KernelCommand::CheckCut(_)
+        | KernelCommand::FindBoards { .. }
         | KernelCommand::FindHole(_)
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
@@ -458,7 +480,7 @@ pub(super) fn capitalised(words: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernel::protocol::{CutOut, HoleChange};
+    use crate::kernel::protocol::HoleChange;
     use egui::{Key, Pos2, Shape, pos2, vec2};
     use glam::{DVec3, Vec3};
 
@@ -466,6 +488,7 @@ mod tests {
     use crate::ui::test_support::Screen;
     use crate::viewport::blends::{Blend, BlendRef};
     use crate::viewport::changes::{End, Size};
+    use crate::viewport::drawing::Drawing;
     use crate::viewport::finish::{Coat, Material};
     use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
@@ -794,6 +817,7 @@ mod tests {
                 cutter: BodyId(6),
                 from: Vec::new(),
                 clearance,
+                drawn: None,
                 reshaped: Vec::new(),
                 rows: Vec::new(),
             };
@@ -806,6 +830,31 @@ mod tests {
         assert_eq!(cut(Some(0.0)), format!("{used_up}, which stays"));
         let room = format!("{used_up}, which stays with 0.2 mm clearance");
         assert_eq!(cut(Some(0.2)), room);
+        let drawn = |figure, pull| {
+            let cut = CutOut {
+                cutter: BodyId(6),
+                from: Vec::new(),
+                clearance: None,
+                drawn: Some(
+                    Drawing {
+                        ways: DVec3::AXES,
+                        middle: DVec3::ZERO,
+                        figure,
+                        pull,
+                    }
+                    .into(),
+                ),
+                reshaped: Vec::new(),
+                rows: Vec::new(),
+            };
+            let mut row = row(0, KernelCommand::CutWith(cut), RowState::InEffect);
+            row.others = vec!["box 2".into()];
+            describe(&row, UNIT).join(" | ")
+        };
+        let pocket = drawn(Figure::Rectangle([20.0, 40.0]), Pull::By(-12.0));
+        assert_eq!(pocket, "Cut box 1 into box 2 | 40 × 20 mm, 12 mm deep");
+        let bore = drawn(Figure::Circle { radius: 10.0 }, Pull::Through);
+        assert_eq!(bore, "Cut box 1 into box 2 | Ø 20 mm, right through");
         let body = BodyId(6);
         let width = Size::Along(Axis::X, End::Max);
         for (size, called, expected) in [

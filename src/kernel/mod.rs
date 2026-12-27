@@ -6,6 +6,7 @@
 mod blending;
 mod cutting;
 mod distance;
+mod drawn;
 mod holes;
 pub mod modeler;
 mod parts;

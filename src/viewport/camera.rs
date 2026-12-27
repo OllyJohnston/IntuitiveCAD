@@ -18,6 +18,8 @@ const NEAR_PLANE: f64 = 0.1;
 /// How far an orthographic view reaches in front of and behind its pivot, beyond `distance`.
 const ORTHOGRAPHIC_REACH: f64 = 100_000.0;
 const DISTANCE_LIMITS: (f64, f64) = (1.0, 1_000_000.0);
+/// Less of a horizontal part of a direction than this is none.
+const LEVEL: f64 = 1e-9;
 /// How close to the floor the camera may come while it is above it.
 const FLOOR_CLEARANCE: f64 = 1.0;
 /// How steeply the camera looks down, at least, after being brought up from below the floor.
@@ -292,7 +294,7 @@ impl Camera {
 
     /// The least pivot distance at which every corner of a box is inside the window.
     fn distance_to_see(&self, bounds: [DVec3; 2], viewport: DVec2, covered: f64) -> f64 {
-        let heading = self.turn.map_or(self.heading, |turn| turn.to);
+        let heading = self.aimed();
         let to_view = heading.basis().transpose();
         let perspective = self.target_progress();
         // Kept clear at the top as well, so that the box stays in the middle.
@@ -503,19 +505,51 @@ impl Camera {
 
     /// Turns to a standard orthographic view, or toggles projection if already there.
     pub fn show(&mut self, view: StandardView) {
-        let current = self.turn.map_or(self.heading, |turn| turn.to);
-        self.projection = match self.projection {
-            Projection::Orthographic if current.matches(view.heading()) => Projection::Perspective,
-            _ => Projection::Orthographic,
+        let is_there = self.aimed().matches(view.heading());
+        if is_there && self.projection == Projection::Orthographic {
+            self.projection = Projection::Perspective;
+        } else {
+            self.turn_to(view.heading());
+        }
+        self.allowed_beneath = view == StandardView::Bottom;
+    }
+
+    /// Turns until something that looks `out` is seen face on, with one of two ways along it level.
+    pub fn face(&mut self, [u, v, out]: [DVec3; 3]) {
+        let forward = -out;
+        let aimed = self.aimed();
+        let pitch = forward.z.clamp(-1.0, 1.0).asin();
+        let is_overhead = forward.truncate().length() < LEVEL;
+        let ways = [u, v, -u, -v];
+        let yaws = ways.map(|right| right.y.atan2(right.x));
+        // Straight up or down any side of it can be at the bottom, so that takes the least turning.
+        let level = yaws.map(|yaw| Heading { yaw, pitch }.nearest_to(aimed));
+        let heading = if is_overhead {
+            let off = |heading: &Heading| (heading.yaw - aimed.yaw).abs();
+            let nearest = level.into_iter().min_by(|a, b| off(a).total_cmp(&off(b)));
+            nearest.expect("four ways")
+        } else {
+            let yaw = (-forward.x).atan2(forward.y);
+            Heading { yaw, pitch }
         };
-        if !current.matches(view.heading()) {
+        self.turn_to(heading);
+        self.allowed_beneath = heading.pitch > 0.0;
+    }
+
+    /// Where it points once it has turned.
+    fn aimed(&self) -> Heading {
+        self.turn.map_or(self.heading, |turn| turn.to)
+    }
+
+    fn turn_to(&mut self, heading: Heading) {
+        self.projection = Projection::Orthographic;
+        if !self.aimed().matches(heading) {
             self.turn = Some(Turn {
                 from: self.heading,
-                to: view.heading().nearest_to(self.heading),
+                to: heading.nearest_to(self.heading),
                 progress: 0.0,
             });
         }
-        self.allowed_beneath = view == StandardView::Bottom;
     }
 
     pub fn is_floor_locked(&self) -> bool {
@@ -616,7 +650,7 @@ impl Camera {
 
     /// The standard view being shown or turned to, if any.
     pub fn standard_view(&self) -> Option<StandardView> {
-        let heading = self.turn.map_or(self.heading, |turn| turn.to);
+        let heading = self.aimed();
         StandardView::ALL
             .into_iter()
             .find(|view| heading.matches(view.heading()))
@@ -1093,6 +1127,40 @@ mod tests {
             camera.look(DVec2::new(f64::from(step) * 0.01, f64::from(step) * -0.001));
             camera.fly(DVec3::NEG_Z, true, Duration::from_secs(1));
             assert!(!camera.is_moving(), "still moving at step {step}");
+        }
+    }
+
+    #[test]
+    fn any_side_can_be_faced_with_the_least_turning() {
+        let [x, y, z] = [DVec3::X, DVec3::Y, DVec3::Z];
+        let slope = DVec3::new(0.6, 0.0, 0.8);
+        let turned = DVec3::new(0.8, 0.6, 0.0);
+        for ways in [
+            [x, z, -y],
+            [y, z, x],
+            [y, x, -z],
+            [y, slope.cross(y), slope],
+            [turned, z.cross(turned), z],
+        ] {
+            let mut camera = Camera::framing(DVec3::ZERO, DVec3::splat(100.0));
+            camera.lock_floor(true);
+            camera.face(ways);
+            camera.advance(TRANSITION);
+            camera.advance(TRANSITION);
+            let seen = camera.orientation();
+            assert!(seen.z_axis.abs_diff_eq(-ways[2], 1e-9), "{ways:?}");
+            assert_eq!(camera.projection(), Projection::Orthographic);
+            let level = [ways[0], ways[1]].map(|way| way.dot(seen.x_axis).abs());
+            assert!(
+                level.into_iter().any(|along| along > 1.0 - 1e-9),
+                "{ways:?}"
+            );
+            // It is no more than an eighth of a turn from how it was, if it can be any way round.
+            let before = Camera::framing(DVec3::ZERO, DVec3::splat(100.0)).orientation();
+            if ways[2].z.abs() == 1.0 {
+                assert!(before.x_axis.dot(seen.x_axis) > 0.7, "{ways:?}");
+            }
+            assert!(!camera.is_moving(), "the floor is not in its way: {ways:?}");
         }
     }
 

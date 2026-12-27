@@ -1,0 +1,1414 @@
+//! Drawing a shape on a flat side of a body and pushing it in, from asking for that until it is kept
+//! or given up.
+
+use std::f64::consts::TAU;
+
+use glam::{DVec2, DVec3};
+
+use crate::digging::{Number, Outline};
+use crate::kernel::protocol::{BodyId, CutOut, CutSite, KernelCommand, Plank};
+use crate::shape_maker::SIZE_LIMITS;
+use crate::snap::Snap;
+use crate::units::LengthUnit;
+use crate::viewport::axes::Axis;
+use crate::viewport::changes::End;
+use crate::viewport::drawing::{Drawing, Figure, Pull};
+use crate::viewport::finish::Material;
+use crate::viewport::measure::Measure;
+use crate::viewport::mesh::Mesh;
+use crate::viewport::picking::Ray;
+use crate::viewport::side::Side;
+
+/// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
+const CLOSE: f64 = 1e-3;
+/// How far in from its edges to look for what is behind a shape, as a share of it, so that what is
+/// only beside it does not count.
+const INSET: f64 = 1e-3;
+/// How many places to look at along each side of a shape.
+const LOOKS: usize = 5;
+/// The most times that one line goes in or out of a body.
+const MOST_CROSSINGS: usize = 64;
+/// Into how many straight lines to draw a circle.
+const ROUND: usize = 72;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kind {
+    #[default]
+    Rectangle,
+    Circle,
+}
+
+/// How to draw, which is the same the next time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Manner {
+    pub kind: Kind,
+    /// Whether a rectangle starts from its middle rather than from a corner.
+    pub from_middle: bool,
+}
+
+/// What is behind a shape.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Behind {
+    /// It has not been pushed in yet.
+    Untouched,
+    /// This much is left there.
+    Leaves(f64),
+    /// It comes out on the other side, but not everywhere.
+    ThroughInPlaces,
+    Through,
+}
+
+/// A corner of the box around a shape, or for a circle anywhere on it.
+type Corner = [End; 2];
+
+/// What the pointer is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Touch {
+    /// Where a new shape would start.
+    Blank,
+    Shape,
+    /// Something to change its size by, and the middle that it is moved away from or towards.
+    Corner(DVec3, DVec3),
+}
+
+/// What the pointer has hold of, with what there was before.
+#[derive(Clone, Debug)]
+struct Held {
+    by: Hold,
+    before: State,
+    /// What was cut then.
+    chosen: Vec<CutSite>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Hold {
+    /// A new shape that starts at `from`, once the pointer has gone from where it was pressed.
+    New {
+        from: DVec2,
+        pressed: DVec2,
+    },
+    /// The shape itself, which was taken hold of here.
+    Shape(DVec2),
+    Corner(Corner),
+    /// The arrow, this far out.
+    Arrow(f64),
+}
+
+/// All that is there to be changed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct State {
+    /// The lowest and the highest corner of the shape, once there is one.
+    shape: Option<[DVec2; 2]>,
+    /// How far it goes out from the side, which is less than nothing into the body.
+    pull: f64,
+    /// Whether it goes right through instead, however thick the body is there.
+    is_through: bool,
+    /// The edges that it is measured from.
+    edges: [End; 2],
+}
+
+/// What there is of a body along a line that goes into it.
+type Layers = Vec<[f64; 2]>;
+
+pub struct Sketching {
+    body: BodyId,
+    /// The number of what will cut, for which there never is a body.
+    cutter: BodyId,
+    side: Side,
+    /// All of the body, as it was at the start.
+    whole: Mesh,
+    /// What that is made of, if it is all the same.
+    pub made_of: Option<Material>,
+    /// The boards that it was merged from, once the kernel has said.
+    planks: Option<Vec<Plank>>,
+    /// Those that are cut, starting with the one that is drawn on.
+    chosen: Vec<CutSite>,
+    /// Where drawing began, or the menu was opened.
+    near: DVec2,
+    manner: Manner,
+    state: State,
+    held: Option<Held>,
+    /// Whether to start the other way than chosen for as long as something is held.
+    is_swapped: bool,
+    /// How near the pointer has to be to something, in millimetres on the side.
+    reach: f64,
+    /// What there is behind the shape, at several places on it.
+    layers: Vec<Layers>,
+}
+
+impl Sketching {
+    /// Starts on a side of a body, near a place on that.
+    pub fn start(
+        (body, cutter): (BodyId, BodyId),
+        side: Side,
+        (whole, made_of): (Mesh, Option<Material>),
+        near: DVec3,
+        manner: Manner,
+    ) -> Self {
+        let [u, v, _] = side.ways();
+        Self {
+            body,
+            cutter,
+            near: DVec2::new(near.dot(u), near.dot(v)),
+            side,
+            whole,
+            made_of,
+            planks: None,
+            chosen: Vec::new(),
+            manner,
+            state: State {
+                shape: None,
+                pull: 0.0,
+                is_through: false,
+                edges: [End::Min; 2],
+            },
+            held: None,
+            is_swapped: false,
+            reach: 0.0,
+            layers: Vec::new(),
+        }
+    }
+
+    pub fn body(&self) -> BodyId {
+        self.body
+    }
+
+    pub fn side(&self) -> &Side {
+        &self.side
+    }
+
+    /// Takes note of the boards that the body was merged from.
+    pub fn hear(&mut self, planks: Vec<Plank>) {
+        self.planks = Some(planks);
+        self.choose_plank_at(self.near);
+    }
+
+    /// Takes note of how large something is on the side that the pointer can just be told apart from,
+    /// and whether to start from the middle instead of a corner, or the other way round.
+    pub fn look(&mut self, reach: f64, is_swapped: bool) {
+        self.reach = reach;
+        self.is_swapped = is_swapped;
+    }
+
+    /// Only cuts the board that is at a place on the side.
+    fn choose_plank_at(&mut self, at: DVec2) {
+        let whole = CutSite {
+            body: self.body,
+            board: None,
+        };
+        let under = self.plank_under(self.straight_at(at));
+        // Without a board just there, the one that was drawn on before is as good as any.
+        let site = match self.planks.as_deref() {
+            None => None,
+            Some([]) => Some(whole),
+            Some([any, ..]) => {
+                let any = self.chosen.is_empty().then_some(any);
+                under.or(any).map(|plank| plank.site)
+            }
+        };
+        if let Some(site) = site {
+            self.chosen = vec![site];
+        }
+        self.look_behind();
+    }
+
+    fn plank_under(&self, ray: Ray) -> Option<&Plank> {
+        let nearest = |plank: &Plank| {
+            let hits = plank.meshes.iter().filter_map(|mesh| mesh.nearest_to(ray));
+            hits.min_by(f64::total_cmp)
+        };
+        let planks = self.planks.iter().flatten();
+        let hits = planks.filter_map(|plank| Some((plank, nearest(plank)?)));
+        let first = hits.min_by(|(_, a), (_, b)| a.total_cmp(b));
+        first.map(|(plank, _)| plank)
+    }
+
+    /// Cuts the board that a ray meets as well, or no longer does. The one drawn on stays.
+    pub fn toggle(&mut self, ray: Ray) {
+        let Some(site) = self.plank_under(ray).map(|plank| plank.site) else {
+            return;
+        };
+        match self.chosen.iter().position(|other| *other == site) {
+            Some(0) => return,
+            Some(at) => _ = self.chosen.remove(at),
+            None => self.chosen.push(site),
+        }
+        self.look_behind();
+    }
+
+    /// What the boards that are cut were made as, starting with the one drawn on. There are none unless
+    /// the body was merged.
+    pub fn named(&self) -> impl Iterator<Item = &(BodyId, Option<String>)> {
+        self.chosen.iter().filter_map(|site| {
+            let mut planks = self.planks.iter().flatten();
+            Some(&planks.find(|plank| plank.site == *site)?.named)
+        })
+    }
+
+    /// Finds out what there is of all that is cut, from the shape inwards.
+    fn look_behind(&mut self) {
+        let Some([min, max]) = self.state.shape else {
+            self.layers.clear();
+            return;
+        };
+        let meshes: Vec<_> = if self.named().next().is_none() {
+            vec![&self.whole]
+        } else {
+            let planks = self.planks.iter().flatten();
+            let planks = planks.filter(|plank| self.chosen.contains(&plank.site));
+            planks.flat_map(|plank| &plank.meshes).collect()
+        };
+        // What is cut may be much narrower than the shape.
+        let points = meshes.iter().flat_map(|mesh| &mesh.vertices);
+        let points = points.map(|vertex| self.side.lay(vertex.position.as_dvec3()));
+        let nowhere = [DVec2::INFINITY, DVec2::NEG_INFINITY];
+        let around = points.fold(nowhere, |[min, max], at| [min.min(at), max.max(at)]);
+        let (low, high) = (min.max(around[0]), max.min(around[1]));
+        if low.cmpge(high).any() {
+            self.layers.clear();
+            return;
+        }
+        let (middle, half) = (low.midpoint(high), (high - low) / 2.0 * (1.0 - INSET));
+        let steps = (0..LOOKS).map(|step| 2.0 * step as f64 / (LOOKS - 1) as f64 - 1.0);
+        let places = steps
+            .clone()
+            .flat_map(|x| steps.clone().map(move |y| middle + half * DVec2::new(x, y)));
+        let layers = places.filter(|at| self.is_in([min, max], *at)).map(|at| {
+            let ray = Ray {
+                origin: self.side.place(at, 0.0),
+                direction: -self.side.out(),
+            };
+            let layers = meshes.iter().flat_map(|mesh| layers_along(mesh, ray));
+            layers.collect()
+        });
+        self.layers = layers.collect();
+    }
+
+    /// How deep the shape has to go to come out on the other side everywhere, if there is anything of
+    /// the body behind it.
+    fn thickness(&self) -> Option<f64> {
+        let ends = self.layers.iter().flatten().map(|[_, end]| *end);
+        ends.max_by(f64::total_cmp)
+    }
+
+    pub fn behind(&self) -> Behind {
+        let depth = self.depth();
+        let Some(thickness) = self.thickness().filter(|_| depth > 0.0) else {
+            return Behind::Untouched;
+        };
+        if depth + CLOSE >= thickness {
+            return Behind::Through;
+        }
+        let there = self.layers.iter().filter(|layers| !layers.is_empty());
+        let left = there.map(|layers| {
+            let left = layers
+                .iter()
+                .map(|[start, end]| (end - start.max(depth)).max(0.0));
+            left.sum::<f64>()
+        });
+        match left.min_by(f64::total_cmp) {
+            Some(least) if least > CLOSE => Behind::Leaves(least),
+            _ => Behind::ThroughInPlaces,
+        }
+    }
+
+    pub fn manner(&self) -> Manner {
+        self.manner
+    }
+
+    /// Draws another way from now on. What was drawn stays as it is, but for a circle being round.
+    pub fn set_manner(&mut self, manner: Manner) {
+        self.manner.from_middle = manner.from_middle;
+        self.set_kind(manner.kind);
+    }
+
+    /// Which ways the side goes and looks, and its middle.
+    pub fn facing(&self) -> ([DVec3; 3], DVec3) {
+        (self.side.ways(), self.side.place(self.side.middle(), 0.0))
+    }
+
+    pub fn has_shape(&self) -> bool {
+        self.state.shape.is_some()
+    }
+
+    /// Whether numbers are measured to the middle of the shape, and that stays where it is.
+    pub fn is_from_middle(&self) -> bool {
+        self.manner.kind == Kind::Circle || self.manner.from_middle
+    }
+
+    /// Whether what is being dragged goes out from the middle.
+    fn grows_from_middle(&self) -> bool {
+        self.manner.kind == Kind::Circle || self.manner.from_middle != self.is_swapped
+    }
+
+    fn set_kind(&mut self, kind: Kind) {
+        if self.manner.kind == kind {
+            return;
+        }
+        self.manner.kind = kind;
+        if let Some([min, max]) = &mut self.state.shape
+            && kind == Kind::Circle
+        {
+            let middle = min.midpoint(*max);
+            let radius = (*max - *min).min_element() / 2.0;
+            (*min, *max) = (middle - radius, middle + radius);
+        }
+        self.look_behind();
+    }
+
+    /// The ways that the middle of the shape is exactly on the middle of the side.
+    pub fn centred(&self) -> Vec<Axis> {
+        let Some([min, max]) = self.state.shape else {
+            return Vec::new();
+        };
+        let off = min.midpoint(max) - self.side.middle();
+        let mut ways: Vec<_> = (0..2).filter(|way| off[*way].abs() < CLOSE).collect();
+        ways.sort_by_key(|way| self.side.called[*way] as usize);
+        ways.into_iter().map(|way| self.side.called[way]).collect()
+    }
+
+    /// What there is to say of the shape, in the order to say it.
+    pub fn numbers(&self) -> Vec<Number> {
+        let mut called = self.side.called;
+        called.sort_by_key(|axis| *axis as usize);
+        let sizes = match self.manner.kind {
+            Kind::Rectangle => called.map(Number::Size).to_vec(),
+            Kind::Circle => vec![Number::Diameter],
+        };
+        let distances = called.map(Number::Distance);
+        sizes.into_iter().chain(distances).collect()
+    }
+
+    /// How deep it goes, as a number by itself. That is never further than there is anything to cut.
+    pub fn depth(&self) -> f64 {
+        let depth = -self.state.pull;
+        match self.thickness() {
+            Some(thickness) if self.state.is_through || depth > thickness => thickness,
+            _ => depth,
+        }
+    }
+
+    pub fn depth_limits(&self) -> (f64, f64) {
+        (SIZE_LIMITS.0, self.thickness().unwrap_or(SIZE_LIMITS.1))
+    }
+
+    pub fn set_depth(&mut self, depth: f64) {
+        self.state.pull = -depth;
+        self.state.is_through = self
+            .thickness()
+            .is_some_and(|thickness| depth + CLOSE >= thickness);
+    }
+
+    /// Whether there is anything for it to go through.
+    pub fn can_go_through(&self) -> bool {
+        self.thickness().is_some()
+    }
+
+    pub fn go_through(&mut self) {
+        if let Some(thickness) = self.thickness() {
+            self.set_depth(thickness);
+        }
+    }
+
+    fn way(&self, called: Axis) -> usize {
+        usize::from(self.side.called[0] != called)
+    }
+
+    /// The edge that a way is measured from, and how the numbers go up from there.
+    fn edge(&self, way: usize) -> (f64, f64) {
+        match self.state.edges[way] {
+            End::Min => (self.side.reach[0][way], 1.0),
+            End::Max => (self.side.reach[1][way], -1.0),
+        }
+    }
+
+    /// What the distance from an edge is measured to.
+    fn target(&self, [min, max]: [DVec2; 2], way: usize) -> f64 {
+        match self.state.edges[way] {
+            _ if self.is_from_middle() => min.midpoint(max)[way],
+            End::Min => min[way],
+            End::Max => max[way],
+        }
+    }
+
+    /// In millimetres.
+    pub fn length(&self, number: Number) -> f64 {
+        let Some([min, max]) = self.state.shape else {
+            return 0.0;
+        };
+        match number {
+            Number::Size(axis) => (max - min)[self.way(axis)],
+            Number::Distance(axis) => {
+                let way = self.way(axis);
+                let (edge, inwards) = self.edge(way);
+                (self.target([min, max], way) - edge) * inwards
+            }
+            _ => (max - min).x,
+        }
+    }
+
+    /// The least and the most that a number can be.
+    pub fn limits(&self, number: Number) -> (f64, f64) {
+        let [min, max] = self.side.reach;
+        match number {
+            // It may go over an edge, but not miss the side.
+            Number::Distance(axis) => {
+                let size = self.length(Number::Size(axis));
+                (-size, (max - min)[self.way(axis)] + size)
+            }
+            _ => SIZE_LIMITS,
+        }
+    }
+
+    /// Gives a number another value. The middle stays where it is if things are measured to that, and
+    /// otherwise the side nearest the edge.
+    pub fn set(&mut self, number: Number, length: f64) {
+        let by = length - self.length(number);
+        let is_from_middle = self.is_from_middle();
+        let Some([min, max]) = &mut self.state.shape else {
+            return;
+        };
+        let way = match number {
+            Number::Size(axis) | Number::Distance(axis) => usize::from(self.side.called[0] != axis),
+            _ => 0,
+        };
+        let edge = self.state.edges[way];
+        match number {
+            Number::Distance(_) => {
+                let by = if edge == End::Min { by } else { -by };
+                min[way] += by;
+                max[way] += by;
+            }
+            Number::Size(_) if is_from_middle => {
+                min[way] -= by / 2.0;
+                max[way] += by / 2.0;
+            }
+            Number::Size(_) => match edge {
+                End::Min => max[way] += by,
+                End::Max => min[way] -= by,
+            },
+            _ => {
+                *min -= by / 2.0;
+                *max += by / 2.0;
+            }
+        }
+        self.look_behind();
+    }
+
+    /// Where the ray meets the side, if that is where anything can be taken hold of.
+    fn under(&self, ray: Ray) -> Option<(Option<Hold>, DVec2, f64)> {
+        let (at, distance) = self.side.met(ray)?;
+        let hold = self.state.shape.and_then(|shape| {
+            let corner = self.corner_at(shape, at).map(Hold::Corner);
+            corner.or_else(|| self.is_in(shape, at).then_some(Hold::Shape(at)))
+        });
+        (hold.is_some() || self.side.has(at)).then_some((hold, at, distance))
+    }
+
+    fn is_in(&self, [min, max]: [DVec2; 2], at: DVec2) -> bool {
+        match self.manner.kind {
+            Kind::Rectangle => at.cmpge(min).all() && at.cmple(max).all(),
+            Kind::Circle => at.distance(min.midpoint(max)) <= (max - min).x / 2.0,
+        }
+    }
+
+    /// The corner that a place is on, or for a circle the nearest if that is on its line.
+    fn corner_at(&self, [min, max]: [DVec2; 2], at: DVec2) -> Option<Corner> {
+        let middle = min.midpoint(max);
+        let end = |way: usize| {
+            if at[way] < middle[way] {
+                End::Min
+            } else {
+                End::Max
+            }
+        };
+        let corner = [end(0), end(1)];
+        let off = match self.manner.kind {
+            Kind::Rectangle => at.distance(place_of(corner, [min, max])),
+            Kind::Circle => (at.distance(middle) - (max - min).x / 2.0).abs(),
+        };
+        // Of one that is very small there has to be something left to move it by.
+        let reach = self.reach.min((max - min).min_element() / 4.0);
+        (off <= reach).then_some(corner)
+    }
+
+    /// How far along the ray there is something to take hold of, or to draw on.
+    pub fn grip_under(&self, ray: Ray) -> Option<f64> {
+        self.under(ray).map(|(_, _, distance)| distance)
+    }
+
+    /// What the pointer would take hold of there.
+    pub fn touched(&self, ray: Ray) -> Option<Touch> {
+        let (hold, at, _) = self.under(ray)?;
+        let middle = self.state.shape.map(|[min, max]| min.midpoint(max));
+        Some(match hold.zip(middle) {
+            Some((Hold::Corner(_), middle)) => {
+                Touch::Corner(self.side.place(at, 0.0), self.side.place(middle, 0.0))
+            }
+            Some(_) => Touch::Shape,
+            None => Touch::Blank,
+        })
+    }
+
+    /// Takes hold of the shape or its arrow, or starts a new one.
+    pub fn grab(&mut self, ray: Ray, is_on_arrow: bool, snap: Snap, unit: LengthUnit) {
+        let by = if is_on_arrow {
+            self.out_at(ray).map(Hold::Arrow)
+        } else {
+            self.under(ray).map(|(hold, pressed, _)| {
+                hold.unwrap_or_else(|| Hold::New {
+                    from: self.start_at(pressed, snap, unit),
+                    pressed,
+                })
+            })
+        };
+        self.state.pull = -self.depth();
+        self.held = by.map(|by| Held {
+            by,
+            before: self.state,
+            chosen: self.chosen.clone(),
+        });
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Whether a new shape is being drawn.
+    pub fn is_starting(&self) -> bool {
+        let held = self.held.as_ref();
+        held.is_some_and(|held| matches!(held.by, Hold::New { .. }) && held.before != self.state)
+    }
+
+    /// Says that what was taken hold of was only clicked on.
+    pub fn click(&mut self) {
+        let held = self.held.as_ref();
+        if let Some(&Hold::New { pressed, .. }) = held.map(|held| &held.by) {
+            self.let_go(true);
+            self.toggle(self.straight_at(pressed));
+        }
+    }
+
+    pub fn is_pulling(&self) -> bool {
+        let held = self.held.as_ref();
+        held.is_some_and(|held| matches!(held.by, Hold::Arrow(_)))
+    }
+
+    /// Whether a shape is being given another size, rather than moved.
+    fn is_sizing(&self) -> bool {
+        let by = self.held.as_ref().map(|held| held.by);
+        matches!(by, Some(Hold::New { .. } | Hold::Corner(_)))
+    }
+
+    /// How far out along the arrow the ray comes nearest to that.
+    fn out_at(&self, ray: Ray) -> Option<f64> {
+        let [min, max] = self.state.shape?;
+        let foot = self.side.place(min.midpoint(max), 0.0);
+        let out = self.side.out();
+        let along = ray.direction.dot(out);
+        let apart = 1.0 - along * along;
+        let from = ray.origin - foot;
+        let at = (from.dot(out) - from.dot(ray.direction) * along) / apart;
+        (apart > CLOSE).then_some(at)
+    }
+
+    /// Where a shape starts that is begun at a place: on the middle or an edge of the side if that is
+    /// near, or else in whole steps from its corner.
+    fn start_at(&self, at: DVec2, snap: Snap, unit: LengthUnit) -> DVec2 {
+        let [min, max] = self.side.reach;
+        let middle = self.side.middle();
+        let way = |way: usize| {
+            let marks = [middle[way], min[way], max[way]];
+            let step = min[way] + snap.round(at[way] - min[way], unit);
+            self.pulled(at[way], &marks, snap).unwrap_or(step)
+        };
+        DVec2::new(way(0), way(1))
+    }
+
+    /// The nearest of these marks if that is near.
+    fn pulled(&self, at: f64, marks: &[f64], snap: Snap) -> Option<f64> {
+        let marks = marks.iter().copied().filter(|_| snap.is_on);
+        let nearest = marks.min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))?;
+        ((nearest - at).abs() <= self.reach).then_some(nearest)
+    }
+
+    /// Follows the pointer.
+    pub fn drag(&mut self, ray: Ray, snap: Snap, unit: LengthUnit) {
+        let Some(&Held { by, before, .. }) = self.held.as_ref() else {
+            return;
+        };
+        if let Hold::Arrow(from) = by {
+            if let Some(out) = self.out_at(ray) {
+                self.pull_to(before.pull + out - from, snap, unit);
+            }
+            return;
+        }
+        let Some((at, _)) = self.side.met(ray) else {
+            return;
+        };
+        let shape = match (by, before.shape) {
+            (Hold::Shape(from), Some(shape)) => Some(self.moved(shape, at - from, snap, unit)),
+            (Hold::Corner(corner), Some([min, max])) => {
+                let opposite = corner.map(End::opposite);
+                let from = if self.grows_from_middle() {
+                    min.midpoint(max)
+                } else {
+                    place_of(opposite, [min, max])
+                };
+                self.sized(from, at, snap, unit)
+            }
+            (Hold::New { from, pressed }, _) if at.distance(pressed) > self.reach / 2.0 => {
+                self.sized(from, at, snap, unit)
+            }
+            _ => None,
+        };
+        // Until there is any of a new one, the last stays.
+        let shape = shape.or(before.shape);
+        if shape == self.state.shape {
+            return;
+        }
+        self.state = State { shape, ..before };
+        self.measure_from_nearest();
+        match by {
+            // It may be another board that it is on now.
+            Hold::New { pressed, .. } if self.chosen.len() < 2 => {
+                self.near = pressed;
+                self.choose_plank_at(pressed);
+            }
+            _ => self.look_behind(),
+        }
+    }
+
+    fn pull_to(&mut self, out: f64, snap: Snap, unit: LengthUnit) {
+        let deepest = self.depth_limits().1;
+        let depth = -out;
+        let through = self.pulled(depth, &[deepest], snap);
+        let depth = through.unwrap_or_else(|| snap.round(depth, unit));
+        // It stops level with the side, as there is nothing to pull it out for yet.
+        self.set_depth(depth.clamp(0.0, deepest));
+    }
+
+    /// A shape from one of its corners, or its middle, to where the pointer is. There is none of it if
+    /// that is still the same.
+    fn sized(&self, from: DVec2, to: DVec2, snap: Snap, unit: LengthUnit) -> Option<[DVec2; 2]> {
+        let share = if self.grows_from_middle() { 2.0 } else { 1.0 };
+        let [low, high] = self.side.reach;
+        let across = |way: usize| {
+            let marks = [low[way], high[way], self.side.middle()[way]];
+            let off = match self.pulled(to[way], &marks, snap) {
+                Some(mark) if (mark - from[way]).abs() > CLOSE => (mark - from[way]) * share,
+                _ => snap.round((to - from)[way] * share, unit),
+            };
+            off.clamp(-SIZE_LIMITS.1, SIZE_LIMITS.1)
+        };
+        if self.manner.kind == Kind::Circle {
+            let across = snap.round(from.distance(to) * 2.0, unit);
+            let across = across.min(SIZE_LIMITS.1);
+            let radius = DVec2::splat(across / 2.0);
+            return (across >= SIZE_LIMITS.0).then_some([from - radius, from + radius]);
+        }
+        let size = DVec2::new(across(0), across(1));
+        if size.abs().min_element() < SIZE_LIMITS.0 {
+            return None;
+        }
+        Some(if self.grows_from_middle() {
+            let half = size.abs() / 2.0;
+            [from - half, from + half]
+        } else {
+            [from.min(from + size), from.max(from + size)]
+        })
+    }
+
+    /// A shape moved about this far: onto the middle of the side or up to an edge if it comes near, or
+    /// else for its distances to be whole steps.
+    fn moved(&self, shape: [DVec2; 2], by: DVec2, snap: Snap, unit: LengthUnit) -> [DVec2; 2] {
+        let [low, high] = self.side.reach;
+        let [min, max] = shape.map(|end| end + by);
+        let on = |way: usize| {
+            let middle = min.midpoint(max)[way];
+            let pulls = [
+                (self.side.middle()[way], middle),
+                (low[way], min[way]),
+                (high[way], max[way]),
+            ];
+            let near = pulls.iter().filter_map(|(mark, own)| {
+                let mark = self.pulled(*own, &[*mark], snap)?;
+                Some(mark - own)
+            });
+            let near = near.min_by(|a, b| a.abs().total_cmp(&b.abs()));
+            let (edge, inwards) = self.edge(way);
+            let distance = (self.target([min, max], way) - edge) * inwards;
+            near.unwrap_or_else(|| (snap.round(distance, unit) - distance) * inwards)
+        };
+        let on = DVec2::new(on(0), on(1));
+        [min + on, max + on]
+    }
+
+    /// Measures from whichever edges are nearest by now.
+    fn measure_from_nearest(&mut self) {
+        if let Some([min, max]) = self.state.shape {
+            let [low, high] = self.side.reach;
+            self.state.edges = [0, 1].map(|way| {
+                if (min - low)[way] <= (high - max)[way] + CLOSE {
+                    End::Min
+                } else {
+                    End::Max
+                }
+            });
+        }
+    }
+
+    /// Lets go of whatever is held, where it is or where it was before.
+    pub fn let_go(&mut self, put_back: bool) {
+        let held = self.held.take();
+        if let Some(Held { before, chosen, .. }) = held.filter(|_| put_back) {
+            self.state = before;
+            self.chosen = chosen;
+            self.look_behind();
+        }
+    }
+
+    /// The line onto a place on the side from just in front of that.
+    fn straight_at(&self, at: DVec2) -> Ray {
+        Ray {
+            origin: self.side.place(at, 1.0),
+            direction: -self.side.out(),
+        }
+    }
+
+    /// The shape as it is to be cut, once it goes in at all.
+    fn drawing(&self) -> Option<Drawing> {
+        let [min, max] = self.state.shape?;
+        let depth = self.depth();
+        let pull = match self.behind() {
+            Behind::Through => Pull::Through,
+            _ if depth >= SIZE_LIMITS.0 => Pull::By(-depth),
+            _ => return None,
+        };
+        Some(Drawing {
+            ways: self.side.ways(),
+            middle: self.side.place(min.midpoint(max), 0.0),
+            figure: match self.manner.kind {
+                Kind::Rectangle => Figure::Rectangle((max - min).to_array()),
+                Kind::Circle => Figure::Circle {
+                    radius: (max - min).x / 2.0,
+                },
+            },
+            pull,
+        })
+    }
+
+    /// What to ask of the kernel to have it cut, as soon as there is anything to cut.
+    pub fn command(&self) -> Option<KernelCommand> {
+        if self.chosen.is_empty() {
+            return None;
+        }
+        Some(KernelCommand::CutWith(CutOut {
+            cutter: self.cutter,
+            from: self.chosen.clone(),
+            clearance: None,
+            drawn: Some(self.drawing()?.into()),
+            reshaped: Vec::new(),
+            rows: Vec::new(),
+        }))
+    }
+
+    /// Where to have the arrow, which way that is from the far end of the shape, and what that way is
+    /// called.
+    pub fn tip(&self) -> Option<(DVec3, DVec3, Axis)> {
+        let [min, max] = self.state.shape?;
+        let out = self.side.out();
+        let across = Axis::ALL.into_iter();
+        let mut across = across.filter(|axis| !self.side.called.contains(axis));
+        let foot = self.side.place(min.midpoint(max), -self.depth());
+        Some((foot, out, across.next()?))
+    }
+
+    /// The side as graph paper with squares of this size, but for where the shape is.
+    pub fn paper(&self, apart: f64) -> Vec<[DVec3; 2]> {
+        let lines = self.side.ruled(apart).into_iter();
+        let lines = lines.flat_map(|(across, line)| self.beside_shape(across, line));
+        lines.map(|ends| self.on_side(ends)).collect()
+    }
+
+    /// The lines through the middle of the side that the shape is exactly on, or that there are to start
+    /// it from.
+    pub fn middle_lines(&self) -> Vec<[DVec3; 2]> {
+        let centred = self.centred();
+        let is_to_start = !self.has_shape() && self.grows_from_middle();
+        let ways = (0..2).filter(|way| is_to_start || centred.contains(&self.side.called[*way]));
+        let lines = ways.flat_map(|way| self.side.line(way, self.side.middle()[way]));
+        lines.map(|ends| self.on_side(ends)).collect()
+    }
+
+    fn on_side(&self, ends: [DVec2; 2]) -> [DVec3; 2] {
+        ends.map(|end| self.side.place(end, 0.0))
+    }
+
+    /// What there is of a line across one way on both sides of the shape.
+    fn beside_shape(&self, across: usize, line: [DVec2; 2]) -> Vec<[DVec2; 2]> {
+        let along = 1 - across;
+        let covered = self.state.shape.and_then(|[min, max]| {
+            let (middle, half) = (min.midpoint(max), (max - min) / 2.0);
+            let off = (line[0][across] - middle[across]).abs() / half[across];
+            let reach = match self.manner.kind {
+                Kind::Rectangle => 1.0,
+                Kind::Circle => (1.0 - off * off).max(0.0).sqrt(),
+            };
+            (off < 1.0).then_some([-1.0, 1.0].map(|end| middle[along] + end * half[along] * reach))
+        });
+        let Some([from, to]) = covered else {
+            return vec![line];
+        };
+        let [start, end] = line.map(|end| end[along]);
+        let left = [[start, end.min(from)], [start.max(to), end]];
+        let left = left.into_iter().filter(|[start, end]| start < end);
+        let at = |place: f64| {
+            let mut at = line[0];
+            at[along] = place;
+            at
+        };
+        left.map(|ends| ends.map(at)).collect()
+    }
+
+    /// The edges of the shape, and of all that it goes into.
+    pub fn outline(&self, eye: DVec3) -> Outline {
+        let Some(shape) = self.state.shape else {
+            return Outline::default();
+        };
+        let corners = match self.manner.kind {
+            Kind::Rectangle => {
+                let corners = [
+                    [End::Min, End::Min],
+                    [End::Max, End::Min],
+                    [End::Max, End::Max],
+                    [End::Min, End::Max],
+                ];
+                corners.map(|corner| place_of(corner, shape)).to_vec()
+            }
+            Kind::Circle => ring(ROUND, shape),
+        };
+        let round = |out: f64| -> Vec<[DVec3; 2]> {
+            let from = corners.iter().map(|at| self.side.place(*at, out));
+            let to = from.clone().cycle().skip(1);
+            from.zip(to).map(|(from, to)| [from, to]).collect()
+        };
+        let near = round(0.0);
+        let pull = -self.depth();
+        if pull == 0.0 {
+            return Outline {
+                opening: near,
+                inside: Vec::new(),
+            };
+        }
+        let far = round(pull);
+        let down = match self.manner.kind {
+            Kind::Rectangle => near.iter().zip(&far).map(|(a, b)| [a[0], b[0]]).collect(),
+            Kind::Circle => Vec::new(),
+        };
+        // Seen from the other side of the body, it opens there.
+        let middle = self.side.place(shape[0].midpoint(shape[1]), pull / 2.0);
+        let is_behind = (eye - middle).dot(self.side.out()) < 0.0;
+        let (opening, other) = if is_behind && self.behind() == Behind::Through {
+            (far, near)
+        } else {
+            (near, far)
+        };
+        Outline {
+            opening,
+            inside: [other, down].concat(),
+        }
+    }
+
+    /// The distances from the edges, and how large it is for as long as that is being dragged.
+    pub fn measures(&self) -> Vec<Measure> {
+        let Some(shape) = self.state.shape else {
+            return Vec::new();
+        };
+        let [min, max] = shape;
+        let middle = min.midpoint(max);
+        let place = |way: usize, along: f64, beside: f64| {
+            let mut at = DVec2::splat(beside);
+            at[way] = along;
+            self.side.place(at, 0.0)
+        };
+        let distances = (0..2).map(|way| {
+            let (edge, _) = self.edge(way);
+            let beside = middle[1 - way];
+            Measure {
+                along: self.side.called[way],
+                ends: [edge, self.target(shape, way)].map(|at| place(way, at, beside)),
+                length: self.length(Number::Distance(self.side.called[way])).abs(),
+                out: None,
+            }
+        });
+        let sized = match self.manner.kind {
+            _ if !self.is_sizing() => 0..0,
+            Kind::Rectangle => 0..2,
+            Kind::Circle => 0..1,
+        };
+        let sizes = sized.map(|way| {
+            let other = 1 - way;
+            // Out of the way of the distances, which go the other way.
+            let beside = match self.state.edges[other] {
+                End::Min => max[other],
+                End::Max => min[other],
+            };
+            Measure {
+                along: self.side.called[way],
+                ends: [min[way], max[way]].map(|at| place(way, at, beside)),
+                length: (max - min)[way],
+                out: Some([middle[other], beside].map(|at| place(way, middle[way], at))),
+            }
+        });
+        // One that is right on the edge has no way to go to it.
+        let there = |measure: &Measure| measure.length > CLOSE;
+        distances.chain(sizes).filter(there).collect()
+    }
+}
+
+/// Where a corner of a box is.
+fn place_of(corner: Corner, ends: [DVec2; 2]) -> DVec2 {
+    DVec2::new(ends[corner[0] as usize].x, ends[corner[1] as usize].y)
+}
+
+/// So many places evenly round the circle in a box.
+fn ring(count: usize, [min, max]: [DVec2; 2]) -> Vec<DVec2> {
+    let radius = (max - min).x / 2.0;
+    let turns = (0..count).map(|nth| nth as f64 / count as f64 * TAU);
+    let places = turns.map(|turn| min.midpoint(max) + DVec2::from_angle(turn) * radius);
+    places.collect()
+}
+
+/// Where a line is inside of a body, from its start on.
+fn layers_along(mesh: &Mesh, ray: Ray) -> Layers {
+    let mut layers = Vec::new();
+    // Just past the side that it starts on.
+    let mut along = CLOSE;
+    let mut entered = None;
+    for crossing in 0..MOST_CROSSINGS {
+        let from = Ray {
+            origin: ray.at(along),
+            ..ray
+        };
+        let Some((at, look)) = mesh.surface_under(from) else {
+            break;
+        };
+        let here = (at - ray.origin).dot(ray.direction);
+        let here_exactly = (here / CLOSE).round() * CLOSE;
+        if look.dot(ray.direction) > 0.0 {
+            let start = entered.take().or((crossing == 0).then_some(0.0));
+            layers.extend(start.map(|start| [start, here_exactly]));
+        } else {
+            entered = Some(here_exactly);
+        }
+        along = here + CLOSE;
+    }
+    layers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::protocol::{BoardRef, PartId, StepId};
+    use crate::shape_maker::Placed;
+    use crate::viewport::floor_contact::FloorContact;
+
+    const MM: LengthUnit = LengthUnit::Millimetre;
+    const FREE: Snap = Snap {
+        is_on: false,
+        step: crate::snap::Step::Preset(0),
+    };
+
+    fn board(min: [f64; 3], size: [f64; 3]) -> Mesh {
+        Placed::Box {
+            min: DVec3::from(min),
+            size: DVec3::from(size),
+        }
+        .preview()
+    }
+
+    fn drawing_on(mesh: Mesh, out: DVec3, manner: Manner) -> Sketching {
+        let contact = FloorContact::of(&mesh).expect("not empty");
+        let numbers = mesh.vertices.iter().map(|vertex| vertex.face);
+        let mut sides = numbers.filter_map(|face| Side::new(&mesh, &contact, face));
+        let side = sides.find(|side| side.out().dot(out) > 0.999);
+        let ids = (BodyId(1), BodyId(9));
+        let near = side.as_ref().expect("a side").place(DVec2::ZERO, 0.0);
+        let mut drawn = Sketching::start(ids, side.expect("a side"), (mesh, None), near, manner);
+        drawn.look(4.0, false);
+        drawn.hear(Vec::new());
+        drawn
+    }
+
+    /// The top of a board of 200 × 100 mm, 18 mm thick, with its corner at the origin.
+    fn on_top(kind: Kind, from_middle: bool) -> Sketching {
+        let mesh = board([0.0; 3], [200.0, 100.0, 18.0]);
+        drawing_on(mesh, DVec3::Z, Manner { kind, from_middle })
+    }
+
+    fn down_at(x: f64, y: f64) -> Ray {
+        Ray {
+            origin: DVec3::new(x, y, 500.0),
+            direction: DVec3::NEG_Z,
+        }
+    }
+
+    fn drag(drawn: &mut Sketching, from: [f64; 2], to: [f64; 2], snap: Snap) {
+        drawn.grab(down_at(from[0], from[1]), false, snap, MM);
+        if from == to {
+            drawn.click();
+        }
+        drawn.drag(down_at(to[0], to[1]), snap, MM);
+        drawn.let_go(false);
+    }
+
+    fn box_of(drawn: &Sketching) -> [[f64; 2]; 2] {
+        let shape = drawn.state.shape.expect("a shape");
+        shape
+            .map(|end| (end * 1e6).round() / 1e6)
+            .map(|end| end.to_array())
+    }
+
+    fn values(drawn: &Sketching) -> Vec<f64> {
+        let numbers = drawn.numbers().into_iter();
+        let values = numbers.map(|number| drawn.length(number));
+        values.map(|value| (value * 1e6).round() / 1e6).collect()
+    }
+
+    #[test]
+    fn a_rectangle_goes_from_a_corner_or_from_its_middle_in_whole_steps() {
+        let snap = Snap::default();
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drag(&mut drawn, [20.3, 29.8], [60.2, 60.4], snap);
+        assert_eq!(box_of(&drawn), [[20.0, 30.0], [60.0, 60.0]]);
+        assert_eq!(values(&drawn), [40.0, 30.0, 20.0, 30.0]);
+
+        // It does not matter which corner comes first, and it is measured from the nearest edges.
+        drag(&mut drawn, [180.0, 90.0], [130.0, 70.0], snap);
+        assert_eq!(box_of(&drawn), [[130.0, 70.0], [180.0, 90.0]]);
+        assert_eq!(values(&drawn), [50.0, 20.0, 20.0, 10.0]);
+
+        // The other way for once, by a key.
+        drawn.look(4.0, true);
+        drag(&mut drawn, [60.0, 30.0], [80.0, 40.0], snap);
+        assert_eq!(box_of(&drawn), [[40.0, 20.0], [80.0, 40.0]]);
+        assert!(
+            !drawn.is_from_middle(),
+            "that does not change what was chosen"
+        );
+        drawn.look(4.0, false);
+        drawn.manner.from_middle = true;
+        assert_eq!(box_of(&drawn), [[40.0, 20.0], [80.0, 40.0]]);
+        assert_eq!(
+            values(&drawn),
+            [40.0, 20.0, 60.0, 30.0],
+            "now to its middle"
+        );
+
+        // Freely, wherever the pointer is.
+        drag(&mut drawn, [101.3, 78.0], [105.55, 81.0], FREE);
+        assert_eq!(box_of(&drawn), [[97.05, 75.0], [105.55, 81.0]]);
+    }
+
+    #[test]
+    fn the_middle_and_the_edges_of_the_side_pull_what_comes_near() {
+        let snap = Snap::default();
+        let mut drawn = on_top(Kind::Rectangle, true);
+        drag(&mut drawn, [102.6, 47.5], [120.0, 60.0], snap);
+        let middle = drawn.state.shape.map(|[min, max]| min.midpoint(max));
+        assert_eq!(middle, Some(DVec2::new(100.0, 50.0)));
+        assert_eq!(drawn.centred(), [Axis::X, Axis::Y]);
+
+        // Moved along, it stays in the middle the other way.
+        drag(&mut drawn, [100.0, 50.0], [130.0, 51.5], snap);
+        assert_eq!(drawn.centred(), [Axis::Y]);
+
+        // An own edge comes up to that of the side, though the step would leave a gap.
+        let mesh = board([0.0; 3], [200.5, 100.0, 18.0]);
+        let mut drawn = drawing_on(mesh, DVec3::Z, Manner::default());
+        drag(&mut drawn, [20.0, 20.0], [60.0, 40.0], snap);
+        drag(&mut drawn, [40.0, 30.0], [179.0, 70.0], snap);
+        assert_eq!(box_of(&drawn), [[160.5, 60.0], [200.5, 80.0]]);
+        // So does a corner that is dragged.
+        drag(&mut drawn, [20.0, 20.0], [198.0, 40.0], snap);
+        assert_eq!(box_of(&drawn), [[20.0, 20.0], [200.5, 40.0]]);
+        assert!(drawn.centred().is_empty());
+    }
+
+    #[test]
+    fn a_typed_number_keeps_the_middle_or_the_side_nearest_the_edge() {
+        let [x, y] = [Axis::X, Axis::Y];
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drag(&mut drawn, [130.0, 20.0], [180.0, 40.0], Snap::default());
+        drawn.set(Number::Size(x), 70.0);
+        drawn.set(Number::Size(y), 25.0);
+        assert_eq!(box_of(&drawn), [[110.0, 20.0], [180.0, 45.0]]);
+        drawn.set(Number::Distance(x), 5.0);
+        assert_eq!(box_of(&drawn), [[125.0, 20.0], [195.0, 45.0]]);
+
+        drawn.manner.from_middle = true;
+        drawn.set(Number::Distance(x), 100.0);
+        drawn.set(Number::Distance(y), 50.0);
+        assert_eq!(drawn.centred(), [x, y]);
+        drawn.set(Number::Size(x), 40.0);
+        assert_eq!(drawn.centred(), [x, y]);
+        assert_eq!(box_of(&drawn), [[80.0, 37.5], [120.0, 62.5]]);
+
+        // As a circle it is as wide as it was the narrower way.
+        drawn.set_kind(Kind::Circle);
+        assert_eq!(values(&drawn), [25.0, 100.0, 50.0]);
+        drawn.set(Number::Diameter, 30.0);
+        assert_eq!(box_of(&drawn), [[85.0, 35.0], [115.0, 65.0]]);
+    }
+
+    #[test]
+    fn a_circle_goes_outwards_and_is_taken_hold_of_by_its_line() {
+        let snap = Snap::default();
+        let mut drawn = on_top(Kind::Circle, false);
+        drag(&mut drawn, [40.0, 40.0], [50.0, 40.0], snap);
+        assert_eq!(values(&drawn), [20.0, 40.0, 40.0]);
+        drag(&mut drawn, [40.0, 30.5], [40.0, 25.0], snap);
+        assert_eq!(values(&drawn), [30.0, 40.0, 40.0]);
+        drag(&mut drawn, [42.0, 40.0], [62.0, 40.0], snap);
+        assert_eq!(values(&drawn), [30.0, 60.0, 40.0]);
+        // Next to it, another one begins, and a click there does not.
+        drag(&mut drawn, [120.0, 70.0], [121.0, 70.0], snap);
+        assert_eq!(values(&drawn), [30.0, 60.0, 40.0]);
+        drag(&mut drawn, [120.0, 70.0], [130.0, 70.0], snap);
+        assert_eq!(values(&drawn), [20.0, 80.0, 30.0]);
+    }
+
+    #[test]
+    fn what_is_dragged_can_be_put_back_as_it_was() {
+        let snap = Snap::default();
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drawn.grab(down_at(20.0, 20.0), false, snap, MM);
+        drawn.drag(down_at(60.0, 60.0), snap, MM);
+        assert!(drawn.is_held() && drawn.has_shape());
+        drawn.let_go(true);
+        assert!(!drawn.is_held() && !drawn.has_shape());
+        assert_eq!(drawn.command(), None);
+        assert!(
+            drawn.grip_under(down_at(300.0, 20.0)).is_none(),
+            "past its edge"
+        );
+    }
+
+    #[test]
+    fn the_arrow_pushes_it_in_as_far_as_the_other_side() {
+        let snap = Snap::default();
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drag(&mut drawn, [20.0, 20.0], [60.0, 40.0], snap);
+        assert_eq!((drawn.behind(), drawn.command()), (Behind::Untouched, None));
+        let across = |z: f64| Ray {
+            origin: DVec3::new(40.0, -300.0, z),
+            direction: DVec3::Y,
+        };
+        let pull = |drawn: &mut Sketching, [from, to]: [f64; 2]| {
+            drawn.grab(across(from), true, snap, MM);
+            drawn.drag(across(to), snap, MM);
+            drawn.let_go(false);
+        };
+        drawn.look(1.0, false);
+        pull(&mut drawn, [30.0, 17.7]);
+        assert_eq!((drawn.depth(), drawn.behind()), (12.0, Behind::Leaves(6.0)));
+        let Some(KernelCommand::CutWith(cut)) = drawn.command() else {
+            panic!("nothing to cut")
+        };
+        let shape = cut.drawn.expect("drawn");
+        assert_eq!(shape.pull, Pull::By(-12.0));
+        assert_eq!(shape.middle, DVec3::new(40.0, 30.0, 18.0));
+        assert_eq!(shape.figure, Figure::Rectangle([40.0, 20.0]));
+        let site = CutSite {
+            body: BodyId(1),
+            board: None,
+        };
+        assert_eq!((cut.cutter, cut.from), (BodyId(9), vec![site]));
+
+        // Not out of the side, and no further than there is anything.
+        pull(&mut drawn, [18.0, 90.0]);
+        assert_eq!((drawn.depth(), drawn.command()), (0.0, None));
+        pull(&mut drawn, [30.0, -90.0]);
+        assert_eq!((drawn.depth(), drawn.behind()), (18.0, Behind::Through));
+        assert_eq!(drawn.drawing().map(|shape| shape.pull), Some(Pull::Through));
+        drawn.set_depth(4.5);
+        assert_eq!(drawn.behind(), Behind::Leaves(13.5));
+    }
+
+    #[test]
+    fn right_through_stays_that_where_it_is_thicker() {
+        // Its underside slopes: 30 mm thick at one end and nothing at the other.
+        let outline = [
+            DVec3::ZERO,
+            DVec3::new(100.0, 0.0, -30.0),
+            DVec3::new(100.0, 0.0, 0.0),
+        ];
+        let wedge = Mesh::prism(&outline, DVec3::NEG_Y * 80.0, glam::Vec3::ONE);
+        let mut drawn = drawing_on(wedge, DVec3::Z, Manner::default());
+        drag(&mut drawn, [20.0, -60.0], [40.0, -20.0], FREE);
+        drawn.go_through();
+        assert!((drawn.depth() - 12.0).abs() < 0.05, "{}", drawn.depth());
+        drag(&mut drawn, [30.0, -40.0], [70.0, -40.0], FREE);
+        assert_eq!(drawn.behind(), Behind::Through);
+        assert!((drawn.depth() - 24.0).abs() < 0.05, "{}", drawn.depth());
+        drawn.set_depth(20.0);
+        assert_eq!(drawn.behind(), Behind::ThroughInPlaces);
+        drawn.set_depth(10.0);
+        let Behind::Leaves(left) = drawn.behind() else {
+            panic!("{:?}", drawn.behind())
+        };
+        assert!(
+            (left - 8.0).abs() < 0.05,
+            "the least there is of it: {left}"
+        );
+    }
+
+    #[test]
+    fn over_an_edge_it_cuts_a_notch_and_beside_it_there_is_nothing() {
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drag(&mut drawn, [20.0, 20.0], [60.0, 40.0], Snap::default());
+        drawn.set(Number::Distance(Axis::X), -10.0);
+        drawn.set_depth(8.0);
+        assert_eq!(drawn.behind(), Behind::Leaves(10.0));
+        assert!(drawn.drawing().is_some());
+        drawn.set(Number::Distance(Axis::X), -50.0);
+        assert!(!drawn.can_go_through());
+        assert_eq!(drawn.behind(), Behind::Untouched);
+    }
+
+    #[test]
+    fn a_narrow_edge_under_a_wide_shape_is_not_missed() {
+        for kind in [Kind::Rectangle, Kind::Circle] {
+            let mesh = board([0.0; 3], [600.0, 18.0, 300.0]);
+            let manner = Manner {
+                kind,
+                from_middle: false,
+            };
+            let mut drawn = drawing_on(mesh, DVec3::Z, manner);
+            drag(&mut drawn, [200.0, 0.0], [230.0, 10.0], FREE);
+            drawn.set(Number::Size(Axis::X), 160.0);
+            drawn.set(Number::Size(Axis::Y), 160.0);
+            drawn.set(Number::Diameter, 160.0);
+            drawn.set(
+                Number::Distance(Axis::Y),
+                if kind == Kind::Circle { 30.0 } else { -50.0 },
+            );
+            drawn.set_depth(40.0);
+            assert_eq!(drawn.behind(), Behind::Leaves(260.0), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn of_a_merged_body_only_the_boards_chosen_are_cut() {
+        // Two boards end to end, and one beneath both.
+        let boards = [
+            board([0.0, 0.0, 0.0], [100.0, 100.0, 18.0]),
+            board([100.0, 0.0, 0.0], [100.0, 100.0, 18.0]),
+            board([0.0, 0.0, -20.0], [200.0, 100.0, 20.0]),
+        ];
+        let site = |id| CutSite {
+            body: BodyId(1),
+            board: Some(BoardRef {
+                id: PartId {
+                    merge: StepId(1),
+                    body: BodyId(id),
+                },
+                nth: 0,
+            }),
+        };
+        let planks = boards.into_iter().zip(0..).map(|(mesh, board)| Plank {
+            site: site(board),
+            named: (BodyId(board + 20), None),
+            meshes: vec![mesh],
+        });
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drawn.planks = None;
+        drawn.chosen.clear();
+        drag(&mut drawn, [120.0, 20.0], [160.0, 60.0], Snap::default());
+        drawn.go_through();
+        assert_eq!(drawn.command(), None, "not before it is known which");
+        drawn.hear(planks.collect());
+        assert_eq!(drawn.chosen, [site(1)]);
+        drawn.go_through();
+        assert_eq!(drawn.depth(), 18.0);
+
+        // The one beneath as well, which makes it all thicker.
+        drawn.toggle(Ray {
+            origin: DVec3::new(150.0, 50.0, -500.0),
+            direction: DVec3::Z,
+        });
+        assert_eq!(drawn.chosen, [site(1), site(2)]);
+        assert_eq!((drawn.depth(), drawn.behind()), (38.0, Behind::Through));
+        assert_eq!(drawn.named().count(), 2);
+        // A click on the side does that too, and undoes it, but never for the one that is drawn on.
+        drag(&mut drawn, [50.0, 50.0], [50.0, 50.0], Snap::default());
+        assert_eq!(drawn.chosen, [site(1), site(2), site(0)]);
+        drag(&mut drawn, [50.0, 50.0], [50.0, 50.0], Snap::default());
+        drag(&mut drawn, [180.0, 80.0], [180.0, 80.0], Snap::default());
+        assert_eq!(drawn.chosen, [site(1), site(2)]);
+
+        // With one, a new shape is about the board that it is on.
+        drawn.toggle(Ray {
+            origin: DVec3::new(150.0, 50.0, -500.0),
+            direction: DVec3::Z,
+        });
+        drag(&mut drawn, [20.0, 20.0], [60.0, 60.0], Snap::default());
+        assert_eq!(drawn.chosen, [site(0)]);
+    }
+
+    #[test]
+    fn the_far_end_is_not_drawn_as_the_opening() {
+        let mut drawn = on_top(Kind::Rectangle, false);
+        drag(&mut drawn, [20.0, 20.0], [60.0, 40.0], Snap::default());
+        let heights = |lines: &[[DVec3; 2]]| -> Vec<f64> {
+            let mut heights: Vec<_> = lines.iter().flatten().map(|end| end.z).collect();
+            heights.dedup();
+            heights
+        };
+        let above = DVec3::Z * 900.0;
+        assert_eq!(heights(&drawn.outline(above).opening), [18.0]);
+        assert!(drawn.outline(above).inside.is_empty());
+        drawn.set_depth(12.0);
+        assert_eq!(drawn.outline(above).inside.len(), 4 + 4);
+        assert_eq!(heights(&drawn.outline(-above).opening), [18.0]);
+        drawn.go_through();
+        assert_eq!(heights(&drawn.outline(-above).opening), [0.0]);
+        let (foot, out, called) = drawn.tip().expect("an arrow");
+        assert_eq!((foot.z, out, called), (0.0, DVec3::Z, Axis::Z));
+        assert_eq!(
+            drawn.measures().len(),
+            2,
+            "its size only while that changes"
+        );
+        drawn.set(Number::Distance(Axis::X), 0.0);
+        assert_eq!(drawn.measures().len(), 1);
+    }
+
+    #[test]
+    fn the_paper_leaves_the_shape_free() {
+        let mut drawn = on_top(Kind::Rectangle, true);
+        assert_eq!(drawn.paper(50.0).len(), 3 + 1);
+        assert_eq!(drawn.middle_lines().len(), 2, "to start from");
+        drag(&mut drawn, [100.0, 50.0], [120.0, 60.0], Snap::default());
+        // Both lines through the middle are in two now.
+        assert_eq!(drawn.paper(50.0).len(), 2 + 2 + 2);
+        assert_eq!(drawn.middle_lines().len(), 2);
+        drawn.set(Number::Distance(Axis::X), 70.0);
+        assert_eq!(
+            drawn.middle_lines(),
+            [[DVec3::new(0.0, 50.0, 18.0), DVec3::new(200.0, 50.0, 18.0)]]
+        );
+        drawn.set_kind(Kind::Circle);
+        drawn.set(Number::Diameter, 50.0);
+        // 25 mm from its middle one is just beside it, and 20 mm away it covers 30 mm.
+        drawn.set(Number::Distance(Axis::X), 80.0);
+        let covered = |line: &[DVec3; 2]| line[0].distance(line[1]);
+        let lines = drawn.paper(100.0);
+        assert_eq!(lines.iter().map(covered).sum::<f64>(), 100.0 - 30.0);
+        let touched = |x, y| drawn.touched(down_at(x, y));
+        assert_eq!(touched(80.0, 50.0), Some(Touch::Shape));
+        assert_eq!(touched(10.0, 50.0), Some(Touch::Blank));
+        assert!(matches!(touched(106.0, 50.0), Some(Touch::Corner(..))));
+    }
+}

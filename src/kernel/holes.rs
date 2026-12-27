@@ -182,6 +182,7 @@ mod tests {
             cutter: TOOL,
             from,
             clearance,
+            drawn: None,
             reshaped: Vec::new(),
             rows: Vec::new(),
         };
@@ -876,6 +877,7 @@ mod tests {
             cutter: TOOL,
             from: sites[..1].to_vec(),
             clearance: None,
+            drawn: None,
             reshaped: Vec::new(),
             rows: Vec::new(),
         };

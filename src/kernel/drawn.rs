@@ -1,0 +1,363 @@
+//! What a shape that was drawn on a side of a body cuts with.
+
+use glam::{DMat3, DVec3, Vec3};
+
+use super::shape::{Outcome, Shape, check_point};
+use crate::viewport::drawing::{Drawing, Figure, Pull};
+
+/// How far off a plane can be that single precision has rounded, in millimetres, and how far a
+/// direction, of unit length.
+const ROUNDED: (f64, f64) = (0.01, 1e-5);
+/// How far something that goes right through comes out at the other side, in millimetres.
+const BEYOND: f64 = 1.0;
+
+const NOT_INWARDS: &str = "The shape has to go into the object.";
+const NOT_SQUARE: &str = "The shape does not lie on a side of the object.";
+
+/// Makes what takes the room of a drawing out of these, the first of which it is drawn on.
+pub fn tool(drawing: &Drawing, from: &[&Shape]) -> Outcome<Shape> {
+    let (turn, middle) = seat(drawing, from.first().copied())?;
+    let depth = match drawing.pull {
+        Pull::By(by) if by < 0.0 => -by,
+        Pull::By(_) => return Err(NOT_INWARDS.into()),
+        Pull::Through => depth_of(from, middle, -turn.z_axis) + BEYOND,
+    };
+    let down = -DVec3::Z * depth;
+    // It goes by the looks of what it is cut out of.
+    let color = Vec3::ONE;
+    let own = match drawing.figure {
+        Figure::Rectangle([x, y]) => {
+            let size = DVec3::new(x, y, depth);
+            Shape::cuboid(down - size.with_z(0.0) / 2.0, size, color)?
+        }
+        Figure::Circle { radius } => Shape::cylinder(down, -down, radius, color)?,
+    };
+    Ok(own.carried(turn, middle))
+}
+
+/// How to turn a drawing and where to put its middle, for it to lie exactly on the side that it was
+/// drawn on. Any lower down would leave a skin over the hole.
+fn seat(drawing: &Drawing, on: Option<&Shape>) -> Outcome<(DMat3, DVec3)> {
+    let Drawing { ways, middle, .. } = *drawing;
+    check_point(middle)?;
+    let [x, y, out] = ways;
+    let turn = DMat3::from_cols(x, y, out);
+    let is_square = (turn.transpose() * turn).abs_diff_eq(DMat3::IDENTITY, ROUNDED.1);
+    if !is_square || turn.determinant() < 0.0 {
+        return Err(NOT_SQUARE.into());
+    }
+    let faces = on.into_iter().flat_map(|shape| shape.solid.iter_face());
+    let faces = faces.filter_map(|face| {
+        let (at, normal) = face.project(middle);
+        let off = (at - middle).dot(out);
+        let is_it = normal.abs_diff_eq(out, ROUNDED.1) && off.abs() <= ROUNDED.0;
+        is_it.then_some((off, normal, at))
+    });
+    let nearest = faces.min_by(|(_, _, a), (_, _, b)| {
+        let distance = |at: &DVec3| at.distance_squared(middle);
+        distance(a).total_cmp(&distance(b))
+    });
+    let Some((_, out, at)) = nearest else {
+        return Ok((turn, middle));
+    };
+    let x = x.reject_from_normalized(out).normalize();
+    let turn = DMat3::from_cols(x, out.cross(x), out);
+    Ok((turn, middle + out * (at - middle).dot(out)))
+}
+
+/// How far these reach from a point, going one way.
+fn depth_of(shapes: &[&Shape], from: DVec3, along: DVec3) -> f64 {
+    let corners = shapes.iter().flat_map(|shape| {
+        let [min, max] = shape.solid.bounding_box();
+        (0..8).map(move |corner| {
+            let end = |way: usize| if corner >> way & 1 == 0 { min } else { max };
+            DVec3::new(end(0).x, end(1).y, end(2).z)
+        })
+    });
+    corners.fold(0.0, |depth, corner| depth.max((corner - from).dot(along)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::f64::consts::PI;
+
+    use super::super::modeler::Modeler;
+    use super::super::protocol::{
+        BodyId, Boolean, CutOut, CutSite, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand,
+        KernelResult, Reshape,
+    };
+    use super::*;
+    use crate::digging::{self, Digging, Number};
+    use crate::setup::Setup;
+    use crate::viewport::axes::Axis;
+    use crate::viewport::rotation::Rotation;
+
+    const FIRST: BodyId = BodyId(0);
+    const SECOND: BodyId = BodyId(1);
+    const TOOL: BodyId = BodyId(7);
+    const MIN: DVec3 = DVec3::new(13.37, -7.21, 3.3);
+    const BOARD: DVec3 = DVec3::new(120.0, 80.0, 18.0);
+
+    fn board(body: BodyId, min: DVec3) -> KernelCommand {
+        KernelCommand::CreateBox {
+            body,
+            min,
+            size: BOARD,
+            color: Vec3::splat(0.4),
+        }
+    }
+
+    fn do_all(modeler: &mut Modeler, edits: impl IntoIterator<Item = KernelCommand>) {
+        for edit in edits {
+            let done = modeler.execute(edit);
+            let is_done = matches!(
+                done,
+                KernelResult::MeshUpdate { .. } | KernelResult::Rebuilt { .. }
+            );
+            assert!(is_done, "{done:?}");
+        }
+    }
+
+    /// Two boards end to end, the first of which may have been turned.
+    fn boards(degrees: f64) -> Modeler {
+        let mut modeler = Modeler::default();
+        let turn = Rotation::new(Axis::Y, degrees, None);
+        let turn = turn.map(|rotation| KernelCommand::RotateBody {
+            body: FIRST,
+            rotation,
+        });
+        let beside = MIN + DVec3::X * BOARD.x;
+        let boards = [board(FIRST, MIN), board(SECOND, beside)];
+        do_all(&mut modeler, boards.into_iter().chain(turn));
+        modeler
+    }
+
+    /// On the top of the first board, this far from its middle, as that lies now.
+    fn on_top(modeler: &Modeler, off: DVec3, figure: Figure, pull: Pull) -> Drawing {
+        let own = modeler.body(FIRST).expect("there").shape.own_box();
+        Drawing {
+            ways: own.frame.directions(),
+            middle: own.middle() + own.frame.to_world(off.with_z(BOARD.z / 2.0))
+                - own.frame.to_world(DVec3::ZERO),
+            figure,
+            pull,
+        }
+    }
+
+    fn cut(drawing: Drawing, site: CutSite) -> KernelCommand {
+        KernelCommand::CutWith(CutOut {
+            cutter: TOOL,
+            from: vec![site],
+            clearance: None,
+            drawn: Some(drawing.into()),
+            reshaped: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    const WHOLE: CutSite = CutSite {
+        body: FIRST,
+        board: None,
+    };
+
+    fn volume(modeler: &Modeler) -> f64 {
+        let body = modeler.body(FIRST).expect("there");
+        body.shape.solid.volume()
+    }
+
+    fn assert_taken(modeler: &Modeler, from: f64, taken: f64) {
+        let left = from - volume(modeler);
+        assert!((left - taken).abs() < 1e-3, "{left} is not {taken}");
+    }
+
+    /// Whether there is none of the board at a place in the frame of a drawing.
+    fn is_open(modeler: &Modeler, drawing: &Drawing, own: DVec3) -> bool {
+        let [x, y, out] = drawing.ways;
+        let at = drawing.middle + x * own.x + y * own.y + out * own.z;
+        let body = modeler.body(FIRST).expect("there");
+        !body.shape.solid.contains(at)
+    }
+
+    fn hole_at(modeler: &mut Modeler, at: DVec3, look: DVec3) -> Option<Hole> {
+        let spot = HoleSpot {
+            body: FIRST,
+            at,
+            look,
+        };
+        match modeler.execute(KernelCommand::FindHole(spot)) {
+            KernelResult::HoleFound(_, found) => found.expect("known").map(|hole| *hole),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pocket_drawn_on_a_turned_board_is_a_hole_like_any_other() {
+        let whole = BOARD.element_product();
+        for degrees in [0.0, 30.0] {
+            let mut modeler = boards(degrees);
+            let figure = Figure::Rectangle([40.0, 20.0]);
+            let off = DVec3::new(-15.3, 4.1, 0.0);
+            let drawing = on_top(&modeler, off, figure, Pull::By(-7.5));
+            // As single precision may have it, which must not leave a skin over the hole.
+            let low = Drawing {
+                middle: drawing.middle - drawing.ways[2] * 4e-6,
+                ..drawing
+            };
+            let edit = cut(low, WHOLE);
+            let tried = modeler.execute(KernelCommand::Try(edit.clone().into()));
+            assert!(matches!(tried, KernelResult::Tried(Ok(_))), "{tried:?}");
+            assert_taken(&modeler, whole, 0.0);
+            do_all(&mut modeler, [edit]);
+            assert_taken(&modeler, whole, 40.0 * 20.0 * 7.5);
+            for (depth, expected) in [(-1e-6, true), (-7.4, true), (-7.6, false)] {
+                assert_eq!(is_open(&modeler, &drawing, DVec3::Z * depth), expected);
+            }
+            assert!(modeler.body(TOOL).is_none());
+
+            // On the bottom of it.
+            let [x, y, out] = drawing.ways;
+            let bottom = drawing.middle - out * 7.5;
+            let hole = hole_at(&mut modeler, bottom, out).expect("a hole");
+            let body = modeler.body(FIRST).expect("there");
+            let mut digging = Digging::start(hole.clone(), &body.mesh, &body.contact);
+            let lengths = digging.numbers().into_iter().map(|number| {
+                let length = digging.length(number);
+                (length * 1e3).round() / 1e3
+            });
+            // From the nearest edges, then across and down.
+            let expected = [24.7, 25.9, 40.0, 20.0, 7.5];
+            assert_eq!(lengths.collect::<Vec<_>>(), expected, "{degrees}");
+
+            digging.set(Number::Depth(Axis::Z), 10.0);
+            let deeper = digging.command().expect("a change");
+            let row = HoleEdit::Repeat(HoleRow {
+                more: 1,
+                by: x * 45.0,
+            });
+            let gone = HoleEdit::Remove(hole.sites.clone());
+            let moved = HoleEdit::Reshape(Reshape {
+                by: y * 5.0,
+                ..Reshape::default()
+            });
+            let changes = [
+                (deeper, 40.0 * 20.0 * 10.0),
+                (digging::asked_of(&hole, moved), 40.0 * 20.0 * 10.0),
+                (digging::asked_of(&hole, row), 2.0 * 40.0 * 20.0 * 10.0),
+                (digging::asked_of(&hole, gone), 0.0),
+            ];
+            let count = changes.len();
+            for (change, taken) in changes {
+                do_all(&mut modeler, [change]);
+                assert_taken(&modeler, whole, taken);
+            }
+            do_all(&mut modeler, [KernelCommand::Undo]);
+            assert_taken(&modeler, whole, 2.0 * 40.0 * 20.0 * 10.0);
+
+            let folder = tempfile::tempdir().expect("a folder");
+            let path = folder.path().join("Drawn.icad");
+            let setup = Setup::default();
+            modeler.execute(KernelCommand::SaveProject {
+                path: path.clone(),
+                setup,
+            });
+            let past = modeler.past();
+            let mut modeler = Modeler::default();
+            let opened = modeler.execute(KernelCommand::OpenProject { path });
+            let next = match opened {
+                KernelResult::ProjectOpened { next, .. } => next,
+                other => panic!("{other:?}"),
+            };
+            assert!(next > TOOL, "the number is not to be used again");
+            assert_eq!(modeler.past(), past);
+            assert_taken(&modeler, whole, 2.0 * 40.0 * 20.0 * 10.0);
+            // The last of those is undone already.
+            for _ in 0..count {
+                do_all(&mut modeler, [KernelCommand::Undo]);
+            }
+            assert_taken(&modeler, whole, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_shape_can_go_right_through_or_over_the_edge_but_not_miss() {
+        let whole = BOARD.element_product();
+        let mut modeler = boards(30.0);
+        let circle = Figure::Circle { radius: 10.0 };
+        let over = DVec3::X * 60.0;
+        for (off, pull, taken) in [
+            (DVec3::ZERO, Pull::Through, PI * 100.0 * 18.0),
+            (over, Pull::Through, PI * 50.0 * 18.0),
+            (over, Pull::By(-6.0), PI * 50.0 * 6.0),
+        ] {
+            let drawing = on_top(&modeler, off, circle, pull);
+            do_all(&mut modeler, [cut(drawing, WHOLE)]);
+            assert_taken(&modeler, whole, taken);
+            do_all(&mut modeler, [KernelCommand::Undo]);
+        }
+        let refused = |modeler: &mut Modeler, off, pull| {
+            let drawing = on_top(modeler, off, circle, pull);
+            match modeler.execute(cut(drawing, WHOLE)) {
+                KernelResult::KernelError { body, message, .. } => (body, message),
+                other => panic!("{other:?}"),
+            }
+        };
+        let missed = refused(&mut modeler, DVec3::X * 80.0, Pull::Through);
+        assert_eq!(missed, (Some(FIRST), MISSED.into()));
+        let out = refused(&mut modeler, DVec3::ZERO, Pull::By(5.0));
+        assert_eq!(out, (Some(FIRST), NOT_INWARDS.into()));
+    }
+
+    const MISSED: &str = "The shape misses the object.";
+
+    #[test]
+    fn what_goes_right_through_still_does_once_the_board_is_thicker() {
+        let mut modeler = boards(0.0);
+        let circle = Figure::Circle { radius: 10.0 };
+        let drawing = on_top(&modeler, DVec3::ZERO, circle, Pull::Through);
+        // The other way round, so that the side that it is on stays where it is.
+        let [x, y, out] = drawing.ways;
+        let below = Drawing {
+            ways: [y, x, -out],
+            middle: drawing.middle - out * BOARD.z,
+            ..drawing
+        };
+        let thicker = |body| KernelCommand::ScaleBody { body, factor: 2.0 };
+        do_all(&mut modeler, [thicker(FIRST)]);
+        do_all(&mut modeler, [cut(below, WHOLE)]);
+        assert_taken(&modeler, 8.0 * BOARD.element_product(), PI * 100.0 * 36.0);
+    }
+
+    #[test]
+    fn only_the_board_drawn_on_is_cut_unless_others_are_chosen_too() {
+        let mut modeler = boards(0.0);
+        let join = KernelCommand::BooleanOp {
+            body: FIRST,
+            tools: vec![SECOND],
+            operation: Boolean::Union,
+        };
+        // Half on one of them, and half on the other.
+        let circle = Figure::Circle { radius: 10.0 };
+        let drawing = on_top(&modeler, DVec3::X * 60.0, circle, Pull::Through);
+        do_all(&mut modeler, [join]);
+        let found = modeler.execute(KernelCommand::FindBoards { body: FIRST });
+        let KernelResult::BoardsFound(FIRST, planks) = found else {
+            panic!("{found:?}");
+        };
+        let named: Vec<_> = planks.iter().map(|plank| plank.named.0).collect();
+        assert_eq!(named, [FIRST, SECOND]);
+        let whole = 2.0 * BOARD.element_product();
+        do_all(&mut modeler, [cut(drawing, planks[0].site)]);
+        assert_taken(&modeler, whole, PI * 50.0 * 18.0);
+        do_all(&mut modeler, [KernelCommand::Undo]);
+        let KernelCommand::CutWith(mut both) = cut(drawing, planks[0].site) else {
+            unreachable!()
+        };
+        both.from.push(planks[1].site);
+        do_all(&mut modeler, [KernelCommand::CutWith(both)]);
+        assert_taken(&modeler, whole, PI * 100.0 * 18.0);
+        // A hole that is found belongs to the board that it is in.
+        let side = drawing.middle + DVec3::new(-10.0, 0.0, -9.0);
+        let hole = hole_at(&mut modeler, side, DVec3::X).expect("a hole");
+        assert_eq!(hole.sites, [planks[0].site]);
+    }
+}
