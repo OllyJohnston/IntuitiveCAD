@@ -25,7 +25,8 @@ use crate::cut_list::pages::Handout;
 use crate::cut_list::parts::{Part as CutPart, Whereabouts};
 use crate::cut_list::planner::{CutList, Scope};
 use crate::cut_list::stock::Cuts;
-use crate::digging::{self, Digging, Finder};
+use crate::digging::row::Drilling;
+use crate::digging::{self, Digging, Finder, HoleWork};
 use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
@@ -374,7 +375,7 @@ struct Session {
     edging: Option<Edging>,
     /// Which hole the menu was opened on, and one being changed.
     finder: Finder,
-    digging: Option<Digging>,
+    digging: Option<HoleWork>,
     /// The row being made of a body, or its mirror image, if there is one.
     repeating: Option<Repeating>,
     /// The one that the kernel was asked for, until it is there.
@@ -1034,9 +1035,20 @@ impl Session {
         if digging.is_filled_by(under.and_then(|index| self.bodies.id(index))) {
             return true;
         }
+        let arrow = self.hole_arrow(digging);
+        if handle_under(arrow.as_slice(), cursor, self.window.scale_factor()).is_some() {
+            return true;
+        }
         let nearest = under.and_then(|index| meshes[index].nearest_to(ray));
         let grip = digging.grip_under(ray);
         grip.is_some_and(|grip| nearest.is_none_or(|nearest| grip <= nearest + IN_FRONT))
+    }
+
+    /// The arrow to drag the last hole of a row by.
+    fn hole_arrow(&self, work: &HoleWork) -> Option<Handle> {
+        let camera = self.navigator.camera();
+        let scale = self.window.scale_factor();
+        handles::arrow_from(camera, self.viewport(), work.tip(camera.eye())?, scale)
     }
 
     /// What the pointer could take the row of the body at `index` by: the last one, the arrow beside that,
@@ -1319,8 +1331,8 @@ impl Session {
             let which = edging.changes().cloned();
             return Some(Trial::Blend(edging.body, which, blending));
         }
-        if let Some(digging) = &self.digging {
-            return Some(Trial::Hole(digging.body(), digging.command()?.into()));
+        if let Some(work) = &self.digging {
+            return hole_trial(work);
         }
         let (body, change) = self.mover.unsettled()?;
         let mesh = self.bodies.as_made(self.bodies.index_of(body)?);
@@ -1396,7 +1408,7 @@ impl Session {
             return;
         }
         self.selection.end_edit();
-        let trial = trial.filter(|_| !self.trials.is_refused());
+        let trial = trial.filter(|trial| !self.trials.has_refused(trial));
         if let Some(trial) = &trial
             && self.trials.is_shown(trial)
         {
@@ -1443,7 +1455,7 @@ impl Session {
         if self.edging.as_ref().is_some_and(Edging::is_held) {
             self.drag_blend();
         }
-        if self.digging.as_ref().is_some_and(Digging::is_held) {
+        if self.digging.as_ref().is_some_and(HoleWork::is_held) {
             self.drag_hole();
         }
         if self.repeating.as_ref().is_some_and(Repeating::is_held) {
@@ -1742,18 +1754,37 @@ impl Session {
                 if entered.is_cancelled {
                     self.selection.end_edit();
                 }
-            } else if let Some((body, digging)) = digging_on(edited, &mut self.digging) {
-                let refused = self.mover.failure(body);
-                let shown = dug_out(digging, &self.past.names, refused);
+            } else if let Some((body, work)) = work_on(edited, &mut self.digging) {
+                let trial = hole_trial(work);
+                let is_refused = trial.is_some_and(|trial| self.trials.has_refused(&trial));
+                let refused = (self.mover.failure(body), !is_refused);
                 let enter = &mut self.enter_sizes;
-                let (space, entered) = hole_strip::show(ctx, bar, &shown, unit, enter);
-                strip = space;
-                if let Some((number, length)) = entered.typed {
-                    digging.set(number, length);
-                }
-                is_edit_done = entered.is_done;
-                if entered.is_cancelled {
-                    self.selection.end_edit();
+                match work {
+                    HoleWork::Repeating(drilling) => {
+                        let shown = drilled_on(drilling, &self.past.names, refused);
+                        let (space, entered) = repeat_strip::show(ctx, bar, &shown, unit, enter);
+                        strip = space;
+                        if let Some(along) = entered.along {
+                            drilling.set_along(along);
+                        }
+                        entered.lay_out(drilling.row_mut());
+                        is_edit_done = entered.is_done;
+                        if entered.is_cancelled {
+                            self.selection.end_edit();
+                        }
+                    }
+                    HoleWork::Changing(digging) => {
+                        let shown = dug_out(digging, &self.past.names, refused);
+                        let (space, entered) = hole_strip::show(ctx, bar, &shown, unit, enter);
+                        strip = space;
+                        if let Some((number, length)) = entered.typed {
+                            digging.set(number, length);
+                        }
+                        is_edit_done = entered.is_done;
+                        if entered.is_cancelled {
+                            self.selection.end_edit();
+                        }
+                    }
                 }
             } else if let Some(row) = self
                 .repeating
@@ -1782,21 +1813,10 @@ impl Session {
                 let enter = &mut self.enter_sizes;
                 let (space, entered) = repeat_strip::show(ctx, bar, &shown, unit, enter);
                 strip = space;
-                if let Some(number) = entered.number {
-                    row.set_number(number);
-                }
                 if let Some(along) = entered.along {
                     row.set_along(along);
                 }
-                if entered.turns_round {
-                    row.turn_round();
-                }
-                if let Some(gap) = entered.gap {
-                    row.set_gap(gap);
-                }
-                if let Some(overall) = entered.overall {
-                    row.set_overall(overall);
-                }
+                entered.lay_out(row);
                 is_row_done = entered.is_done;
                 if entered.is_cancelled {
                     self.selection.end_edit();
@@ -1942,12 +1962,14 @@ impl Session {
                     Some(names) => Overlap::With(names),
                 };
                 let hole = self.finder.found();
-                let within = hole.map(|hole| hole.map(|hole| hole_in(hole, &self.past.names)));
+                let within = hole.map(|hole| {
+                    hole.map(|hole| (hole_in(hole, &self.past.names), 1 + hole.row.len()))
+                });
                 let hollow = match &within {
                     _ if self.finder.is_unsure() => Hollow::Unsure,
                     Err(reason) => Hollow::Fixed(reason),
                     Ok(None) => Hollow::NoHole,
-                    Ok(Some(name)) => Hollow::In(name),
+                    Ok(Some((name, together))) => Hollow::In(name, *together),
                 };
                 chosen = chosen.or(self.menu.show(ctx, target, overlap, hollow, unit));
             }
@@ -2273,11 +2295,23 @@ impl Session {
                 let gone = self.carver.wanted().flat_map(|bite| &bite.outline);
                 cut_outline::show(ctx, camera, viewport, gone);
             }
-            if let Some(digging) = &self.digging {
-                cut_outline::show(ctx, camera, viewport, &digging.outline());
-                let measures = digging.measures(camera.eye());
+            if let Some(work) = &self.digging {
+                cut_outline::show(ctx, camera, viewport, &work.outline());
+                let scale = f64::from(ctx.pixels_per_point());
+                let tip = work.tip(camera.eye());
+                let arrow = tip.and_then(|tip| handles::arrow_from(camera, viewport, tip, scale));
+                let lit = arrow.filter(|_| work.is_held() || hovered.is_some());
+                let lit = lit.map(|arrow| arrow.axis);
+                taken.extend(move_arrows::show(ctx, arrow.as_slice(), lit, None));
+                let beside = tip.map_or(0.0, |(tip, ..)| {
+                    ROW_LINE_GAP
+                        * scale
+                        * camera.sight_to(tip).length()
+                        * millimetres_per_pixel_at_unit_depth(viewport)
+                });
+                let measures = work.measures(camera.eye(), beside);
                 taken.extend(measure_lines::show(ctx, seen, &measures, unit, room));
-                if digging.is_held() {
+                if work.is_held() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if hovered.is_some() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -2714,15 +2748,28 @@ impl Session {
 
     /// Starts moving a hole, or giving it another size.
     fn start_digging(&mut self, hole: Hole) {
-        let Some(index) = self.bodies.index_of(hole.body) else {
-            return;
-        };
-        let (mesh, contact) = self.bodies.standing_as_made(index);
-        let digging = Digging::start(hole, mesh, contact);
+        if let Some(index) = self.bodies.index_of(hole.body) {
+            let (mesh, contact) = self.bodies.standing_as_made(index);
+            let digging = Digging::start(hole, mesh, contact);
+            self.start_on_hole(HoleWork::Changing(digging.into()));
+        }
+    }
+
+    /// Starts making a row of a hole.
+    fn start_drilling(&mut self, hole: Hole) {
+        if let Some(index) = self.bodies.index_of(hole.body) {
+            let (mesh, contact) = self.bodies.standing_as_made(index);
+            let unit = self.setup.sheet.unit;
+            let drilling = Drilling::start(hole, mesh, contact, unit);
+            self.start_on_hole(HoleWork::Repeating(drilling.into()));
+        }
+    }
+
+    fn start_on_hole(&mut self, work: HoleWork) {
         MaterialPanel::close(self.egui.egui_ctx());
         self.mover.forget_failure();
-        self.selection.start_edit(digging.body(), Edit::Hole);
-        self.digging = Some(digging);
+        self.selection.start_edit(work.body(), Edit::Hole);
+        self.digging = Some(work);
         self.tools.select = true;
         self.enter_sizes = true;
     }
@@ -2915,6 +2962,11 @@ impl Session {
             (Choice::ChangeHole, Some(_)) => {
                 if let Ok(Some(hole)) = self.finder.found() {
                     self.start_digging(hole.clone());
+                }
+            }
+            (Choice::RepeatHole, Some(_)) => {
+                if let Ok(Some(hole)) = self.finder.found() {
+                    self.start_drilling(hole.clone());
                 }
             }
             (Choice::RemoveHole, Some(_)) => {
@@ -3480,13 +3532,15 @@ fn fill_in(
     }
 }
 
+/// What to try out for a hole to be as it is wanted, unless it already is.
+fn hole_trial(work: &HoleWork) -> Option<Trial> {
+    Some(Trial::Hole(work.body(), work.command()?.into()))
+}
+
 /// The hole being changed, if that is what is being done to a body.
-fn digging_on(
-    edited: Option<Edited>,
-    digging: &mut Option<Digging>,
-) -> Option<(BodyId, &mut Digging)> {
+fn work_on(edited: Option<Edited>, work: &mut Option<HoleWork>) -> Option<(BodyId, &mut HoleWork)> {
     let edited = edited.filter(|edited| edited.edit == Edit::Hole)?;
-    Some((edited.body, digging.as_mut()?))
+    Some((edited.body, work.as_mut()?))
 }
 
 /// What a body is called.
@@ -3502,14 +3556,30 @@ fn hole_in(hole: &Hole, names: &Names) -> String {
     }
 }
 
-/// What the strip says of a hole being changed.
-fn dug_out(digging: &Digging, names: &Names, refused: Option<&str>) -> hole_strip::Shown {
-    let hole = digging.hole();
+/// What else changes along with a hole, if anything does.
+fn changes_too(hole: &Hole, names: &Names) -> Option<String> {
     let beside = hole.beside.iter();
     let beside = beside.map(|(body, given)| object_list::title_of(names, *body, given.as_ref()));
     let others = hole.others.iter().map(|body| titled(names, *body));
     let others: Vec<_> = beside.chain(others).collect();
-    let others = (!others.is_empty()).then(|| format!("Changes {} as well", ui::listed(&others)));
+    (!others.is_empty()).then(|| ui::listed(&others))
+}
+
+/// What the strip says of a hole being changed.
+fn dug_out(
+    digging: &Digging,
+    names: &Names,
+    (refused, can_keep): (Option<&str>, bool),
+) -> hole_strip::Shown {
+    let hole = digging.hole();
+    let together = 1 + hole.row.len();
+    let others = changes_too(hole, names);
+    let others = match (together, others) {
+        (1, None) => None,
+        (1, Some(others)) => Some(format!("Changes {others} as well")),
+        (_, None) => Some(format!("Changes all {together} holes")),
+        (_, Some(others)) => Some(format!("Changes all {together} holes, in {others} as well")),
+    };
     // It has to fit, so another size of the hole is one of that too.
     let how = if digging.is_resized() {
         "changes size"
@@ -3536,6 +3606,7 @@ fn dug_out(digging: &Digging, names: &Names, refused: Option<&str>) -> hole_stri
         is_slanted: digging.is_slanted(),
         values: values.collect(),
         refused: refused.map(str::to_owned),
+        can_keep,
     }
 }
 
@@ -3572,29 +3643,64 @@ fn row_shown<'a>(
 /// What the strip says of a mirror image being made.
 fn mirrored(pair: &Repeating, names: &Names) -> mirror_strip::Shown {
     let repeat_strip::Shown {
-        body,
+        name,
         gap,
         overall,
         fit,
-        objection,
         ..
     } = lined_up(pair, names);
     mirror_strip::Shown {
-        body,
+        body: name,
         makes_copy: pair.makes_more(),
         between: gap,
         overall,
         fit,
-        objection,
+        objection: pair.objection(),
+    }
+}
+
+/// What the strip says of a row of holes being made.
+fn drilled_on(
+    drilling: &Drilling,
+    names: &Names,
+    (refused, can_keep): (Option<&str>, bool),
+) -> repeat_strip::Shown {
+    let (hole, row) = (drilling.digging().hole(), drilling.row());
+    let others = changes_too(hole, names).map(|others| format!("Changes {others} as well"));
+    let stays = hole.clearance.map(|_| titled(names, hole.cutter));
+    let stays = stays.map(|stays| format!("{stays} stays in the first"));
+    let also: Vec<_> = others.into_iter().chain(stays).collect();
+    repeat_strip::Shown {
+        of: repeat_strip::Of::Holes(u32::try_from(drilling.together()).unwrap_or(u32::MAX)),
+        name: hole_in(hole, names),
+        also: (!also.is_empty()).then(|| also.join(", and ")),
+        along: drilling.along(),
+        ways: drilling.ways(),
+        fit: drilling.fit(),
+        objection: refused.map(str::to_owned),
+        can_keep,
+        ..laid_out(row)
     }
 }
 
 /// What the strip says of a row being made.
 fn lined_up(row: &Repeating, names: &Names) -> repeat_strip::Shown {
     repeat_strip::Shown {
-        body: titled(names, row.body()),
+        name: titled(names, row.body()),
+        ..laid_out(row)
+    }
+}
+
+/// The same of a row of anything.
+fn laid_out(row: &Repeating) -> repeat_strip::Shown {
+    repeat_strip::Shown {
+        of: repeat_strip::Of::Bodies,
+        name: String::new(),
+        also: None,
         number: row.number(),
+        most: row.most(),
         along: row.along(),
+        ways: Axis::ALL.to_vec(),
         gap: repeat_strip::Value {
             length: row.gap(),
             limits: row.gap_limits(),
@@ -3604,7 +3710,8 @@ fn lined_up(row: &Repeating, names: &Names) -> repeat_strip::Shown {
             limits: row.overall_limits(),
         },
         fit: row.fit(),
-        objection: row.objection(),
+        objection: row.objection().map(str::to_owned),
+        can_keep: row.objection().is_none(),
     }
 }
 

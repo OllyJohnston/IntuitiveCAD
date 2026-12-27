@@ -13,7 +13,7 @@ pub const WIDTH: f32 = BOX.x + 2.0 * (BUTTON.x + GAP);
 
 pub struct Counter {
     pub shown: u32,
-    /// What the button stops at. A smaller number can still be typed.
+    /// What the button stops at. A smaller number can still be typed, unless it is live.
     pub fewest: u32,
     pub most: u32,
     pub why_no_fewer: &'static str,
@@ -37,12 +37,11 @@ impl Counter {
         if self.is_to_type {
             type_in_next(ui);
         }
-        let count = if self.is_live {
-            length_box::live_count
+        let (number, typed) = if self.is_live {
+            length_box::live_count(ui, shown, (self.fewest, self.most))
         } else {
-            length_box::count
+            length_box::count(ui, shown, self.most)
         };
-        let (number, typed) = count(ui, shown, self.most);
         let more = blue_button(ui, "+", "One more", shown < self.most);
         let stepped = match (fewer.clicked(), more.clicked()) {
             (true, _) => Some(shown.saturating_sub(1)),

@@ -1,7 +1,10 @@
 //! Moving a hole or giving it another size, from asking for that until it is kept or put back.
 
+pub mod row;
+
 use glam::DVec3;
 
+use self::row::Drilling;
 use crate::kernel::protocol::{
     BodyId, Hole, HoleChange, HoleEdit, HoleSpot, KernelCommand, KernelResult, PartId, Reshape,
 };
@@ -622,8 +625,18 @@ impl Digging {
         }
     }
 
-    /// The edges of the hole as it is going to be, but no further than the object goes.
+    /// The edges of the hole as it is going to be and of all that change with it, but no further than
+    /// the object goes.
     pub fn outline(&self) -> Vec<[DVec3; 2]> {
+        let one = self.shape_outline();
+        let row = self.hole.row.iter();
+        let others = row.flat_map(|away| one.iter().map(|ends| ends.map(|end| end + *away)));
+        let others: Vec<_> = others.collect();
+        one.into_iter().chain(others).collect()
+    }
+
+    /// The edges of only the one that was chosen.
+    fn shape_outline(&self) -> Vec<[DVec3; 2]> {
         let [mut min, mut max] = self.room();
         if let Some(host) = self.host {
             min = min.max(host[0]);
@@ -661,9 +674,110 @@ impl Digging {
                 along: called[way],
                 ends: [host[self.nearest[way] as usize][way], self.target(way)].map(place),
                 length: self.length(Number::Distance(called[way])),
+                out: None,
             }
         });
         measures.collect()
+    }
+}
+
+/// What is being done to a hole.
+#[derive(Clone, Debug)]
+pub enum HoleWork {
+    Changing(Box<Digging>),
+    Repeating(Box<Drilling>),
+}
+
+impl HoleWork {
+    /// The hole that it is about, which the change is made to if there is one.
+    pub fn digging(&self) -> &Digging {
+        match self {
+            Self::Changing(digging) => digging,
+            Self::Repeating(drilling) => drilling.digging(),
+        }
+    }
+
+    pub fn body(&self) -> BodyId {
+        self.digging().body()
+    }
+
+    /// Whether whatever made the hole is still in it, and goes wherever that does.
+    pub fn is_filled_by(&self, body: Option<BodyId>) -> bool {
+        matches!(self, Self::Changing(digging) if digging.is_filled_by(body))
+    }
+
+    /// What to ask of the kernel to have it like this, unless it already is.
+    pub fn command(&self) -> Option<KernelCommand> {
+        match self {
+            Self::Changing(digging) => digging.command(),
+            Self::Repeating(drilling) => Some(drilling.command()),
+        }
+    }
+
+    /// The edges of what there is to be.
+    pub fn outline(&self) -> Vec<[DVec3; 2]> {
+        match self {
+            Self::Changing(digging) => digging.outline(),
+            Self::Repeating(drilling) => drilling.outline(),
+        }
+    }
+
+    /// The distances to show to a viewer. Any that would be in the way of others are this far beside
+    /// them.
+    pub fn measures(&self, eye: DVec3, beside: f64) -> Vec<Measure> {
+        match self {
+            Self::Changing(digging) => digging.measures(eye),
+            Self::Repeating(drilling) => drilling.measures(eye, beside),
+        }
+    }
+
+    /// How far along the ray it can be taken hold of, if it can be there.
+    pub fn grip_under(&self, ray: Ray) -> Option<f64> {
+        match self {
+            Self::Changing(digging) => digging.grip_under(ray),
+            Self::Repeating(drilling) => drilling.grip_under(ray),
+        }
+    }
+
+    /// Where to have an arrow to drag it by, and which way that points.
+    pub fn tip(&self, eye: DVec3) -> Option<(DVec3, DVec3, Axis)> {
+        match self {
+            Self::Changing(_) => None,
+            Self::Repeating(drilling) => {
+                let (tip, towards) = drilling.tip(eye)?;
+                Some((tip, towards, drilling.along()))
+            }
+        }
+    }
+
+    /// Takes hold of it, perhaps at a point `on` what stayed in it.
+    pub fn grab(&mut self, ray: Ray, on: Option<DVec3>) {
+        match self {
+            Self::Changing(digging) => digging.grab(ray, on),
+            Self::Repeating(drilling) => drilling.grab(ray),
+        }
+    }
+
+    pub fn is_held(&self) -> bool {
+        match self {
+            Self::Changing(digging) => digging.is_held(),
+            Self::Repeating(drilling) => drilling.row().is_held(),
+        }
+    }
+
+    pub fn drag(&mut self, ray: Ray, snap: Snap, unit: LengthUnit) {
+        match self {
+            Self::Changing(digging) => digging.drag(ray, snap, unit),
+            Self::Repeating(drilling) => drilling.drag(ray, snap, unit),
+        }
+    }
+
+    /// Lets go of it, where it is or where it was before.
+    pub fn let_go(&mut self, put_back: bool) {
+        match self {
+            Self::Changing(digging) => digging.let_go(put_back),
+            Self::Repeating(drilling) => drilling.row_mut().let_go(put_back),
+        }
     }
 }
 
@@ -756,6 +870,7 @@ mod tests {
 
     use super::*;
     use crate::kernel::protocol::StepId;
+    use crate::repeating::Fit;
     use crate::snap::Step;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
@@ -781,6 +896,7 @@ mod tests {
             cutter: BodyId(2),
             sites: Vec::new(),
             others: Vec::new(),
+            row: Vec::new(),
             clearance,
             turn: DMat3::IDENTITY,
             mesh,
@@ -960,5 +1076,129 @@ mod tests {
             assert_eq!(slot.length(Number::Distance(Axis::X)), 40.0, "{from}");
             assert!(!slot.is_resized());
         }
+    }
+
+    fn repeated(digging: Digging) -> Drilling {
+        let (mesh, contact) = cuboid(DVec3::ZERO, BOARD);
+        Drilling::start(*digging.hole, &mesh, &contact, UNIT)
+    }
+
+    fn asked(drilling: &Drilling) -> (u32, DVec3) {
+        let KernelCommand::ChangePart { edit, .. } = drilling.command() else {
+            panic!("{:?}", drilling.command());
+        };
+        match *edit {
+            KernelCommand::ChangeHole(HoleChange {
+                edit: HoleEdit::Repeat(row),
+                ..
+            }) => (row.more, row.by),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_row_of_holes_starts_towards_the_most_room_and_never_along_the_hole() {
+        let mut row = repeated(drilled(-5.0));
+        // There are 90 to the left of its middle.
+        assert_eq!((row.along(), row.ways()), (Axis::X, vec![Axis::X, Axis::Y]));
+        let (more, by) = asked(&row);
+        assert_eq!(more, 2);
+        assert!(by.x < -20.0 && -2.0 * by.x <= 80.0, "{by}");
+        assert_eq!((by.y, by.z), (0.0, 0.0));
+        row.set_along(Axis::Z);
+        assert_eq!(row.along(), Axis::X);
+        row.set_along(Axis::Y);
+        row.row_mut().set_number(2);
+        row.row_mut().set_overall(35.0);
+        assert_eq!(row.fit(), Fit::Apart);
+        let (more, by) = asked(&row);
+        assert_eq!((more, by), (1, DVec3::Y * -35.0));
+        row.row_mut().turn_round();
+        assert_eq!(asked(&row).1, DVec3::Y * 35.0);
+        row.row_mut().set_gap(19.0);
+        assert_eq!(row.fit(), Fit::Overlapping);
+    }
+
+    #[test]
+    fn the_last_hole_is_dragged_and_they_are_measured_between_their_middles() {
+        let mut row = repeated(drilled(-5.0));
+        row.row_mut().set_gap(30.0);
+        // Over the last one, which is at 30, but not over the first.
+        assert!(row.grip_under(ray_at(33.0, 25.0)).is_some());
+        assert!(row.grip_under(ray_at(90.0, 25.0)).is_none());
+        row.grab(ray_at(33.0, 25.0));
+        row.drag(ray_at(24.2, 60.0), SNAP, UNIT);
+        assert_eq!(row.row().overall(), 70.0);
+        let (tip, towards) = row.tip(EYE).expect("a way out");
+        assert!(tip.abs_diff_eq(DVec3::new(10.0, 25.0, 18.0), 1e-4), "{tip}");
+        assert_eq!(towards, -DVec3::X);
+        let [step, overall] = row.measures(EYE, 6.0)[..] else {
+            panic!("two of them");
+        };
+        assert_eq!((step.length, overall.length), (35.0, 70.0));
+        for (measure, y) in [(step, 41.0), (overall, 47.0)] {
+            let ends = [90.0, 90.0 - measure.length].map(|x| DVec3::new(x, y, 18.0));
+            let is_there = |(at, there): (DVec3, DVec3)| at.abs_diff_eq(there, 1e-4);
+            assert!(
+                measure.ends.into_iter().zip(ends).all(is_there),
+                "{measure:?}"
+            );
+            let [hole, line] = measure.out.expect("the labels leave the holes in view");
+            assert!((hole.y - 25.0).abs() < 1e-4 && (line.y - 47.0).abs() < 1e-4);
+        }
+        let one = row.digging().shape_outline().len();
+        assert_eq!(row.outline().len(), 2 * one);
+        row.row_mut().let_go(true);
+        assert_eq!(row.row().gap(), 30.0);
+    }
+
+    #[test]
+    fn holes_that_belong_together_are_repeated_and_change_together() {
+        let mut digging = drilled(-5.0);
+        digging.hole.row = vec![DVec3::X * -30.0, DVec3::X * -60.0];
+        let one = digging.shape_outline().len();
+        assert_eq!(digging.outline().len(), 3 * one);
+        let mut row = repeated(digging);
+        assert_eq!((row.together(), row.row().most()), (3, 33));
+        assert_eq!(row.outline().len(), 2 * 3 * one);
+        // Side by side with 80 across from the outside of one to the outside of the other.
+        row.set_along(Axis::X);
+        row.row_mut().set_gap(80.0);
+        assert_eq!(row.fit(), Fit::Closed);
+        row.set_along(Axis::Y);
+        assert_eq!(row.fit(), Fit::Apart);
+    }
+
+    #[test]
+    fn a_row_in_a_turned_object_goes_along_that() {
+        let turn = DMat3::from_rotation_z(0.5);
+        let (mut mesh, _) = cuboid(DVec3::ZERO, BOARD);
+        mesh.put_in(OwnBox::upright([DVec3::ZERO, BOARD]));
+        let (mesh, contact) = known(mesh.turned(turn, DVec3::ZERO));
+        let ends = [-5.0, 40.0].map(|up| DVec3::new(90.0, 25.0, up));
+        let rod = Mesh::rod(ends, 10.0, Vec3::ONE).turned(turn, DVec3::ZERO);
+        let mut own = hole(known(rod), None);
+        own.turn = turn;
+        let mut row = Drilling::start(own, &mesh, &contact, UNIT);
+        row.row_mut().set_gap(30.0);
+        // As it was before that was turned.
+        let (_, by) = asked(&row);
+        assert!(by.abs_diff_eq(DVec3::X * -30.0, 1e-9), "{by}");
+        let (tip, towards) = row.tip(EYE).expect("a way out");
+        assert!(
+            tip.abs_diff_eq(turn * DVec3::new(20.0, 25.0, 18.0), 1e-3),
+            "{tip}"
+        );
+        assert!(towards.abs_diff_eq(turn * -DVec3::X, 1e-9));
+    }
+
+    #[test]
+    fn a_slot_right_across_only_goes_sideways() {
+        let min = DVec3::new(50.0, -5.0, 12.0);
+        let size = DVec3::new(11.0, 90.0, 60.0);
+        let slot = repeated(in_board(hole(cuboid(min, size), Some(0.5))));
+        assert_eq!(slot.ways(), [Axis::X]);
+        // With the room for what is in it.
+        assert_eq!(slot.size.x, 12.0);
     }
 }

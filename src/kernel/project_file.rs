@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 14;
+const VERSION: u32 = 15;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -179,8 +179,8 @@ mod tests {
     use crate::cut_list::stock::Pile;
     use crate::grid::Grid;
     use crate::kernel::protocol::{
-        BoardRef, BodyId, Boolean, CutOut, CutSite, HoleChange, HoleEdit, KernelCommand, PartId,
-        Reshape, StepId,
+        BoardRef, BodyId, Boolean, CutOut, CutSite, HoleChange, HoleEdit, HoleRow, KernelCommand,
+        PartId, Reshape, StepId,
     };
     use crate::units::LengthUnit;
     use crate::viewport::axes::Axis;
@@ -287,6 +287,20 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let repeat = KernelCommand::ChangeHole(HoleChange {
+            cut: StepId(0),
+            cutter: BODY,
+            edit: HoleEdit::Repeat(HoleRow {
+                more: 4,
+                by: DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7),
+            }),
+            turns: Vec::new(),
+        });
+        fourteenth_edits().into_iter().chain([repeat]).collect()
+    }
+
+    /// Those of the fourteenth version, in which no hole could be repeated.
+    fn fourteenth_edits() -> Vec<KernelCommand> {
         let mirrored = [None, Some(BodyId(11))].map(|copy| KernelCommand::MirrorBody {
             body: BODY,
             copy,
@@ -358,6 +372,7 @@ mod tests {
                 from: vec![site(5, None), site(6, Some(board))],
                 clearance,
                 reshaped: Vec::new(),
+                rows: Vec::new(),
             })
         };
         let cuts = [cut(None), cut(Some(0.1 + 0.2))];
@@ -596,7 +611,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 14] = [
+        let versions: [(&[u8], _); 15] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -613,7 +628,11 @@ mod tests {
                 include_bytes!("testdata/version_13.icad"),
                 thirteenth_edits(),
             ),
-            (include_bytes!("testdata/version_14.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_14.icad"),
+                fourteenth_edits(),
+            ),
+            (include_bytes!("testdata/version_15.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

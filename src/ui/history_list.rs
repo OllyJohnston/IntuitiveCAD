@@ -1,5 +1,7 @@
 //! The list of everything done so far, down the left side, where any one thing can be switched off.
 
+use std::fmt::Display;
+
 use egui::{
     Align, Area, Color32, Frame, Id, Label, Rect, Response, RichText, Role, ScrollArea, Sense,
     Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
@@ -8,7 +10,7 @@ use glam::DVec3;
 
 use super::{BACKDROP, MARGIN, PANEL_GAP, listed, to_color};
 use crate::kernel::protocol::{
-    BodyId, Boolean, HoleEdit, KernelCommand, Past, Row, RowState, StepId, Turn,
+    BodyId, Boolean, HoleEdit, HoleRow, KernelCommand, Past, Row, RowState, StepId, Turn,
 };
 use crate::units::{LengthUnit, degrees, percentage};
 use crate::viewport::axes::Axis;
@@ -318,11 +320,10 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             format!("Duplicate {}", listed(&row.others)),
             format!("makes {name}"),
         ],
-        KernelCommand::RepeatBody { copies, by, .. } => {
-            let by = distances(*by, unit);
-            let makes = format!("makes {} more, each {by} further", copies.len());
-            [format!("Repeat {name}"), makes]
-        }
+        KernelCommand::RepeatBody { copies, by, .. } => [
+            format!("Repeat {name}"),
+            makes_more(copies.len(), *by, unit),
+        ],
         KernelCommand::MirrorBody { copy, mirror, .. } => {
             let along = format!("along {}", mirror.axis.name());
             let makes = copy.map(|_| format!("makes {}, {along}", listed(&row.others)));
@@ -376,6 +377,9 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let of = listed(&row.others);
             match &change.edit {
                 HoleEdit::Remove(_) => [format!("Remove hole in {of}"), format!("cut by {name}")],
+                HoleEdit::Repeat(HoleRow { more, by }) => {
+                    [format!("Repeat hole in {of}"), makes_more(*more, *by, unit)]
+                }
                 HoleEdit::Reshape(reshape) => {
                     let moved = distances(reshape.by, unit);
                     let sizes = reshape.sizes.iter();
@@ -430,6 +434,10 @@ fn edges(count: usize) -> String {
 }
 
 /// How far a move went each way, leaving out what is too little to show.
+fn makes_more(more: impl Display, by: DVec3, unit: LengthUnit) -> String {
+    format!("makes {more} more, each {} further", distances(by, unit))
+}
+
 fn distances(by: DVec3, unit: LengthUnit) -> String {
     let moved = Axis::ALL.into_iter().filter_map(|axis| {
         let by = by[axis as usize];
@@ -450,7 +458,7 @@ pub(super) fn capitalised(words: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernel::protocol::CutOut;
+    use crate::kernel::protocol::{CutOut, HoleChange};
     use egui::{Key, Pos2, Shape, pos2, vec2};
     use glam::{DVec3, Vec3};
 
@@ -756,6 +764,24 @@ mod tests {
             row.others = tools.iter().copied().map(str::to_owned).collect();
             describe(&row, UNIT).join(" | ")
         };
+        let repeated = KernelCommand::ChangeHole(HoleChange {
+            cut: StepId(0),
+            cutter: BodyId(6),
+            edit: HoleEdit::Repeat(HoleRow {
+                more: 4,
+                by: DVec3::Z * 32.0,
+            }),
+            turns: Vec::new(),
+        });
+        let mut repeated = row(0, repeated, RowState::InEffect);
+        repeated.others = vec!["box 2".into()];
+        assert_eq!(
+            describe(&repeated, UNIT),
+            [
+                "Repeat hole in box 2",
+                "makes 4 more, each height +32 mm further"
+            ]
+        );
         let merged = |tools: &[&str]| combined(Boolean::Union, tools);
         assert_eq!(merged(&["box 2"]), "Merge into box 1 | with box 2");
         let three = ["box 2", "cylinder 1", "box 3"];
@@ -769,6 +795,7 @@ mod tests {
                 from: Vec::new(),
                 clearance,
                 reshaped: Vec::new(),
+                rows: Vec::new(),
             };
             let mut row = row(0, KernelCommand::CutWith(cut), RowState::InEffect);
             row.others = vec!["box 2".into(), "box 3".into()];

@@ -21,6 +21,9 @@ use crate::viewport::sizes::Listed;
 use crate::viewport::timber::Mitre;
 use crate::viewport::wedge::Slope;
 
+/// Holes closer together than this many millimetres are one and the same.
+const SAME_PLACE: f64 = 1e-3;
+
 /// Names a body. The app chooses these, so it can refer to a body before that has been made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BodyId(pub u32);
@@ -236,9 +239,30 @@ pub struct CutOut {
     /// What to make of the cutter before that, which comes of the edits ahead of this one.
     #[serde(skip)]
     pub reshaped: Vec<Reshape>,
+    /// How to cut the same several times over, which comes of those edits as well.
+    #[serde(skip)]
+    pub rows: Vec<HoleRow>,
 }
 
 impl CutOut {
+    /// How far each hole is from the first, which comes first itself. All that there is by then is in
+    /// each of the rows, other than what would be where there is one already.
+    pub fn places(&self) -> Vec<DVec3> {
+        let mut places = vec![DVec3::ZERO];
+        for HoleRow { more, by } in &self.rows {
+            let before = places.clone();
+            for count in 1..=*more {
+                for place in &before {
+                    let next = *place + *by * f64::from(count);
+                    if !places.iter().any(|other| other.distance(next) < SAME_PLACE) {
+                        places.push(next);
+                    }
+                }
+            }
+        }
+        places
+    }
+
     /// The same cut after a change to it.
     pub fn changed(mut self, edit: &HoleEdit) -> Self {
         match edit {
@@ -249,6 +273,7 @@ impl CutOut {
                 self.reshaped.push(reshape.clone());
             }
             HoleEdit::Remove(sites) => self.from.retain(|site| !sites.contains(site)),
+            HoleEdit::Repeat(row) => self.rows.push(*row),
         }
         self
     }
@@ -270,6 +295,16 @@ pub enum HoleEdit {
     Reshape(Reshape),
     /// Leaves these out of the cut.
     Remove(Vec<CutSite>),
+    /// Cuts the same again beside it.
+    Repeat(HoleRow),
+}
+
+/// More holes like one, or like all that belong together with that.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoleRow {
+    pub more: u32,
+    /// From each to the next, as things stood when they were cut.
+    pub by: DVec3,
 }
 
 /// How to have a hole somewhere else or of another size, by what makes it.
@@ -749,6 +784,8 @@ pub struct Hole {
     pub beside: Vec<(BodyId, Option<String>)>,
     /// The other bodies that have holes of the same cut.
     pub others: Vec<BodyId>,
+    /// How far the other holes that were repeated from the same one are from this one now.
+    pub row: Vec<DVec3>,
     /// The same as in a [`CutOut`].
     pub clearance: Option<f64>,
     /// How the body has been turned since.

@@ -1,4 +1,4 @@
-//! The strip above the toolbar while a row is being made of a body.
+//! The strip above the toolbar while a row is being made of a body or a hole.
 
 use egui::{Button, Id, Rect, Response, RichText, Sense, Ui, Vec2};
 
@@ -7,14 +7,14 @@ use super::join_marks::green;
 use super::move_strip::{takes_typing, type_in_next};
 use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use super::{length_box, to_color};
-use crate::repeating::{FEWEST, Fit, MOST};
+use crate::repeating::{FEWEST, Fit, Repeating};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::guides::OVERHANG_COLOR;
 
 const DOT: f32 = 8.0;
 /// Between the numbers, which need most of the smallest window.
-const NUMBER_PART_GAP: f32 = 8.0;
+const NUMBER_PART_GAP: f32 = 6.0;
 const AXIS_BUTTON: Vec2 = Vec2::new(26.0, 22.0);
 
 fn strip_id() -> Id {
@@ -28,18 +28,43 @@ pub struct Value {
     pub limits: (f64, f64),
 }
 
+/// What a row is of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Of {
+    Bodies,
+    /// Holes, so many of which are repeated together. Those are measured between their middles.
+    Holes(u32),
+}
+
+impl Of {
+    fn together(self) -> u32 {
+        match self {
+            Self::Bodies => 1,
+            Self::Holes(together) => together,
+        }
+    }
+}
+
 /// A row as it is going to be.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
-    /// What the body is called.
-    pub body: String,
-    /// How many there are in the row, counting that one.
+    pub of: Of,
+    /// What the body is called, or what the hole is in.
+    pub name: String,
+    /// What else changes with it, if anything does.
+    pub also: Option<String>,
+    /// How many there are in the row, counting the one that is there already.
     pub number: u32,
+    pub most: u32,
     pub along: Axis,
+    /// The ways that it can go.
+    pub ways: Vec<Axis>,
     pub gap: Value,
     pub overall: Value,
     pub fit: Fit,
-    pub objection: Option<&'static str>,
+    pub objection: Option<String>,
+    /// Whether it can be kept, as that reason may be about what was asked for before.
+    pub can_keep: bool,
 }
 
 /// What was clicked or typed.
@@ -54,6 +79,24 @@ pub struct Entered {
     pub is_cancelled: bool,
 }
 
+impl Entered {
+    /// Does all of it to a row, other than having it go another way.
+    pub fn lay_out(&self, row: &mut Repeating) {
+        if let Some(number) = self.number {
+            row.set_number(number);
+        }
+        if self.turns_round {
+            row.turn_round();
+        }
+        if let Some(gap) = self.gap {
+            row.set_gap(gap);
+        }
+        if let Some(overall) = self.overall {
+            row.set_overall(overall);
+        }
+    }
+}
+
 /// Draws the strip above `toolbar`, and returns the space it takes up and what was entered. `enter`
 /// says to start with typing the number.
 pub fn show(
@@ -63,23 +106,42 @@ pub fn show(
     unit: LengthUnit,
     enter: &mut bool,
 ) -> (Rect, Entered) {
-    strip::show(ctx, strip_id(), toolbar, shown.objection, |ui, numbers| {
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| tell(ui, shown));
-            let row = ui.horizontal(|ui| fill_in(ui, numbers, shown, unit, enter));
-            row.inner
-        })
-        .inner
-    })
+    strip::show(
+        ctx,
+        strip_id(),
+        toolbar,
+        shown.objection.as_deref(),
+        |ui, numbers| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| tell(ui, shown));
+                if let Some(also) = &shown.also {
+                    ui.label(also);
+                }
+                let row = ui.horizontal(|ui| fill_in(ui, numbers, shown, unit, enter));
+                row.inner
+            })
+            .inner
+        },
+    )
 }
 
 fn tell(ui: &mut Ui, shown: &Shown) {
-    ui.strong(format!("Repeat {}", shown.body));
+    let title = match shown.of {
+        Of::Bodies => format!("Repeat {}", shown.name),
+        Of::Holes(1) => format!("Repeat hole in {}", shown.name),
+        Of::Holes(together) => format!("Repeat {together} holes in {}", shown.name),
+    };
+    ui.strong(title);
     ui.add_space(PART_GAP);
-    ui.label(format!("Makes {} more", shown.number - 1));
+    let more = (shown.number - 1) * shown.of.together();
+    ui.label(format!("Makes {more} more"));
     ui.add_space(PART_GAP);
     tell_fit(ui, shown.fit);
-    ui.label(RichText::new("Drag the last one").weak());
+    let hint = match shown.of {
+        Of::Bodies | Of::Holes(1) => "Drag the last one",
+        Of::Holes(_) => "Drag the last ones",
+    };
+    ui.label(RichText::new(hint).weak());
 }
 
 /// Says so if one is up against the next, or in its way.
@@ -126,9 +188,16 @@ fn fill_in(
     let counter = Counter {
         shown: shown.number,
         fewest: FEWEST,
-        most: MOST,
+        most: shown.most,
         why_no_fewer: "It takes two to make a row",
-        purpose: "How many there will be in all, with the one that is there already",
+        purpose: match shown.of {
+            Of::Bodies | Of::Holes(1) => {
+                "How many there will be in all, with the one that is there already"
+            }
+            Of::Holes(_) => {
+                "How many times there will be all of these holes, with those that are there already"
+            }
+        },
         is_to_type,
         is_live: true,
     };
@@ -145,28 +214,52 @@ fn fill_in(
             Axis::Z => "Go upwards along Z".to_owned(),
             axis => format!("Go along {}", axis.name()),
         };
-        if ui.add(button).on_hover_text(hint).clicked() {
+        let button = ui.add_enabled(shown.ways.contains(&axis), button);
+        let button = button.on_disabled_hover_text("The hole goes that way itself");
+        if button.on_hover_text(hint).clicked() {
             entered.along = Some(axis);
         }
     }
     let flip = ui.button("Reverse");
-    let flip = flip.on_hover_text("Go the opposite way from the object that is there already");
+    let flip = flip.on_hover_text("Go the opposite way from what is there already");
     entered.turns_round = flip.clicked();
 
     ui.add_space(NUMBER_PART_GAP);
-    let hint = "The space between one and the next. The overall size follows from it.";
+    let [between, from_end_to_end] = match shown.of {
+        Of::Bodies => [
+            (
+                "Gap",
+                "The space between one and the next. The overall size follows from it.",
+            ),
+            (
+                "Overall",
+                "From the outside of the first to the outside of the last. The gap follows from it.",
+            ),
+        ],
+        Of::Holes(_) => [
+            (
+                "Spacing",
+                "From the middle of one hole to the middle of the next. The overall length follows \
+                 from it.",
+            ),
+            (
+                "Overall",
+                "From the middle of the first hole to the middle of the last. The spacing follows \
+                 from it.",
+            ),
+        ],
+    };
     let gap;
-    (gap, entered.gap) = length(ui, ("Gap", hint), shown.gap, unit, false);
+    (gap, entered.gap) = length(ui, between, shown.gap, unit, false);
     numbers.push(&gap);
     ui.add_space(NUMBER_PART_GAP);
-    let hint = "From the outside of the first to the outside of the last. The gap follows from it.";
     let overall;
-    (overall, entered.overall) = length(ui, ("Overall", hint), shown.overall, unit, false);
+    (overall, entered.overall) = length(ui, from_end_to_end, shown.overall, unit, false);
     numbers.push(&overall);
 
     ui.add_space(NUMBER_PART_GAP);
     let boxes = [&number, &gap, &overall];
-    entered.is_done = strip::keep(ui, shown.objection.is_none(), &boxes);
+    entered.is_done = strip::keep(ui, shown.can_keep, &boxes);
     let cancel = ui.add(Button::new("Cancel").min_size(BUTTON));
     entered.is_cancelled = cancel.on_hover_text("Escape does too.").clicked();
     entered
@@ -182,9 +275,13 @@ mod tests {
 
     fn shown() -> Shown {
         Shown {
-            body: "A slat with a long name".into(),
+            of: Of::Bodies,
+            name: "A slat with a long name".into(),
+            also: None,
             number: 3,
+            most: 100,
             along: Axis::X,
+            ways: Axis::ALL.to_vec(),
             gap: Value {
                 length: 1234.56,
                 limits: (-50.0, 10_000.0),
@@ -195,6 +292,7 @@ mod tests {
             },
             fit: Fit::Overlapping,
             objection: None,
+            can_keep: true,
         }
     }
 
@@ -269,6 +367,19 @@ mod tests {
     }
 
     #[test]
+    fn a_number_that_starts_with_a_one_can_be_typed_letter_by_letter() {
+        let mut rig = Rig::new();
+        rig.type_in("1");
+        assert_eq!(rig.shown.number, 3, "there is more to come");
+        rig.type_in("5");
+        assert_eq!(rig.shown.number, 15);
+        let mut rig = Rig::new();
+        rig.type_in("1");
+        rig.with(|screen, ui| screen.press(Key::Enter, ui));
+        assert_eq!(rig.shown.number, FEWEST, "nothing more came");
+    }
+
+    #[test]
     fn it_fits_the_smallest_window_and_every_button_does_its_own() {
         let mut rig = Rig::new();
         let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
@@ -324,10 +435,34 @@ mod tests {
             rig.with(|screen, ui| screen.click(words, 0, ui));
             assert_eq!(rig.entered, [expected], "{words}");
         }
-        rig.shown.objection = Some("That row would be too long.");
+        rig.shown.objection = Some("That row would be too long.".into());
+        rig.shown.can_keep = false;
         rig.with(|screen, ui| screen.settle(ui));
         rig.entered.clear();
         rig.with(|screen, ui| screen.click("Keep", 0, ui));
+        assert_eq!(rig.entered, []);
+    }
+
+    #[test]
+    fn a_row_of_holes_is_measured_between_middles_and_cannot_go_along_the_hole() {
+        let mut rig = Rig::new();
+        rig.shown.of = Of::Holes(4);
+        rig.shown.also =
+            Some("Changes A side with a long name as well, and A dowel stays in the first".into());
+        rig.shown.ways = vec![Axis::X, Axis::Y];
+        rig.with(|screen, ui| screen.settle(ui));
+        let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
+        assert!(window.contains_rect(rig.space), "{}", rig.space);
+        for words in [
+            "Repeat 4 holes in A slat with a long name",
+            "Makes 8 more",
+            "Changes A side with a long name as well, and A dowel stays in the first",
+            "Spacing",
+        ] {
+            assert!(rig.screen.shows(words), "{:?}", rig.screen.words);
+        }
+        assert!(!rig.screen.shows("Gap"));
+        rig.with(|screen, ui| screen.click("Z", 0, ui));
         assert_eq!(rig.entered, []);
     }
 }

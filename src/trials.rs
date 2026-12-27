@@ -108,6 +108,11 @@ impl Trials {
         matches!(self.answered, Some((_, false)))
     }
 
+    /// Whether it is known that this is not possible, rather than something before it.
+    pub fn has_refused(&self, trial: &Trial) -> bool {
+        matches!(&self.answered, Some((answered, false)) if answered == trial)
+    }
+
     /// The last change to a body that was possible, if there was any, once one after it was not.
     pub fn fallback(&self, body: BodyId) -> Option<Option<Change>> {
         let is_refused = match &self.answered {
@@ -182,7 +187,11 @@ mod tests {
         trials.follow(Some(trial(2.0)));
         trials.hear(false);
         assert_eq!(trials.fallback(BODY), Some(Some(Change::Move(DVec3::X))));
-        assert!(trials.is_refused());
+        assert!(trials.is_refused() && trials.has_refused(&trial(2.0)));
+        assert!(
+            !trials.has_refused(&trial(3.0)),
+            "nobody has tried that yet"
+        );
         trials.follow(None);
         assert!(!trials.is_refused(), "nobody is waiting for that any more");
         trials.follow(Some(trial(2.0)));

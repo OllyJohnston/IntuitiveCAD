@@ -59,6 +59,17 @@ pub fn arrow(
     };
     let mut base = min.midpoint(max);
     base[axis as usize] = side[axis as usize];
+    arrow_from(camera, viewport, (base, outwards, axis), scale)
+}
+
+/// The arrow that starts near a point and goes a way that is called after an axis, unless that is
+/// towards the eye or away from it.
+pub fn arrow_from(
+    camera: &Camera,
+    viewport: DVec2,
+    (base, outwards, axis): (DVec3, DVec3, Axis),
+    scale: f64,
+) -> Option<Handle> {
     let pixel = camera.sight_to(base).length() * millimetres_per_pixel_at_unit_depth(viewport);
     let at = |points: f64| camera.pixel_of(base + outwards * points * scale * pixel, viewport);
     let ends = [at(GAP)?, at(GAP + LENGTH)?];

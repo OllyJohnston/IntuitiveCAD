@@ -86,12 +86,19 @@ pub fn count(ui: &mut Ui, shown: u32, most: u32) -> (Response, Option<u32>) {
     (number, typed.map(|count| count.round() as u32))
 }
 
-/// How many there are of something, up to `most`. It takes effect as it is typed.
-pub fn live_count(ui: &mut Ui, shown: u32, most: u32) -> (Response, Option<u32>) {
+/// How many there are of something, from `fewest` up to `most`. It takes effect as it is typed.
+pub fn live_count(ui: &mut Ui, shown: u32, (fewest, most): (u32, u32)) -> (Response, Option<u32>) {
     let range = 0.0..=most.into();
     let (number, entered) = number(ui, shown.into(), range, &Count, Edit::Live);
     let entered = entered.filter(|entered| entered.is_new);
-    (number, entered.map(|entered| entered.length.round() as u32))
+    let entered = entered.map(|entered| entered.length.round() as u32);
+    // Typing 15 starts with 1, which can be too few until there is no more to come.
+    let entered = if number.lost_focus() {
+        entered.map(|count| count.max(fewest))
+    } else {
+        entered.filter(|count| *count >= fewest)
+    };
+    (number, entered)
 }
 
 /// An angle in degrees that takes effect as it is typed.

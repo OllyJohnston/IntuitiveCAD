@@ -10,6 +10,10 @@ use super::picking::Ray;
 const SILHOUETTE_STEPS: usize = 24;
 /// How far past where the side ends, in radians, counts as just out of sight.
 const PAST_SILHOUETTE: f64 = 1e-6;
+/// The sine of the angle below which two directions are one, and how far apart in millimetres two radii
+/// of the same hole can be.
+const SAME_WAY: f64 = 1e-6;
+const SAME_WIDTH: f64 = 1e-6;
 
 /// A round side that goes all the way round, between two whole rims.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +57,12 @@ impl Round {
                 look: -out,
             }
         })
+    }
+
+    /// Whether another one is as wide and goes the same way.
+    pub fn is_like(&self, other: &Self) -> bool {
+        let is_parallel = self.axis().cross(other.axis()).length() < SAME_WAY;
+        is_parallel && (self.radius - other.radius).abs() < SAME_WIDTH
     }
 
     /// Of unit length, from the first end to the second.

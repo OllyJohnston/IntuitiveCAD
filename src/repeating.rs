@@ -93,6 +93,17 @@ pub enum Fit {
     Overlapping,
 }
 
+impl Fit {
+    /// How it looks with a gap of so many millimetres.
+    pub fn of(gap: f64) -> Self {
+        match gap {
+            gap if gap > NOTHING => Self::Apart,
+            gap if gap < -NOTHING => Self::Overlapping,
+            _ => Self::Closed,
+        }
+    }
+}
+
 /// A row, as it is going to be.
 #[derive(Clone, Debug)]
 pub struct Repeating {
@@ -100,6 +111,8 @@ pub struct Repeating {
     /// The box around the body that is there already.
     bounds: Bounds,
     others: Others,
+    /// How many there can be.
+    most: u32,
     row: Row,
     held: Option<Held>,
 }
@@ -114,6 +127,7 @@ impl Repeating {
             body,
             bounds,
             others: Others::Copies,
+            most: MOST,
             row: Row {
                 number: FIRST_NUMBER,
                 along,
@@ -146,6 +160,7 @@ impl Repeating {
             body,
             bounds,
             others: Others::Image,
+            most: MOST,
             row: Row {
                 number: 2,
                 along,
@@ -158,6 +173,29 @@ impl Repeating {
             new.set_gap(tidy(size[along as usize], unit).min(wide));
         }
         new
+    }
+
+    /// Starts on a row of points in a body, so that a gap is as long as a step.
+    pub fn of_points(
+        body: BodyId,
+        first: DVec3,
+        (along, is_backwards): (Axis, bool),
+        most: u32,
+    ) -> Self {
+        let most = most.max(FEWEST);
+        Self {
+            body,
+            bounds: [first; 2],
+            others: Others::Copies,
+            most,
+            row: Row {
+                number: FIRST_NUMBER.min(most),
+                along,
+                is_backwards,
+                spacing: Spacing::Gap(LEAST_STEP),
+            },
+            held: None,
+        }
     }
 
     /// Whether the last one is on the sheet, as far as it goes along that.
@@ -209,7 +247,11 @@ impl Repeating {
 
     /// Whichever length was set last stays as it is.
     pub fn set_number(&mut self, number: u32) {
-        self.row.number = number.clamp(FEWEST, MOST);
+        self.row.number = number.clamp(FEWEST, self.most);
+    }
+
+    pub fn most(&self) -> u32 {
+        self.most
     }
 
     pub fn along(&self) -> Axis {
@@ -282,11 +324,7 @@ impl Repeating {
     }
 
     pub fn fit(&self) -> Fit {
-        match self.gap() {
-            gap if gap > NOTHING => Fit::Apart,
-            gap if gap < -NOTHING => Fit::Overlapping,
-            _ => Fit::Closed,
-        }
+        Fit::of(self.gap())
     }
 
     /// Which way it goes.
@@ -456,6 +494,7 @@ impl Repeating {
             along,
             ends: gap.map(place(near(across)[0], near(other)[0])),
             length: self.gap(),
+            out: None,
         };
         let ends = [first[0].min(last[0])[way], first[1].max(last[1])[way]];
         let mut overall = [near(across)[0], near(other)[1]];
@@ -467,6 +506,7 @@ impl Repeating {
             along,
             ends: ends.map(place(overall[0], overall[1])),
             length: self.overall(),
+            out: None,
         };
         let gap = (self.fit() == Fit::Apart).then_some(gap);
         gap.into_iter().chain([overall]).collect()

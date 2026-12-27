@@ -40,6 +40,8 @@ pub struct Shown {
     pub is_slanted: bool,
     pub values: Vec<Value>,
     pub refused: Option<String>,
+    /// Whether it can be kept, as that reason may be about what was asked for before.
+    pub can_keep: bool,
 }
 
 /// What was clicked or typed.
@@ -179,7 +181,7 @@ impl Form<'_> {
     fn finish(&mut self, ui: &mut Ui) {
         ui.add_space(PART_GAP);
         let boxes: Vec<_> = self.boxes.iter().collect();
-        self.entered.is_done = strip::keep(ui, self.shown.refused.is_none(), &boxes);
+        self.entered.is_done = strip::keep(ui, self.shown.can_keep, &boxes);
         let cancel = ui.add(Button::new("Cancel").min_size(BUTTON));
         self.entered.is_cancelled = cancel.on_hover_text("Escape does too.").clicked();
     }
@@ -240,6 +242,7 @@ mod tests {
                 value(Number::Clearance, 0.5),
             ],
             refused: None,
+            can_keep: true,
         }
     }
 

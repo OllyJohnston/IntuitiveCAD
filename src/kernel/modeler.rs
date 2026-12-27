@@ -28,6 +28,7 @@ use crate::setup::Setup;
 
 const GONE: &str = "That body is no longer there.";
 const MISSED: &str = "The hole would miss the object.";
+const SOME_MISSED: &str = "Some of the holes would miss the object.";
 
 /// Finer than a 3D printer can follow.
 const PRINT_DETAIL: Tessellation = Tessellation {
@@ -340,7 +341,7 @@ impl Modeler {
         let is_moved_hole = matches!(
             &edit,
             KernelCommand::ChangeHole(HoleChange {
-                edit: HoleEdit::Reshape(_),
+                edit: HoleEdit::Reshape(_) | HoleEdit::Repeat(_),
                 ..
             })
         );
@@ -361,6 +362,9 @@ impl Modeler {
             }
             Some(trouble) => Some(in_words(trouble)),
             None if is_moved_hole && self.is_missed(whole, part.merge) => Some(MISSED.to_owned()),
+            None if is_moved_hole && self.has_idle_holes(part.merge)? => {
+                Some(SOME_MISSED.to_owned())
+            }
             None => None,
         };
         if let Some(reason) = refused {
@@ -393,6 +397,18 @@ impl Modeler {
             }
         };
         sites.all(|site| is_left_alone(site.body))
+    }
+
+    /// Whether there is nothing at all where one of the holes of a cut that was just carried out is.
+    fn has_idle_holes(&self, cut: StepId) -> Outcome<bool> {
+        match self.done.get(&cut) {
+            Some(Done {
+                command: KernelCommand::CutWith(cut),
+                from,
+                made: Ok(made),
+            }) => cutting::has_idle_holes(cut, from, made),
+            _ => Ok(false),
+        }
     }
 
     /// Works out what all the edits come to, and which of them are not possible.

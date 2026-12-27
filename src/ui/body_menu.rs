@@ -10,6 +10,7 @@ use super::listed;
 use super::merge_strip;
 use glam::DVec3;
 
+use crate::digging::row as drilling;
 use crate::kernel::protocol::Fit;
 use crate::merger::Verdict;
 use crate::units::LengthUnit;
@@ -25,6 +26,7 @@ const MARGIN: f32 = 12.0;
 const CUT: &str = "Cut with this object";
 const CHANGE_HOLE: &str = "Change hole";
 const REMOVE_HOLE: &str = "Remove hole";
+const REPEAT_HOLE: &str = "Repeat hole";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
@@ -45,6 +47,8 @@ pub enum Choice {
     ChangeHole,
     /// Fill it in again.
     RemoveHole,
+    /// Makes more of them.
+    RepeatHole,
     /// Slope the end of a timber that was right-clicked.
     Mitre(u32),
     /// Do that to the edge that was right-clicked, by its number, or else to those chosen next.
@@ -101,8 +105,9 @@ pub enum Hollow<'a> {
     NoHole,
     /// One that cannot be changed, and why.
     Fixed(&'a str),
-    /// One in a body that is called this.
-    In(&'a str),
+    /// One in a body that is called this, and how many there are that belong together with it, itself
+    /// among them.
+    In(&'a str, usize),
 }
 
 #[derive(Debug, Default)]
@@ -296,6 +301,7 @@ fn rows(
             row(merge, &format!("Merge {count} objects"), &reason);
             row(None, CUT, "One object at a time");
             row(None, CHANGE_HOLE, "One object at a time");
+            row(None, REPEAT_HOLE, "One object at a time");
             row(None, REMOVE_HOLE, "One object at a time");
             row(Some(Choice::Material), "Material", material);
             row(None, "Rename", "One object at a time");
@@ -325,9 +331,17 @@ fn rows(
         Hollow::Unsure => (false, String::new()),
         Hollow::NoHole => (false, "Not a hole".to_owned()),
         Hollow::Fixed(reason) => (false, reason.to_owned()),
-        Hollow::In(name) => (true, format!("In {name}")),
+        Hollow::In(name, 1) => (true, format!("In {name}")),
+        // Whatever is done to one of them is done to the others.
+        Hollow::In(name, together) => (true, format!("All {together} in {name}")),
     };
     row(is_hole.then_some(Choice::ChangeHole), CHANGE_HOLE, &aside);
+    let has_too_many = matches!(hollow, Hollow::In(_, together) if together > drilling::MOST);
+    if has_too_many {
+        row(None, REPEAT_HOLE, "Too many already");
+    } else {
+        row(is_hole.then_some(Choice::RepeatHole), REPEAT_HOLE, &aside);
+    }
     row(is_hole.then_some(Choice::RemoveHole), REMOVE_HOLE, &aside);
     if let Some(face) = face.filter(|_| is_end) {
         row(Some(Choice::Mitre(face)), "Mitre end", "");
@@ -363,7 +377,7 @@ mod tests {
     use crate::viewport::landmarks::Kind;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
-    const AT: Pos2 = pos2(300.0, 120.0);
+    const AT: Pos2 = pos2(300.0, 100.0);
     const ON_FACE: Spot = Spot {
         near: DVec3::ZERO,
         face: Some(3),
@@ -790,14 +804,21 @@ mod tests {
         }
         for (words, choice) in [
             ("Change hole", Choice::ChangeHole),
+            ("Repeat hole", Choice::RepeatHole),
             ("Remove hole", Choice::RemoveHole),
         ] {
             let mut rig = Rig::opened_at(AT);
-            rig.hollow = Hollow::In("Top");
+            rig.hollow = Hollow::In("Top", 1);
             rig.settle();
             assert!(rig.screen.shows("In Top"));
             rig.with(|screen, ui| screen.click(words, 0, ui));
             assert_eq!(rig.chosen, [choice]);
         }
+        let mut rig = Rig::opened_at(AT);
+        rig.hollow = Hollow::In("Top", 60);
+        rig.settle();
+        assert!(rig.screen.shows("All 60 in Top"));
+        rig.with(|screen, ui| screen.click("Repeat hole", 0, ui));
+        assert_eq!(rig.chosen, []);
     }
 }

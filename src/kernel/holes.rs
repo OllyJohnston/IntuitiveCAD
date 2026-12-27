@@ -28,7 +28,7 @@ pub fn find(spot: HoleSpot, assemblies: &Assemblies) -> Outcome<Option<Hole>> {
     }
     let mut own: Vec<_> = assemblies
         .all_holes()
-        .filter(|(_, hole)| hole.cutter == body && !hole.is_copy)
+        .filter(|(_, hole)| hole.cutter == body && hole.is_first && !hole.is_copy)
         .collect();
     own.sort_by_key(|(body, hole)| (hole.cut.0, *body));
     match own.last() {
@@ -52,7 +52,12 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
     others.sort();
     others.dedup();
     let here = assemblies.holes(body).iter().filter(|own| of_same_cut(own));
-    let mut sites: Vec<_> = here.flat_map(|own| own.sites.iter().copied()).collect();
+    let first = here.clone().filter(|own| own.is_first);
+    let mut sites: Vec<_> = first.flat_map(|own| own.sites.iter().copied()).collect();
+    // Those of another body that this one was merged with are repeated in just the same way.
+    let row = here.filter(|own| !own.is_copy && own.sites == hole.sites);
+    let row = row.map(|own| hole.removed.to(&own.removed));
+    let row = row.filter(|away| away.length() > STRAY).collect();
 
     let is_cut = |board: &BoardOf| sites.iter().any(|site| is_of(site, board));
     let mut boards = assemblies.boards(body)?;
@@ -75,6 +80,7 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
         sites,
         beside: boards.into_iter().map(|board| board.named).collect(),
         others,
+        row,
         clearance: hole.clearance,
         turn: hole.removed.turn(),
         mesh: cutter.mesh.clone(),
@@ -100,7 +106,8 @@ mod tests {
 
     use super::super::modeler::Modeler;
     use super::super::protocol::{
-        Boolean, CutPlan, HoleChange, HoleEdit, KernelCommand, KernelResult, PartId, Reshape,
+        Boolean, CutPlan, HoleChange, HoleEdit, HoleRow, KernelCommand, KernelResult, PartId,
+        Reshape,
     };
     use super::*;
     use crate::viewport::axes::Axis;
@@ -176,6 +183,7 @@ mod tests {
             from,
             clearance,
             reshaped: Vec::new(),
+            rows: Vec::new(),
         };
         do_all(modeler, [KernelCommand::CutWith(cut)]);
     }
@@ -215,6 +223,10 @@ mod tests {
                 turns: Vec::new(),
             })),
         }
+    }
+
+    fn repeated(more: u32, by: DVec3) -> HoleEdit {
+        HoleEdit::Repeat(HoleRow { more, by })
     }
 
     fn moved(by: DVec3) -> HoleEdit {
@@ -293,8 +305,12 @@ mod tests {
         assert_eq!(modeler.past(), before);
     }
 
-    /// Changes the first hole of a body, without looking for it.
     fn move_hole(modeler: &mut Modeler, body: BodyId, by: DVec3) {
+        change_first(modeler, body, moved(by));
+    }
+
+    /// Changes the first hole of a body, without looking for it.
+    fn change_first(modeler: &mut Modeler, body: BodyId, edit: HoleEdit) {
         let own = &modeler.holes_of(body)[0];
         let step = change(
             &Hole {
@@ -303,6 +319,7 @@ mod tests {
                 cutter: own.cutter,
                 sites: Vec::new(),
                 others: Vec::new(),
+                row: Vec::new(),
                 clearance: None,
                 turn: own.removed.turn(),
                 mesh: Mesh::default(),
@@ -311,7 +328,7 @@ mod tests {
                 board: None,
                 beside: Vec::new(),
             },
-            moved(by),
+            edit,
         );
         do_all(modeler, [step]);
     }
@@ -605,5 +622,237 @@ mod tests {
         let gone = HoleEdit::Remove(on.sites.clone());
         do_all(&mut modeler, [change(&on, gone)]);
         assert_close(volume(&modeler, FIRST), whole + 12.0 * 80.0 * 10.0);
+    }
+    #[test]
+    fn a_row_of_holes_is_made_in_one_step_and_is_one_hole_from_then_on() {
+        let mut modeler = drilled(-5.0, 45.0);
+        let whole = BOARD.element_product();
+        let steps = modeler.past().rows.len();
+        let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+        assert!(on.row.is_empty());
+        do_all(&mut modeler, [change(&on, repeated(2, DVec3::X * 30.0))]);
+        assert_eq!(modeler.past().rows.len(), steps + 1);
+        for body in [FIRST, SECOND] {
+            assert_close(volume(&modeler, body), whole - 3.0 * HOLE);
+        }
+        // Any of them stands for them all.
+        let last = hole(&mut modeler, SECOND, [100.0, 25.0, 27.0], -DVec3::X);
+        assert_eq!((last.cut, &*last.others), (on.cut, &[FIRST][..]));
+        assert_eq!(last.row, [DVec3::X * -60.0, DVec3::X * -30.0]);
+        assert!((last.contact.middle().x - 90.0).abs() < 1e-6);
+        let edit = HoleEdit::Reshape(Reshape {
+            by: DVec3::Y * 10.0,
+            sizes: vec![(Size::Diameter(Axis::Z), 10.0)],
+            clearance: None,
+        });
+        do_all(&mut modeler, [change(&last, edit)]);
+        for body in [FIRST, SECOND] {
+            assert_close(volume(&modeler, body), whole - 0.75 * HOLE);
+        }
+        // They can be repeated once more, all of them together.
+        let next = hole(&mut modeler, FIRST, [65.0, 35.0, 9.0], -DVec3::X);
+        do_all(&mut modeler, [change(&next, repeated(1, DVec3::Y * 25.0))]);
+        assert_close(volume(&modeler, FIRST), whole - 1.5 * HOLE);
+        let one = hole(&mut modeler, FIRST, [95.0, 60.0, 9.0], -DVec3::X);
+        assert_eq!(one.row.len(), 5);
+        do_all(
+            &mut modeler,
+            [change(&one, HoleEdit::Remove(one.sites.clone()))],
+        );
+        assert_close(volume(&modeler, FIRST), whole);
+        assert_close(volume(&modeler, SECOND), whole - 1.5 * HOLE);
+        do_all(&mut modeler, vec![KernelCommand::Undo; 4]);
+        assert_close(volume(&modeler, FIRST), whole - HOLE);
+    }
+
+    #[test]
+    fn a_row_repeated_by_its_own_spacing_only_gets_longer() {
+        let mut modeler = drilled(-5.0, 45.0);
+        for more in [2, 1] {
+            let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+            let further = change(&on, repeated(more, DVec3::X * 20.0));
+            do_all(&mut modeler, [further]);
+        }
+        // Those in between are where there was one already.
+        let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+        assert_eq!(on.row.len(), 3);
+        let radius: f64 = 10.0;
+        let whole = BOARD.element_product();
+        assert_close(
+            volume(&modeler, FIRST),
+            whole - 4.0 * PI * radius.powi(2) * 18.0,
+        );
+    }
+
+    #[test]
+    fn a_row_is_refused_if_any_of_it_would_miss() {
+        let mut modeler = drilled(-5.0, 45.0);
+        let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+        let refused = |modeler: &mut Modeler, hole: &Hole, edit| {
+            let before = modeler.past();
+            let KernelResult::PartRefused { reason, .. } = modeler.execute(change(hole, edit))
+            else {
+                panic!("not refused");
+            };
+            assert_eq!(modeler.past(), before);
+            reason
+        };
+        let some = "Some of the holes would miss the object.";
+        let too_long = repeated(3, DVec3::X * 50.0);
+        assert_eq!(refused(&mut modeler, &on, too_long), some);
+        do_all(&mut modeler, [change(&on, repeated(1, DVec3::X * 60.0))]);
+        // Nor can one of them be moved off it later.
+        let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+        assert_eq!(refused(&mut modeler, &on, moved(DVec3::X * 50.0)), some);
+        let missed = refused(&mut modeler, &on, moved(DVec3::X * 500.0));
+        assert_eq!(missed, "The hole would miss the object.");
+    }
+
+    #[test]
+    fn a_row_goes_along_with_its_body_however_that_was_turned() {
+        let tilted = |axis, degrees| KernelCommand::RotateBody {
+            body: FIRST,
+            rotation: Rotation::new(axis, degrees, None).expect("a turn"),
+        };
+        let edits = [
+            vec![turn(FIRST, Axis::Y)],
+            vec![tilted(Axis::Z, 30.0), tilted(Axis::X, 45.0)],
+            vec![mirrored(None, Axis::X, 0.0), tilted(Axis::Z, 30.0)],
+        ];
+        for edits in edits {
+            let what = format!("{edits:?}");
+            let mut modeler = drilled(-5.0, 45.0);
+            do_all(&mut modeler, edits);
+            let before = bounds(&modeler, FIRST);
+            let first = &modeler.holes_of(FIRST)[0];
+            let turn = first.removed.turn();
+            let was = first.removed.cutter().solid.center();
+            change_first(&mut modeler, FIRST, repeated(2, DVec3::X * 30.0));
+            assert_stays(&modeler, FIRST, before, &what);
+            assert_close(
+                volume(&modeler, FIRST),
+                BOARD.element_product() - 3.0 * HOLE,
+            );
+            let centres = |modeler: &Modeler| {
+                let holes = modeler.holes_of(FIRST).iter();
+                let centres = holes.map(|hole| hole.removed.cutter().solid.center());
+                centres.collect::<Vec<_>>()
+            };
+            let now = centres(&modeler);
+            assert_eq!(now.len(), 3);
+            for (nth, now) in (0..).zip(&now) {
+                let there = was + turn * DVec3::X * 30.0 * f64::from(nth);
+                assert!(now.abs_diff_eq(there, 1e-6), "{what}: {now} {there}");
+            }
+            // Moving one of them moves them all.
+            move_hole(&mut modeler, FIRST, DVec3::Y * 12.0);
+            for (now, was) in centres(&modeler).iter().zip(now) {
+                assert!(
+                    now.abs_diff_eq(was + turn * DVec3::Y * 12.0, 1e-6),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dowel_stays_in_the_first_hole_only_and_all_have_room_for_it() {
+        let mut modeler = Modeler::default();
+        do_all(&mut modeler, boards().into_iter().chain([drill(8.0, 28.0)]));
+        cut(&mut modeler, Some(0.0));
+        let on = hole(&mut modeler, FIRST, [40.0, 25.0, 13.0], -DVec3::X);
+        do_all(&mut modeler, [change(&on, repeated(2, DVec3::X * 30.0))]);
+        let whole = BOARD.element_product();
+        assert_close(volume(&modeler, FIRST), whole - 3.0 * PI * 1000.0);
+        assert_close(volume(&modeler, TOOL), PI * 2000.0);
+        let on = hole(&mut modeler, TOOL, [40.0, 25.0, 18.0], DVec3::X);
+        assert_eq!(on.row, [DVec3::X * 30.0, DVec3::X * 60.0]);
+        let edit = HoleEdit::Reshape(Reshape {
+            clearance: Some(1.0),
+            ..Reshape::default()
+        });
+        do_all(&mut modeler, [change(&on, edit)]);
+        let wider = 3.0 * PI * 121.0 * 11.0;
+        assert_close(volume(&modeler, SECOND), whole - wider);
+        assert_close(volume(&modeler, TOOL), PI * 2000.0);
+    }
+
+    #[test]
+    fn a_row_in_one_board_of_a_merged_body_leaves_the_others_alone() {
+        let mut modeler = Modeler::default();
+        let merge = KernelCommand::BooleanOp {
+            body: FIRST,
+            tools: vec![SECOND],
+            operation: Boolean::Union,
+        };
+        do_all(
+            &mut modeler,
+            boards().into_iter().chain([merge, drill(-5.0, 45.0)]),
+        );
+        let plan = CutPlan {
+            cutter: TOOL,
+            clearance: None,
+            left_out: Vec::new(),
+        };
+        let KernelResult::CutChecked(checked) = modeler.execute(KernelCommand::CheckCut(plan))
+        else {
+            panic!("not checked");
+        };
+        let sites: Vec<_> = checked.bites.iter().map(|bite| bite.site).collect();
+        assert_eq!(sites.len(), 2);
+        let cut = super::super::protocol::CutOut {
+            cutter: TOOL,
+            from: sites[..1].to_vec(),
+            clearance: None,
+            reshaped: Vec::new(),
+            rows: Vec::new(),
+        };
+        do_all(&mut modeler, [KernelCommand::CutWith(cut)]);
+        let whole = 2.0 * BOARD.element_product();
+        assert_close(volume(&modeler, FIRST), whole - HOLE);
+        let is_low = sites[0].board.is_some_and(|board| board.id.body == FIRST);
+        let up = if is_low { 9.0 } else { 27.0 };
+        let on = hole(&mut modeler, FIRST, [40.0, 25.0, up], -DVec3::X);
+        do_all(&mut modeler, [change(&on, repeated(2, DVec3::X * 30.0))]);
+        assert_close(volume(&modeler, FIRST), whole - 3.0 * HOLE);
+        let last = hole(&mut modeler, FIRST, [100.0, 25.0, up], -DVec3::X);
+        assert_eq!((last.sites.len(), last.row.len()), (1, 2));
+    }
+
+    #[test]
+    fn an_edge_round_the_last_hole_stays_rounded_when_they_all_change() {
+        use crate::viewport::blends::{self, Blend, Blending, Border};
+        let mut modeler = drilled(-5.0, 45.0);
+        let on = hole(&mut modeler, SECOND, [40.0, 25.0, 27.0], -DVec3::X);
+        do_all(&mut modeler, [change(&on, repeated(2, DVec3::X * 30.0))]);
+        let borders = &modeler.body(SECOND).expect("there").mesh.borders;
+        let rim = DVec3::new(100.0, 25.0, 36.0);
+        let near = |border: &&Border| border.points.iter().any(|at| at.distance(rim) < 1e-3);
+        let ring = borders.iter().find(near).expect("a rim").edge;
+        let ring = blends::ref_to(borders, ring).expect("sharp");
+        let blending = Blending {
+            blend: Blend::Round,
+            size: 2.0,
+            edges: vec![ring],
+        };
+        do_all(
+            &mut modeler,
+            [KernelCommand::BlendEdges {
+                body: SECOND,
+                blending,
+            }],
+        );
+        let is_round_at = |modeler: &Modeler, x: f64| {
+            let own = modeler.body(SECOND).expect("there");
+            !own.shape.solid.contains(DVec3::new(x, 25.0, 35.9))
+        };
+        assert!(is_round_at(&modeler, 100.5) && !is_round_at(&modeler, 70.5));
+        let edit = HoleEdit::Reshape(Reshape {
+            by: DVec3::ZERO,
+            sizes: vec![(Size::Diameter(Axis::Z), 16.0)],
+            clearance: None,
+        });
+        do_all(&mut modeler, [change(&on, edit)]);
+        assert!(is_round_at(&modeler, 98.5) && !is_round_at(&modeler, 68.5));
     }
 }

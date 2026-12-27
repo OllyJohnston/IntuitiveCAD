@@ -83,6 +83,11 @@ impl Removed {
         self.motion.turn
     }
 
+    /// How far another one that the same body took is from this one.
+    pub fn to(&self, other: &Self) -> DVec3 {
+        other.motion.by - self.motion.by
+    }
+
     /// The body that took it, as that would lie there now.
     pub fn cutter(&self) -> Shape {
         let Motion { turn, by } = self.motion;
@@ -200,6 +205,8 @@ pub struct HoleMade {
     pub clearance: Option<f64>,
     pub sites: Vec<CutSite>,
     pub removed: Removed,
+    /// Whether it is where what made it was, and not one that was repeated from that.
+    pub is_first: bool,
     /// Whether it is only a copy of the hole that was made.
     pub is_copy: bool,
     /// Whether the body was stretched since, which leaves the hole another shape.
@@ -263,11 +270,13 @@ impl Assemblies {
                 let Some(Ok(cutter)) = reshaped else {
                     return;
                 };
-                let removed = Removed {
-                    cutter,
+                let places = cut.places().into_iter();
+                let removed = places.map(|by| Removed {
+                    cutter: Rc::clone(&cutter),
                     clearance: cut.clearance.unwrap_or_default(),
-                    motion: Motion::NONE,
-                };
+                    motion: Motion { by, ..Motion::NONE },
+                });
+                let removed: Vec<_> = removed.collect();
                 for (body, made) in command.numbers().zip(from).skip(1) {
                     // What it is cut from is as large as it was before.
                     let whole = self.piece(step, body, made);
@@ -430,7 +439,7 @@ impl Assembly {
     }
 
     /// Takes note of what a cut took out of those of the boards of a `body` that it was about.
-    fn lose(&mut self, removed: &Removed, (step, cut): (StepId, &CutOut), body: BodyId) {
+    fn lose(&mut self, removed: &[Removed], (step, cut): (StepId, &CutOut), body: BodyId) {
         let sites = cut.from.iter().copied();
         let sites: Vec<_> = sites.filter(|site| site.body == body).collect();
         let is_any = |at| {
@@ -441,17 +450,19 @@ impl Assembly {
         let is_cut: Vec<_> = self.boards().map(|(at, _)| is_any(at)).collect();
         let boards = self.boards.iter_mut().zip(is_cut);
         for (piece, _) in boards.filter(|(_, is_cut)| *is_cut) {
-            piece.cuts.push(removed.clone());
+            piece.cuts.extend_from_slice(removed);
         }
-        self.holes.push(HoleMade {
+        let holes = removed.iter().enumerate();
+        self.holes.extend(holes.map(|(nth, removed)| HoleMade {
             cut: step,
             cutter: cut.cutter,
             clearance: cut.clearance,
-            sites,
+            sites: sites.clone(),
             removed: removed.clone(),
+            is_first: nth == 0,
             is_copy: false,
             is_stretched: false,
-        });
+        }));
     }
 
     fn shift(&mut self, by: DVec3) {

@@ -10,4 +10,7 @@ pub struct Measure {
     pub along: Axis,
     pub ends: [DVec3; 2],
     pub length: f64,
+    /// From what it is about to the outermost line beside that. Its label goes further out than this, or
+    /// else right beside the line itself.
+    pub out: Option<[DVec3; 2]>,
 }

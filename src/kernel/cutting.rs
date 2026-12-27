@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 use std::rc::Rc;
+use std::slice;
 
 use glam::DVec3;
 
@@ -28,13 +29,12 @@ const CLOSE: f64 = 1e-3;
 pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
     let cutter = bodies.get(&cut.cutter).ok_or(Trouble::Resting)?;
     let cutter = &reshaped(cutter, &cut.reshaped).map_err(Trouble::Failed)?;
-    let grown = cutter.shape.grown(cut.clearance.unwrap_or_default());
-    let grown = grown.map_err(Trouble::Failed)?;
+    let cutters = room_of(cut, cutter).map_err(Trouble::Failed)?;
     let mut made = Vec::new();
     let mut is_any_cut = false;
     for (id, sites) in by_body(&cut.from) {
         let body = bodies.get(&id).ok_or(Trouble::Resting)?;
-        let after = cut_one(&grown, body, id, &sites, assemblies).map_err(Trouble::Failed)?;
+        let after = cut_one(&cutters, body, id, &sites, assemblies).map_err(Trouble::Failed)?;
         is_any_cut |= after.is_some();
         made.push((id, Some(after.unwrap_or_else(|| Rc::clone(body)))));
     }
@@ -44,6 +44,60 @@ pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made
     let is_kept = cut.clearance.is_some();
     made.push((cut.cutter, is_kept.then(|| Rc::clone(cutter))));
     Ok(made)
+}
+
+/// All that is to be cut away by a cutter that is as it has to be, wherever there is anything.
+fn room_of(cut: &CutOut, cutter: &Body) -> Outcome<Vec<Shape>> {
+    let grown = cutter.shape.grown(cut.clearance.unwrap_or_default())?;
+    let again = cut.places().into_iter().skip(1);
+    let again = again.map(|place| grown.duplicate(place));
+    let again = again.collect::<Outcome<Vec<_>>>()?;
+    Ok([grown].into_iter().chain(again).collect())
+}
+
+/// Whether one of several holes took nothing out of any body, given what those were before and what
+/// was made of them.
+pub fn has_idle_holes(
+    cut: &CutOut,
+    from: &[Option<Rc<Body>>],
+    made: &[(BodyId, Option<Rc<Body>>)],
+) -> Outcome<bool> {
+    let [Some(cutter), bodies @ ..] = from else {
+        return Ok(false);
+    };
+    if cut.rows.is_empty() {
+        return Ok(false);
+    }
+    let cutters = room_of(cut, &*reshaped(cutter, &cut.reshaped)?)?;
+    let pairs: Vec<_> = by_body(&cut.from)
+        .into_iter()
+        .zip(bodies)
+        .filter_map(|((id, _), before)| {
+            let (_, after) = made.iter().find(|(own, _)| *own == id)?;
+            Some((before.as_ref()?, after.as_ref()?))
+        })
+        .collect();
+    let has_boards = cut.from.iter().any(|site| site.board.is_some());
+    let volume_in = |cutter: &Shape, body: &Body| {
+        let shared = cutter.shared_with(&body.shape)?;
+        Outcome::Ok(shared.iter().map(|piece| piece.solid.volume()).sum::<f64>())
+    };
+    for cutter in &cutters {
+        let mut is_idle = true;
+        for (before, after) in &pairs {
+            let was = volume_in(cutter, before)?;
+            // It may be in a board that was not to be cut.
+            let is_cut = || Outcome::Ok(was - volume_in(cutter, after)? > CLOSE);
+            if was > 0.0 && (!has_boards || is_cut()?) {
+                is_idle = false;
+                break;
+            }
+        }
+        if is_idle {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What a cutter is like by the time it cuts, which is the very same if nothing is to change.
@@ -79,9 +133,9 @@ fn by_body(sites: &[CutSite]) -> Vec<(BodyId, Vec<CutSite>)> {
     all
 }
 
-/// Cuts a body, unless there is nothing of it where the cutter is.
+/// Cuts a body, unless there is nothing of it where any of the cutters are.
 fn cut_one(
-    cutter: &Shape,
+    cutters: &[Shape],
     body: &Rc<Body>,
     id: BodyId,
     sites: &[CutSite],
@@ -89,13 +143,19 @@ fn cut_one(
 ) -> Outcome<Option<Rc<Body>>> {
     let mut pieces = Vec::new();
     if sites.iter().any(|site| site.board.is_none()) {
-        let shared = cutter.shared_with(&body.shape)?.into_iter();
-        pieces.extend(shared.map(|piece| piece.looking_like(&body.shape)));
+        for cutter in cutters {
+            let shared = cutter.shared_with(&body.shape)?.into_iter();
+            pieces.extend(shared.map(|piece| piece.looking_like(&body.shape)));
+        }
     } else {
         let boards = assemblies.boards(id)?;
         for site in sites {
             let board = boards.iter().find(|board| Some(board.at) == site.board);
-            for board in &board.ok_or(BOARD_GONE)?.shapes {
+            let shapes = &board.ok_or(BOARD_GONE)?.shapes;
+            let pairs = shapes
+                .iter()
+                .flat_map(|board| cutters.iter().map(move |cutter| (board, cutter)));
+            for (board, cutter) in pairs {
                 let shared = cutter.shared_with(board)?.into_iter();
                 pieces.extend(shared.map(|piece| piece.looking_like(board)));
             }
@@ -127,7 +187,7 @@ pub fn check(plan: CutPlan, bodies: &Bodies, assemblies: &Assemblies) -> Outcome
         let sites = found.iter().map(|bite| bite.site);
         let sites: Vec<_> = sites.filter(|site| !plan.left_out.contains(site)).collect();
         if refused.is_none() && !sites.is_empty() {
-            let cut = cut_one(&grown, body, id, &sites, assemblies);
+            let cut = cut_one(slice::from_ref(&grown), body, id, &sites, assemblies);
             refused = cut.err().map(|reason| (id, reason));
         }
         bites.extend(found);
@@ -368,6 +428,7 @@ mod tests {
             from: kept.map(|(_, bite)| bite.site).collect(),
             clearance,
             reshaped: Vec::new(),
+            rows: Vec::new(),
         });
         assert_done(&modeler.execute(cut));
     }
@@ -623,6 +684,7 @@ mod tests {
                 from: vec![site],
                 clearance: None,
                 reshaped: Vec::new(),
+                rows: Vec::new(),
             });
             let result = modeler.execute(cut);
             assert!(matches!(result, KernelResult::KernelError { .. }));

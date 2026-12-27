@@ -23,6 +23,8 @@ use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::is_in_sight;
 
 const TEXT_SIZE: f32 = 14.0;
+/// How many holes of one size are enough to only give that once.
+const FEWEST_TOGETHER: usize = 3;
 /// Of how to cut a slope.
 const CUT_TEXT_SIZE: f32 = 12.0;
 const TEXT_COLOR: Color32 = Color32::from_gray(245);
@@ -115,6 +117,8 @@ struct Measure {
     /// leaving what is behind in view.
     is_gap: bool,
     cut: Option<CutMark>,
+    /// Whether it is about several holes at once, so that it is enough to have it once.
+    is_for_all: bool,
 }
 
 impl SizeLabels {
@@ -400,6 +404,7 @@ fn gaps(
                     lines: vec![line],
                     is_gap: true,
                     cut: None,
+                    is_for_all: false,
                 });
             }
         }
@@ -435,6 +440,7 @@ fn measures(
             text,
             color,
             cut,
+            is_for_all,
         } = side;
         let Some(line) = line_along(camera, viewport, &edge, bodies) else {
             continue;
@@ -465,6 +471,7 @@ fn measures(
                 lines: vec![line],
                 is_gap: false,
                 cut,
+                is_for_all,
             }),
         }
     }
@@ -485,6 +492,8 @@ struct Side {
     color: Color32,
     /// How to saw along it, if it is where a slope is.
     cut: Option<Cut>,
+    /// Whether it says how many holes are just as wide, so that it is enough to say that once.
+    is_for_all: bool,
 }
 
 /// The straight edges of a body, and how wide and how long its round parts are.
@@ -497,23 +506,34 @@ fn sides_of(camera: &Camera, body: &Mesh, unit: LengthUnit) -> Vec<Side> {
             .map_or(SLOPE_COLOR, |axis| to_color(axis.color())),
         edge,
         cut,
+        is_for_all: false,
     };
-    let across = |edge: Edge| Side {
-        text: format!("Ø {}", unit.describe(edge.length())),
+    let across = |edge: Edge, count: usize| Side {
+        text: if count < FEWEST_TOGETHER {
+            format!("Ø {}", unit.describe(edge.length()))
+        } else {
+            format!("{count} × Ø {}", unit.describe(edge.length()))
+        },
         // It turns with the view, so it belongs to no axis.
         color: SLOPE_COLOR,
         edge,
         cut: None,
+        is_for_all: count >= FEWEST_TOGETHER,
     };
     let rounds = || body.rounds.iter();
     let lengths = rounds().flat_map(|round| round.lengths(camera));
-    let widths = rounds().flat_map(|round| round.widths(camera));
+    let widths = rounds().flat_map(|round| {
+        let same = rounds().filter(|other| round.is_hole && round.is_like(other));
+        let count = same.count();
+        let widths = round.widths(camera).into_iter();
+        widths.map(move |edge| across(edge, count))
+    });
     let edges = body.edges.iter().enumerate().map(|(index, edge)| {
         let cut = cuts.iter().find(|cut| cut.slope == index);
         straight(*edge, cut.copied())
     });
     let lengths = lengths.map(|edge| straight(edge, None));
-    edges.chain(lengths).chain(widths.map(across)).collect()
+    edges.chain(lengths).chain(widths).collect()
 }
 
 /// The middle of the box that encloses everything to measure.
@@ -538,10 +558,10 @@ fn without_repeats(measures: Vec<Measure>) -> [Vec<Measure>; 2] {
                 && other.text == measure.text
                 && measure.cut.as_ref().is_none_or(is_same_cut)
         };
-        if different.iter().any(is_same) {
-            repeats.push(measure);
-        } else {
+        if !different.iter().any(is_same) {
             different.push(measure);
+        } else if !measure.is_for_all {
+            repeats.push(measure);
         }
     }
     [different, repeats]
@@ -745,6 +765,7 @@ impl Line {
 
 #[cfg(test)]
 mod tests {
+    use crate::viewport::round::Round;
     use std::collections::BTreeSet;
     use std::slice;
     use std::time::Duration;
@@ -990,6 +1011,38 @@ mod tests {
                     assert!(words.iter().all(is_known), "{place}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn many_holes_of_one_size_have_one_label_that_counts_them() {
+        let holes = |count: u8| {
+            let mut block = Mesh::default();
+            let half = DVec3::new(40.0, 20.0, 5.0);
+            block.push_box(
+                (MIDDLE - half).as_vec3(),
+                (MIDDLE + half).as_vec3(),
+                Vec3::ONE,
+            );
+            let mut block = block.outlined();
+            block.rounds = (0..count)
+                .map(|nth| {
+                    let middle = MIDDLE + DVec3::X * (f64::from(nth) * 12.0 - 30.0);
+                    Round {
+                        ends: [-5.0, 5.0].map(|up| middle + DVec3::Z * up),
+                        radius: 4.0,
+                        is_hole: true,
+                    }
+                })
+                .collect();
+            block
+        };
+        let camera = from(30.0, 50.0, 160.0);
+        for (count, label, expected) in [(2, "Ø 8 mm", 2), (5, "5 × Ø 8 mm", 1)] {
+            let shown = in_mm(&camera, &[holes(count)]);
+            let words = shown.words();
+            let across: Vec<_> = words.iter().filter(|text| text.contains('Ø')).collect();
+            assert_eq!(across, vec![&label; expected], "{words:?}");
         }
     }
 

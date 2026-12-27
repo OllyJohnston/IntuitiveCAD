@@ -616,6 +616,7 @@ mod tests {
             from: Vec::new(),
             clearance: None,
             reshaped: Vec::new(),
+            rows: Vec::new(),
         }));
         let change = |cut| {
             KernelCommand::ChangeHole(HoleChange {
