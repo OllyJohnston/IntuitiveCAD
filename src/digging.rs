@@ -2,6 +2,8 @@
 
 pub mod row;
 
+use std::iter;
+
 use glam::DVec3;
 
 use self::row::Drilling;
@@ -119,6 +121,31 @@ struct Held {
     from: DVec3,
     /// What to go back to.
     before: [DVec3; 2],
+}
+
+/// The edges of holes, by where they are to a viewer.
+#[derive(Clone, Debug, Default)]
+pub struct Outline {
+    /// Round where they open.
+    pub opening: Vec<[DVec3; 2]>,
+    /// All that is further in, down to the far end.
+    pub inside: Vec<[DVec3; 2]>,
+}
+
+impl Outline {
+    /// The same at each of these, which are how far that is from here.
+    fn at_each(&self, places: impl Iterator<Item = DVec3> + Clone) -> Self {
+        let at_each = |lines: &[[DVec3; 2]]| {
+            let places = places.clone();
+            let lines =
+                places.flat_map(|away| lines.iter().map(move |ends| ends.map(|end| end + away)));
+            lines.collect()
+        };
+        Self {
+            opening: at_each(&self.opening),
+            inside: at_each(&self.inside),
+        }
+    }
 }
 
 /// A hole, as it is going to be. All ways are as numbers from 0 to 2, and places are as seen in
@@ -627,23 +654,48 @@ impl Digging {
 
     /// The edges of the hole as it is going to be and of all that change with it, but no further than
     /// the object goes.
-    pub fn outline(&self) -> Vec<[DVec3; 2]> {
-        let one = self.shape_outline();
-        let row = self.hole.row.iter();
-        let others = row.flat_map(|away| one.iter().map(|ends| ends.map(|end| end + *away)));
-        let others: Vec<_> = others.collect();
-        one.into_iter().chain(others).collect()
+    pub fn outline(&self, eye: DVec3) -> Outline {
+        let row = self.hole.row.iter().copied();
+        self.shape_outline(eye)
+            .at_each(iter::once(DVec3::ZERO).chain(row))
     }
 
     /// The edges of only the one that was chosen.
-    fn shape_outline(&self) -> Vec<[DVec3; 2]> {
+    fn shape_outline(&self, eye: DVec3) -> Outline {
+        let near = self.near_end(eye);
+        let is_near = |share: &DVec3| {
+            near.is_none_or(|(way, end)| match end {
+                End::Min => share[way] < 0.5,
+                End::Max => share[way] > 0.5,
+            })
+        };
+        let edges = self.edges.iter().zip(self.shape_edges());
+        let (opening, inside): (Vec<_>, Vec<_>) =
+            edges.partition(|(shares, _)| shares.iter().all(is_near));
+        let [opening, inside] =
+            [opening, inside].map(|edges| edges.into_iter().map(|(_, ends)| ends).collect());
+        Outline { opening, inside }
+    }
+
+    /// The same as `edges`, by where they are.
+    fn shape_edges(&self) -> impl Iterator<Item = [DVec3; 2]> {
         let [mut min, mut max] = self.room();
         if let Some(host) = self.host {
             min = min.max(host[0]);
             max = max.min(host[1]);
         }
-        let place = |share: DVec3| self.frame.to_world(min + share * (max - min));
-        self.edges.iter().map(|ends| ends.map(place)).collect()
+        let place = move |share: DVec3| self.frame.to_world(min + share * (max - min));
+        self.edges.iter().map(move |ends| ends.map(place))
+    }
+
+    /// Which end of the hole itself is the one that a viewer looks into, by the way that it goes.
+    fn near_end(&self, eye: DVec3) -> Option<(usize, End)> {
+        if !self.is_slanted() {
+            return self.opening(eye);
+        }
+        let way = self.open_way()?;
+        let is_beyond = self.frame.to_own(eye)[way] > self.now[0].midpoint(self.now[1])[way];
+        Some((way, if is_beyond { End::Max } else { End::Min }))
     }
 
     /// The distances from the edges, on the side that it opens at towards a viewer.
@@ -714,11 +766,11 @@ impl HoleWork {
         }
     }
 
-    /// The edges of what there is to be.
-    pub fn outline(&self) -> Vec<[DVec3; 2]> {
+    /// The edges of what there is to be, as they are to a viewer.
+    pub fn outline(&self, eye: DVec3) -> Outline {
         match self {
-            Self::Changing(digging) => digging.outline(),
-            Self::Repeating(drilling) => drilling.outline(),
+            Self::Changing(digging) => digging.outline(eye),
+            Self::Repeating(drilling) => drilling.outline(eye),
         }
     }
 
@@ -1049,6 +1101,8 @@ mod tests {
         assert!(slanted.is_slanted());
         assert!(slanted.measures(EYE).is_empty());
         assert_eq!(slanted.numbers(), [Number::Diameter]);
+        let Outline { opening, inside } = slanted.outline(EYE);
+        assert!(heights(&opening)[0] > 18.0 && heights(&inside)[1] < 0.0);
         slanted.set(Number::Diameter, 12.0);
         assert!((reshape(&slanted).sizes[0].1 - 12.0).abs() < 1e-9);
         // Across the board, it goes as far as the pointer does.
@@ -1076,6 +1130,40 @@ mod tests {
             assert_eq!(slot.length(Number::Distance(Axis::X)), 40.0, "{from}");
             assert!(!slot.is_resized());
         }
+    }
+
+    /// How many edges there are round the openings, and further in.
+    fn count(outline: &Outline) -> [usize; 2] {
+        [&outline.opening, &outline.inside].map(Vec::len)
+    }
+
+    /// The lowest and highest that any of the edges are.
+    fn heights(lines: &[[DVec3; 2]]) -> [f64; 2] {
+        let [min, max] = bounds_of(lines.iter().flatten().copied()).expect("some");
+        [min.z, max.z].map(|up| (up * 1e3).round() / 1e3)
+    }
+
+    #[test]
+    fn the_opening_is_told_from_the_far_end_on_whichever_side_the_viewer_is() {
+        let below = DVec3::new(70.0, -30.0, -400.0);
+        // Only what goes right through can be looked into from below.
+        for (hole, eye, opening, far) in [
+            (drilled(-5.0), EYE, 18.0, 0.0),
+            (drilled(-5.0), below, 0.0, 18.0),
+            (drilled(6.0), EYE, 18.0, 6.0),
+            (drilled(6.0), below, 18.0, 6.0),
+        ] {
+            let outline = hole.outline(eye);
+            assert_eq!(heights(&outline.opening), [opening; 2]);
+            assert_eq!(heights(&outline.inside), [far; 2]);
+        }
+        // The edges that go down into a slot are not round its opening.
+        let min = DVec3::new(50.0, 20.0, 12.0);
+        let slot = in_board(hole(cuboid(min, DVec3::new(11.0, 20.0, 60.0)), None));
+        let outline = slot.outline(EYE);
+        assert_eq!(count(&outline), [4, 8]);
+        assert_eq!(heights(&outline.opening), [18.0; 2]);
+        assert_eq!(heights(&outline.inside), [12.0, 18.0]);
     }
 
     fn repeated(digging: Digging) -> Drilling {
@@ -1146,8 +1234,8 @@ mod tests {
             let [hole, line] = measure.out.expect("the labels leave the holes in view");
             assert!((hole.y - 25.0).abs() < 1e-4 && (line.y - 47.0).abs() < 1e-4);
         }
-        let one = row.digging().shape_outline().len();
-        assert_eq!(row.outline().len(), 2 * one);
+        let one = count(&row.digging().shape_outline(EYE));
+        assert_eq!(count(&row.outline(EYE)), one.map(|lines| 2 * lines));
         row.row_mut().let_go(true);
         assert_eq!(row.row().gap(), 30.0);
     }
@@ -1156,11 +1244,11 @@ mod tests {
     fn holes_that_belong_together_are_repeated_and_change_together() {
         let mut digging = drilled(-5.0);
         digging.hole.row = vec![DVec3::X * -30.0, DVec3::X * -60.0];
-        let one = digging.shape_outline().len();
-        assert_eq!(digging.outline().len(), 3 * one);
+        let one = count(&digging.shape_outline(EYE));
+        assert_eq!(count(&digging.outline(EYE)), one.map(|lines| 3 * lines));
         let mut row = repeated(digging);
         assert_eq!((row.together(), row.row().most()), (3, 33));
-        assert_eq!(row.outline().len(), 2 * 3 * one);
+        assert_eq!(count(&row.outline(EYE)), one.map(|lines| 2 * 3 * lines));
         // Side by side with 80 across from the outside of one to the outside of the other.
         row.set_along(Axis::X);
         row.row_mut().set_gap(80.0);

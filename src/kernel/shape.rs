@@ -160,6 +160,22 @@ impl Shape {
         self.on_sharp(|sharp| sharp.same().made_of(Finish::new(coat, own)))
     }
 
+    /// Whether nothing in one of these groups has a face or an edge in common with anything in another.
+    /// The library keeps what it works out with those, where only one thread may write.
+    pub fn are_apart<'a>(groups: impl IntoIterator<Item = Vec<&'a Self>>) -> bool {
+        let mut taken = HashSet::new();
+        groups.into_iter().all(|group| {
+            let ids = group.into_iter().flat_map(|shape| {
+                let faces = shape.solid.iter_face().map(Face::id);
+                faces.chain(shape.solid.iter_edge().map(Edge::id))
+            });
+            let own: HashSet<_> = ids.collect();
+            let is_apart = taken.is_disjoint(&own);
+            taken.extend(own);
+            is_apart
+        })
+    }
+
     pub(super) fn same(&self) -> Self {
         Self {
             blended: self.blended.clone(),
@@ -489,6 +505,39 @@ impl Shape {
     /// one looks. Where they only touch, there is nothing.
     pub fn shared_with(&self, other: &Self) -> Outcome<Vec<Self>> {
         self.in_pieces(cadrum::Boolean::from(&self.solid) * &other.solid)
+    }
+
+    /// What several copies of one body have in common with another, which takes hardly longer than for
+    /// one of them. Each piece comes with the copies that it is of, which can be more than one where
+    /// those overlap.
+    pub fn shared_by_all(copies: &[Self], other: &Self) -> Outcome<Vec<(Vec<usize>, Self)>> {
+        let Some(first) = copies.first() else {
+            return Ok(Vec::new());
+        };
+        let solids = copies.iter().map(|copy| &copy.solid);
+        let all = solids.fold(cadrum::Boolean::default(), |all, solid| all + solid);
+        let pieces = first.in_pieces(all * &other.solid)?;
+        let faces = copies.iter().enumerate().flat_map(|(copy, shape)| {
+            let faces = shape.solid.iter_face();
+            faces.map(move |face| (face.id(), copy))
+        });
+        let copy_with: HashMap<_, _> = faces.collect();
+        let pieces = pieces.into_iter().map(|piece| {
+            let origins = Origins::of(&piece.solid);
+            let faces: Vec<_> = piece.solid.iter_face().map(Face::id).collect();
+            let before = faces.iter().flat_map(|face| origins.before(face));
+            let before = faces.iter().chain(before);
+            let mut of: Vec<_> = before
+                .filter_map(|face| copy_with.get(face).copied())
+                .collect();
+            of.sort_unstable();
+            of.dedup();
+            (of, piece)
+        });
+        let mut pieces: Vec<_> = pieces.collect();
+        // What is cut out with them is numbered in the order that they are in.
+        pieces.sort_by(|(one, _), (other, _)| one.cmp(other));
+        Ok(pieces)
     }
 
     /// What there is of this without any of these others, in as many pieces as that is.

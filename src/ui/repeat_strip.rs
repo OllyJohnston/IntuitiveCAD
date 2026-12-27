@@ -133,15 +133,22 @@ fn tell(ui: &mut Ui, shown: &Shown) {
     };
     ui.strong(title);
     ui.add_space(PART_GAP);
-    let more = (shown.number - 1) * shown.of.together();
-    ui.label(format!("Makes {more} more"));
-    ui.add_space(PART_GAP);
+    if shown.of.together() > 1 {
+        let more = copies(shown.number) * shown.of.together();
+        ui.label(format!("Makes {more} more"));
+        ui.add_space(PART_GAP);
+    }
     tell_fit(ui, shown.fit);
     let hint = match shown.of {
         Of::Bodies | Of::Holes(1) => "Drag the last one",
         Of::Holes(_) => "Drag the last ones",
     };
     ui.label(RichText::new(hint).weak());
+}
+
+/// How many are new in a row of so many, of which one is there already.
+fn copies(number: u32) -> u32 {
+    number - 1
 }
 
 /// Says so if one is up against the next, or in its way.
@@ -184,25 +191,21 @@ fn fill_in(
 ) -> Entered {
     let mut entered = Entered::default();
     let is_to_type = takes_typing(ui, enter);
-    let name = ui.label("Number");
+    let name = ui.label("Copies");
     let counter = Counter {
-        shown: shown.number,
-        fewest: FEWEST,
-        most: shown.most,
-        why_no_fewer: "It takes two to make a row",
+        shown: copies(shown.number),
+        fewest: copies(FEWEST),
+        most: copies(shown.most),
+        why_no_fewer: "There is at least one copy",
         purpose: match shown.of {
-            Of::Bodies | Of::Holes(1) => {
-                "How many there will be in all, with the one that is there already"
-            }
-            Of::Holes(_) => {
-                "How many times there will be all of these holes, with those that are there already"
-            }
+            Of::Bodies | Of::Holes(1) => "How many more to make, besides the one that is there",
+            Of::Holes(_) => "How many more times to make all of these holes",
         },
         is_to_type,
         is_live: true,
     };
     let (number, changed) = ui.scope(|ui| counter.show(ui)).inner;
-    entered.number = changed;
+    entered.number = changed.map(|copies| copies + 1);
     let number = number.labelled_by(name.id);
     numbers.push(&number);
 
@@ -349,7 +352,10 @@ mod tests {
     fn typing_starts_with_the_number_and_goes_on_to_the_lengths() {
         let mut rig = Rig::new();
         rig.type_in("12");
-        assert_eq!(rig.shown.number, 12, "at once");
+        assert_eq!(
+            rig.shown.number, 13,
+            "at once, besides the one that is there"
+        );
         rig.with(|screen, ui| screen.press(Key::Tab, ui));
         // The buttons are between them, but only for those who want them.
         for _ in 0..12 {
@@ -367,16 +373,19 @@ mod tests {
     }
 
     #[test]
-    fn a_number_that_starts_with_a_one_can_be_typed_letter_by_letter() {
+    fn one_copy_is_the_fewest_and_a_nought_changes_nothing_until_it_is_all_there_is() {
         let mut rig = Rig::new();
         rig.type_in("1");
-        assert_eq!(rig.shown.number, 3, "there is more to come");
-        rig.type_in("5");
-        assert_eq!(rig.shown.number, 15);
+        assert_eq!(rig.shown.number, 2, "the one that is there and one copy");
+        rig.with(|screen, ui| screen.settle(ui));
+        rig.entered.clear();
+        rig.with(|screen, ui| screen.click("−", 0, ui));
+        assert_eq!(rig.entered, []);
         let mut rig = Rig::new();
-        rig.type_in("1");
+        rig.type_in("0");
+        assert_eq!(rig.shown.number, 3, "there may be more to come");
         rig.with(|screen, ui| screen.press(Key::Enter, ui));
-        assert_eq!(rig.shown.number, FEWEST, "nothing more came");
+        assert_eq!(rig.shown.number, FEWEST);
     }
 
     #[test]
@@ -384,7 +393,7 @@ mod tests {
         let mut rig = Rig::new();
         let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
         assert!(window.contains_rect(rig.space), "{}", rig.space);
-        for words in ["Repeat A slat with a long name", "Makes 2 more"] {
+        for words in ["Repeat A slat with a long name", "Copies"] {
             assert!(rig.screen.shows(words), "{:?}", rig.screen.words);
         }
         for (words, expected) in [

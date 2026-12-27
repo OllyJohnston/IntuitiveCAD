@@ -12,7 +12,7 @@ use super::protocol::{
     PartOf, Reshape, StepId,
 };
 use super::shape::{Outcome, Shape};
-use super::steps::Body;
+use super::steps::{Body, Drawn};
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{Size, rise};
 use crate::viewport::finish::{Coat, Material};
@@ -102,7 +102,7 @@ impl Removed {
 
 impl Piece {
     fn described(&self) -> PartOf {
-        let Body { mesh, contact, .. } = &*self.made;
+        let Drawn { mesh, contact } = &**self.made;
         let sizes = Sizes::of(mesh, contact);
         let coat = Coat::on(mesh, &sizes.own).map(|coat| coat.material);
         PartOf {
@@ -116,7 +116,7 @@ impl Piece {
     }
 
     fn as_board(&self) -> Board {
-        let Body { mesh, contact, .. } = &*self.made;
+        let Drawn { mesh, contact } = &**self.made;
         let own = OwnBox::of(mesh, contact);
         let nearest = |grain: DVec3| {
             let lean = |axis: Axis| own.frame.direction(axis).dot(grain).abs();
@@ -162,11 +162,8 @@ impl Piece {
     /// The whole piece where it is now, as if nothing had been cut out of it since.
     fn shape(&self) -> Outcome<Shape> {
         let Motion { turn, by } = self.motion;
-        let Body {
-            shape,
-            mesh,
-            contact,
-        } = &*self.made;
+        let Body { shape, .. } = &*self.made;
+        let Drawn { mesh, contact } = &**self.made;
         let Some((material, _)) = self.coat else {
             return Ok(shape.carried(turn, by));
         };

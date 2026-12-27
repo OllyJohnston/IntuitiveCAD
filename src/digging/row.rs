@@ -2,7 +2,7 @@
 
 use glam::DVec3;
 
-use super::{CLOSE, Digging, Way, asked_of, outside};
+use super::{CLOSE, Digging, Outline, Way, asked_of, outside};
 use crate::kernel::protocol::{Hole, HoleEdit, HoleRow, KernelCommand};
 use crate::repeating::{self, Fit, Repeating};
 use crate::shape_maker::tidy;
@@ -39,7 +39,7 @@ impl Drilling {
         let hole = Digging::start(hole, mesh, contact);
         let (frame, reach) = hole.around;
         let (middle, half) = if hole.is_slanted() {
-            let points = hole.shape_outline().into_iter().flatten();
+            let points = hole.shape_edges().flatten();
             let bounds = bounds_of(points.map(|point| frame.to_own(point)));
             let [min, max] = bounds.unwrap_or_default();
             (min.midpoint(max), (max - min) / 2.0)
@@ -166,14 +166,10 @@ impl Drilling {
     }
 
     /// The edges of all the holes that are going to be new.
-    pub fn outline(&self) -> Vec<[DVec3; 2]> {
-        let one = self.hole.outline();
+    pub fn outline(&self, eye: DVec3) -> Outline {
         let places = self.row.places().into_iter();
-        let lines = places.flat_map(|place| {
-            let away = self.in_world(place);
-            one.iter().map(move |ends| ends.map(|end| end + away))
-        });
-        lines.collect()
+        let places = places.map(|place| self.in_world(place));
+        self.hole.outline(eye).at_each(places)
     }
 
     /// The middle of the hole on the side that it opens at towards a viewer, and the way that is.

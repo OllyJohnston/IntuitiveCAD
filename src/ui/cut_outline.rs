@@ -1,16 +1,25 @@
-//! A dashed outline of what is about to be cut away, which shows through everything: nearly all of it
-//! is inside of something.
+//! Dashed outlines of what is about to be cut away, which show through everything: nearly all of it is
+//! inside of something.
 
-use egui::{LayerId, Shape, Stroke};
+use egui::{Color32, LayerId, Shape, Stroke};
 use glam::{DVec2, DVec3};
 
 use super::{to_color, to_point};
+use crate::digging::Outline;
 use crate::viewport::camera::Camera;
 use crate::viewport::guides::OVERHANG_COLOR;
 
+/// What is further in than the opening of a hole.
+const INSIDE_COLOR: Color32 = Color32::from_rgb(70, 190, 255);
 const WIDTH: f32 = 1.25;
 const DASH: f32 = 5.0;
 const GAP: f32 = 3.5;
+
+/// Shows holes, with where they open in another colour than what is further in.
+pub fn show_holes(ctx: &egui::Context, camera: &Camera, viewport: DVec2, holes: &Outline) {
+    show_in(ctx, camera, viewport, &holes.inside, INSIDE_COLOR);
+    show(ctx, camera, viewport, &holes.opening);
+}
 
 pub fn show<'a>(
     ctx: &egui::Context,
@@ -18,8 +27,18 @@ pub fn show<'a>(
     viewport: DVec2,
     lines: impl IntoIterator<Item = &'a [DVec3; 2]>,
 ) {
+    show_in(ctx, camera, viewport, lines, to_color(OVERHANG_COLOR));
+}
+
+fn show_in<'a>(
+    ctx: &egui::Context,
+    camera: &Camera,
+    viewport: DVec2,
+    lines: impl IntoIterator<Item = &'a [DVec3; 2]>,
+    color: Color32,
+) {
     let painter = ctx.layer_painter(LayerId::background());
-    let stroke = Stroke::new(WIDTH, to_color(OVERHANG_COLOR));
+    let stroke = Stroke::new(WIDTH, color);
     for path in joined(lines) {
         let points = path.iter().map(|&point| camera.pixel_of(point, viewport));
         let points: Vec<_> = points.collect();

@@ -2,11 +2,12 @@
 
 use std::sync::Arc;
 
-use cadrum::{Edge, Error, Face, Solid, Surface, SurfaceKind, Tessellation};
+use cadrum::{Edge, Error, Face, Mesh as Triangles, Solid, Surface, SurfaceKind, Tessellation};
 use glam::{DVec3, Vec3};
 
 use super::blending::Blends;
 use super::shape::{Shape, is_along};
+use super::together;
 use crate::viewport::axes::Axis;
 use crate::viewport::blends::{Border, RoundSide};
 use crate::viewport::box_edges;
@@ -27,6 +28,16 @@ const DRAFT: Tessellation = Tessellation {
     ..DETAIL
 };
 
+/// Enough to see where small holes are going to be.
+const ROUGH: Tessellation = Tessellation {
+    deflection_angular: 0.4,
+    ..DETAIL
+};
+
+/// How many round holes a body can have before each of them is drawn with half as many sides. The time
+/// that the library takes for a flat face grows with the square of all that is around its holes.
+const FEW_HOLES: usize = 8;
+
 /// The sine of the angle, about a tenth of a degree, below which two faces run smoothly together.
 const SMOOTH: f64 = 2e-3;
 
@@ -41,22 +52,62 @@ const ALIKE: f64 = 0.8;
 const STRAIGHT: f64 = 1e-7;
 
 pub fn mesh_of(shape: &Shape) -> Result<Mesh, Error> {
-    mesh_in(shape, DETAIL)
+    mesh_in(shape, detail_for(&shape.solid))
+}
+
+/// How finely to draw a body, which is never further from what it is than the rest are allowed to be.
+fn detail_for(solid: &Solid) -> Tessellation {
+    let holes = solid.iter_face().filter_map(round_of);
+    let holes = holes.filter(|round| round.is_hole);
+    if holes.count() > FEW_HOLES {
+        DRAFT
+    } else {
+        DETAIL
+    }
+}
+
+/// Draws several bodies, with the library at work on all of them at the same time.
+pub fn meshes_of(shapes: &[&Shape]) -> Vec<Result<Mesh, Error>> {
+    draw_together(shapes, mesh_of)
+}
+
+/// The same for bodies that are still being dragged.
+pub fn drafts_of(shapes: &[&Shape]) -> Vec<Result<Mesh, Error>> {
+    draw_together(shapes, draft_of)
+}
+
+fn draw_together(
+    shapes: &[&Shape],
+    draw: impl Fn(&Shape) -> Result<Mesh, Error> + Sync,
+) -> Vec<Result<Mesh, Error>> {
+    if Shape::are_apart(shapes.iter().map(|shape| vec![*shape])) {
+        let shapes = shapes.iter().map(|shape| shape.same());
+        together::each(shapes.collect(), |shape| draw(&shape))
+    } else {
+        shapes.iter().map(|shape| draw(shape)).collect()
+    }
 }
 
 /// Draws a shape that is still being dragged, in time for the next one.
 pub fn draft_of(shape: &Shape) -> Result<Mesh, Error> {
-    let mut faces = shape.solid.iter_face();
-    let is_slow = faces.any(|face| {
+    mesh_in(shape, draft_detail_for(&shape.solid))
+}
+
+fn draft_detail_for(solid: &Solid) -> Tessellation {
+    let is_slow = solid.iter_face().any(|face| {
         let surface = face.surface();
         surface.is_some_and(|surface| matches!(surface.kind, SurfaceKind::Torus { .. }))
     });
-    mesh_in(shape, if is_slow { DRAFT } else { DETAIL })
+    match detail_for(solid) {
+        DRAFT => ROUGH,
+        _ if is_slow => DRAFT,
+        detail => detail,
+    }
 }
 
 fn mesh_in(shape: &Shape, detail: Tessellation) -> Result<Mesh, Error> {
     let mut mesh = Mesh::default();
-    add_faces(&mut mesh, shape, detail)?;
+    add_faces(&mut mesh, shape, &Solid::mesh([&shape.solid], detail)?);
     add_edges(&mut mesh, shape, detail);
     mesh.rounds = shape.solid.iter_face().filter_map(round_of).collect();
     mesh.middle = Some(shape.solid.center());
@@ -169,16 +220,19 @@ fn round_beside(
     })
 }
 
-fn add_faces(mesh: &mut Mesh, shape: &Shape, detail: Tessellation) -> Result<(), Error> {
-    let source = Solid::mesh([&shape.solid], detail)?;
+fn add_faces(mesh: &mut Mesh, shape: &Shape, source: &Triangles) {
     // Partly round sides reach a little beyond the flat triangles that stand in for them.
     let ways = Axis::ALL.map(Axis::direction);
     let ways = ways.into_iter().chain(shape.frame.directions());
     let ways: Vec<_> = ways.flat_map(|way| [way, -way]).collect();
-    let furthest = shape.solid.iter_face().flat_map(|face| {
-        let ways = ways.iter();
-        ways.filter_map(move |&way| furthest_on(face, way))
-    });
+    // A round side that goes all the way round is known exactly without this.
+    let faces = shape.solid.iter_face();
+    let furthest = faces
+        .filter(|face| round_of(face).is_none())
+        .flat_map(|face| {
+            let ways = ways.iter();
+            ways.filter_map(move |&way| furthest_on(face, way))
+        });
     let furthest: Vec<_> = furthest.flatten().collect();
     let points = || source.vertices.iter().chain(&furthest).copied();
     mesh.reach = bounds_of(points());
@@ -206,7 +260,6 @@ fn add_faces(mesh: &mut Mesh, shape: &Shape, detail: Tessellation) -> Result<(),
         }
     }
     mesh.indices = source.indices.iter().map(|&index| index as u32).collect();
-    Ok(())
 }
 
 fn add_edges(mesh: &mut Mesh, shape: &Shape, detail: Tessellation) {
@@ -231,12 +284,12 @@ fn add_edges(mesh: &mut Mesh, shape: &Shape, detail: Tessellation) {
         let pieces = points.array_windows::<2>();
         mesh.outline
             .extend(pieces.flat_map(|piece| piece.each_ref().map(end)));
-        // Between two faces that look apart lies the outside of an edge that sticks out, and the
-        // inside of one that is a corner to reach into.
-        let sticks_out = !solid.contains(middle + (faces[0] - faces[1]) * CLEARANCE);
         let Some(ends) = straight_ends(&points) else {
             continue;
         };
+        // Between two faces that look apart lies the outside of an edge that sticks out, and the
+        // inside of one that is a corner to reach into.
+        let sticks_out = !solid.contains(middle + (faces[0] - faces[1]) * CLEARANCE);
         let kind = if sticks_out {
             &mut mesh.edges
         } else {

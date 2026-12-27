@@ -1,6 +1,8 @@
 //! Carries out one edit on the bodies that there are, without changing any of them.
 
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::rc::Rc;
 
 use glam::DVec3;
@@ -9,7 +11,7 @@ use super::cutting;
 use super::parts::Assemblies;
 use super::protocol::{BodyId, KernelCommand, Placed};
 use super::shape::{Outcome, Shape, explain};
-use super::tessellator::{draft_of, mesh_of};
+use super::tessellator::{draft_of, drafts_of, mesh_of, meshes_of};
 use super::timeline::Trouble;
 use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
@@ -25,8 +27,36 @@ pub type Bodies = HashMap<BodyId, Rc<Body>>;
 
 pub struct Body {
     pub shape: Shape,
+    /// Which of several holes took something out of it, if it is what a cut left.
+    pub cut_by: HashSet<usize>,
+    drawn: OnceCell<Drawn>,
+}
+
+/// What a body looks like.
+pub struct Drawn {
     pub mesh: Mesh,
     pub contact: FloorContact,
+}
+
+impl Deref for Body {
+    type Target = Drawn;
+
+    /// Draws it if that was put off. [`draw`] finds out beforehand whether that is possible.
+    fn deref(&self) -> &Drawn {
+        self.drawn.get_or_init(|| {
+            let drawn = mesh_of(&self.shape).map_err(explain);
+            let drawn = drawn.and_then(|mesh| Drawn::new(&self.shape, mesh));
+            drawn.unwrap_or_else(|reason| panic!("A body cannot be drawn: {reason}"))
+        })
+    }
+}
+
+impl Drawn {
+    fn new(shape: &Shape, mesh: Mesh) -> Outcome<Self> {
+        shape.check_blends(&mesh)?;
+        let contact = FloorContact::of(&mesh).ok_or(NOTHING_LEFT)?;
+        Ok(Self { mesh, contact })
+    }
 }
 
 const NOTHING_LEFT: &str = "Nothing would be left of the body.";
@@ -40,13 +70,25 @@ impl Body {
     }
 
     fn drawn(shape: Shape, mesh: Mesh) -> Outcome<Rc<Self>> {
-        shape.check_blends(&mesh)?;
-        let contact = FloorContact::of(&mesh).ok_or(NOTHING_LEFT)?;
-        Ok(Rc::new(Self {
+        let drawn = Drawn::new(&shape, mesh)?;
+        Ok(Self::with(shape, drawn.into()))
+    }
+
+    /// What several holes leave of a body. It is not drawn yet, as another cut may come right after.
+    pub fn left(shape: Shape, cut_by: HashSet<usize>) -> Rc<Self> {
+        Rc::new(Self {
             shape,
-            mesh,
-            contact,
-        }))
+            cut_by,
+            drawn: OnceCell::new(),
+        })
+    }
+
+    fn with(shape: Shape, drawn: OnceCell<Drawn>) -> Rc<Self> {
+        Rc::new(Self {
+            shape,
+            cut_by: HashSet::new(),
+            drawn,
+        })
     }
 
     fn copied(&self, placed: Placed) -> Outcome<Rc<Self>> {
@@ -66,12 +108,39 @@ impl Body {
         let shape = self.shape.duplicate(by)?;
         let drawn = Change::Move(by).apply(&self.mesh, &self.contact);
         let (mesh, contact) = drawn.ok_or(NOTHING_LEFT)?;
-        Ok(Rc::new(Self {
-            shape,
-            mesh,
-            contact,
-        }))
+        Ok(Self::with(shape, Drawn { mesh, contact }.into()))
     }
+}
+
+/// Draws all the bodies that have not been yet, at the same time. If one of them cannot be, this says
+/// which and why.
+pub fn draw<'a>(
+    bodies: impl IntoIterator<Item = (&'a BodyId, &'a Rc<Body>)>,
+) -> Result<(), (BodyId, String)> {
+    let bodies = bodies.into_iter();
+    let bodies: Vec<_> = bodies.filter(|(_, it)| it.drawn.get().is_none()).collect();
+    let shapes: Vec<_> = bodies.iter().map(|(_, body)| &body.shape).collect();
+    for ((id, body), mesh) in bodies.into_iter().zip(meshes_of(&shapes)) {
+        let drawn = mesh.map_err(explain);
+        let drawn = drawn.and_then(|mesh| Drawn::new(&body.shape, mesh));
+        let drawn = drawn.map_err(|reason| (*id, reason))?;
+        body.drawn.get_or_init(|| drawn);
+    }
+    Ok(())
+}
+
+/// Draws bodies less finely, only to be shown until the next edit is tried.
+pub fn drafts<'a>(
+    bodies: impl IntoIterator<Item = (BodyId, &'a Rc<Body>)>,
+) -> Outcome<Vec<(BodyId, Drawn)>> {
+    let (ids, bodies): (Vec<_>, Vec<_>) = bodies.into_iter().unzip();
+    let shapes: Vec<_> = bodies.iter().map(|body| &body.shape).collect();
+    let drawn = bodies.iter().zip(drafts_of(&shapes));
+    let drawn = drawn.map(|(body, mesh)| Drawn::new(&body.shape, mesh.map_err(explain)?));
+    ids.into_iter()
+        .zip(drawn)
+        .map(|(id, drawn)| Ok((id, drawn?)))
+        .collect()
 }
 
 /// Every body that an edit makes, changes or uses up. There is nothing left of the last.

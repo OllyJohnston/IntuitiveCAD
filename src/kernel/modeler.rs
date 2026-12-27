@@ -22,7 +22,7 @@ use super::protocol::{
 };
 use super::shape::{Outcome, Shape, explain};
 use super::spares::Spares;
-use super::steps::{Bodies, Body, Made, apply, inputs, try_out, work_out};
+use super::steps::{Bodies, Body, Made, apply, drafts, draw, inputs, try_out, work_out};
 use super::timeline::{Timeline, Trouble};
 use crate::setup::Setup;
 
@@ -246,6 +246,10 @@ impl Modeler {
         }
         let from = inputs(&edit, &self.bodies);
         let made = work_out(&edit, &self.bodies, &self.assemblies).map_err(in_words)?;
+        let left = made
+            .iter()
+            .filter_map(|(id, body)| Some((id, body.as_ref()?)));
+        draw(left).map_err(|(_, reason)| reason)?;
         let is_about_several = matches!(
             edit,
             KernelCommand::CutWith(_)
@@ -298,7 +302,7 @@ impl Modeler {
 
     /// Makes an edit of a part of a merged body, unless that would leave any edit no longer possible.
     fn change_part(&mut self, whole: BodyId, part: PartId, edit: KernelCommand) -> KernelResult {
-        match self.with_part_changed(whole, part, edit) {
+        match self.with_part_changed(whole, part, edit, Self::carry_out) {
             Ok((timeline, _, built)) => self.take_up(timeline, built),
             Err(reason) => KernelResult::PartRefused {
                 body: whole,
@@ -314,24 +318,40 @@ impl Modeler {
         part: PartId,
         edit: KernelCommand,
     ) -> Outcome<Box<Tried>> {
-        let (_, step, built) = self.with_part_changed(whole, part, edit)?;
+        let (_, step, built) = self.with_part_changed(whole, part, edit, Self::follow)?;
         // The next one to be tried has the same number.
         self.done.remove(&step);
-        let made = built.bodies.get(&whole).ok_or(GONE)?;
-        let mut others = updated(&self.bodies, &built.bodies);
-        others.retain(|updated| updated.body != whole);
+        let mut others = drafts(changed(&self.bodies, &built.bodies))?;
+        let made = others.iter().position(|(body, _)| *body == whole);
+        let made = match made {
+            Some(at) => others.swap_remove(at).1,
+            None => {
+                drafts([(whole, built.bodies.get(&whole).ok_or(GONE)?)])?
+                    .pop()
+                    .ok_or(GONE)?
+                    .1
+            }
+        };
+        let others = others.into_iter().map(|(body, drawn)| Updated {
+            body,
+            mesh: drawn.mesh,
+            contact: drawn.contact,
+        });
         Ok(Box::new(Tried {
-            mesh: made.mesh.clone(),
-            contact: made.contact.clone(),
-            others,
+            mesh: made.mesh,
+            contact: made.contact,
+            others: others.collect(),
         }))
     }
 
+    /// Works out the whole history with such an edit in it. How that is done says whether all of it is
+    /// drawn as well.
     fn with_part_changed(
         &mut self,
         whole: BodyId,
         part: PartId,
         mut edit: KernelCommand,
+        carry_out: impl FnOnce(&mut Self, &Timeline) -> Built,
     ) -> Outcome<(Timeline, StepId, Built)> {
         if let KernelCommand::ChangeHole(HoleChange { cut, turns, .. }) = &mut edit {
             let since = self.timeline.turns_since(*cut).into_iter();
@@ -347,7 +367,7 @@ impl Modeler {
         );
         let mut timeline = self.timeline.clone();
         let step = timeline.insert(edit, Some(part.merge));
-        let built = self.carry_out(&timeline);
+        let built = carry_out(self, &timeline);
         let is_in_effect = |step: &StepId| self.timeline.in_effect().any(|own| own.id == *step);
         let is_new = |id: &StepId| *id == step || is_in_effect(id);
         let trouble = {
@@ -362,7 +382,7 @@ impl Modeler {
             }
             Some(trouble) => Some(in_words(trouble)),
             None if is_moved_hole && self.is_missed(whole, part.merge) => Some(MISSED.to_owned()),
-            None if is_moved_hole && self.has_idle_holes(part.merge)? => {
+            None if is_moved_hole && self.has_idle_holes(part.merge) => {
                 Some(SOME_MISSED.to_owned())
             }
             None => None,
@@ -400,19 +420,44 @@ impl Modeler {
     }
 
     /// Whether there is nothing at all where one of the holes of a cut that was just carried out is.
-    fn has_idle_holes(&self, cut: StepId) -> Outcome<bool> {
+    fn has_idle_holes(&self, cut: StepId) -> bool {
         match self.done.get(&cut) {
             Some(Done {
                 command: KernelCommand::CutWith(cut),
                 from,
                 made: Ok(made),
             }) => cutting::has_idle_holes(cut, from, made),
-            _ => Ok(false),
+            _ => false,
         }
     }
 
     /// Works out what all the edits come to, and which of them are not possible.
     fn carry_out(&mut self, timeline: &Timeline) -> Built {
+        loop {
+            let built = self.follow(timeline);
+            let Err((body, reason)) = draw(&built.bodies) else {
+                return built;
+            };
+            // Whatever left it like that is not possible either.
+            let left = &built.bodies[&body];
+            let is_it = |(_, made): &(_, Option<Rc<Body>>)| {
+                made.as_ref().is_some_and(|made| Rc::ptr_eq(made, left))
+            };
+            let mut steps = timeline.wanted().map(|step| step.id);
+            let made_it = |id: &StepId| {
+                let made = self.done.get(id).map(|done| &done.made);
+                made.is_some_and(|made| made.as_ref().is_ok_and(|made| made.iter().any(is_it)))
+            };
+            let Some(step) = steps.find(made_it) else {
+                return built;
+            };
+            let done = self.done.get_mut(&step);
+            done.into_iter()
+                .for_each(|done| done.made = Err(Trouble::Failed(reason.clone())));
+        }
+    }
+
+    fn follow(&mut self, timeline: &Timeline) -> Built {
         let mut built = Built::default();
         for step in timeline.wanted() {
             let command = match &step.command {
@@ -490,7 +535,8 @@ impl Modeler {
         if let Some(done) = done.filter(|done| done.is_from(command, &from)) {
             return done.made.clone();
         }
-        let made = work_out(command, &so_far.bodies, &so_far.assemblies);
+        let made = drawn_for(command, &from)
+            .and_then(|()| work_out(command, &so_far.bodies, &so_far.assemblies));
         let done = Done {
             command: command.clone(),
             from,
@@ -525,6 +571,20 @@ impl Modeler {
     }
 }
 
+/// Draws the bodies that a step goes by the looks of, which for a cut is only what cuts.
+fn drawn_for(command: &KernelCommand, from: &[Option<Rc<Body>>]) -> Result<(), Trouble> {
+    let count = match command {
+        KernelCommand::CutWith(_) => 1,
+        KernelCommand::ChangeHole(_) | KernelCommand::RenameBody { .. } => 0,
+        _ => from.len(),
+    };
+    let bodies: Vec<_> = command.numbers().zip(from).take(count).collect();
+    let bodies = bodies
+        .iter()
+        .filter_map(|(id, body)| Some((id, body.as_ref()?)));
+    draw(bodies).map_err(|(_, reason)| Trouble::Failed(reason))
+}
+
 fn in_words(trouble: Trouble) -> String {
     match trouble {
         Trouble::Resting => GONE.into(),
@@ -541,19 +601,26 @@ fn changes(before: &Bodies, after: &Bodies) -> KernelResult {
 }
 
 /// The bodies that are new or no longer the same, in the order that they were made.
-fn updated(before: &Bodies, after: &Bodies) -> Vec<Updated> {
-    let is_new = |(id, body): &(&BodyId, &Rc<Body>)| {
+/// The bodies that are new or no longer the same, in the order of their numbers.
+fn changed<'a>(before: &Bodies, after: &'a Bodies) -> Vec<(BodyId, &'a Rc<Body>)> {
+    let is_new = |(id, body): &(BodyId, &Rc<Body>)| {
         let old = before.get(id);
         old.is_none_or(|old| !Rc::ptr_eq(old, body))
     };
-    let updated = after.iter().filter(is_new).map(|(&body, made)| Updated {
+    let all = after.iter().map(|(&id, body)| (id, body));
+    let mut changed: Vec<_> = all.filter(is_new).collect();
+    changed.sort_by_key(|(id, _)| *id);
+    changed
+}
+
+fn updated(before: &Bodies, after: &Bodies) -> Vec<Updated> {
+    let changed = changed(before, after).into_iter();
+    let updated = changed.map(|(body, made)| Updated {
         body,
         mesh: made.mesh.clone(),
         contact: made.contact.clone(),
     });
-    let mut updated: Vec<_> = updated.collect();
-    updated.sort_by_key(|updated| updated.body);
-    updated
+    updated.collect()
 }
 
 fn save(path: PathBuf, file: &[u8]) -> Outcome<KernelResult> {
@@ -569,6 +636,7 @@ mod tests {
     use glam::Vec3;
 
     use super::super::protocol::{Board, Boolean, Fit, RowState};
+    use super::super::steps::Drawn;
     use super::*;
     use crate::mover::Anchor;
     use crate::viewport::axes::Axis;
@@ -1519,7 +1587,7 @@ mod tests {
             }
         }
         let side = |body: BodyId, outwards: f64| {
-            let Body { mesh, contact, .. } = &*modeler.bodies[&body];
+            let Drawn { mesh, contact } = &**modeler.bodies[&body];
             let middle = mesh.balance_point(contact.bounds);
             let there = middle + mesh.frame.direction(Axis::X) * size.x / 2.0 * outwards;
             let marks = landmarks(mesh, middle).into_iter();
@@ -1563,7 +1631,7 @@ mod tests {
                 updated(modeler.execute(KernelCommand::RotateBody { body, rotation }));
             }
             let seen = |modeler: &Modeler| {
-                let Body { mesh, contact, .. } = &*modeler.bodies[&body];
+                let Drawn { mesh, contact } = &**modeler.bodies[&body];
                 let marks = landmarks(mesh, mesh.balance_point(contact.bounds));
                 (marks, position_of(mesh, contact))
             };

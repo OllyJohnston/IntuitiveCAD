@@ -2296,7 +2296,7 @@ impl Session {
                 cut_outline::show(ctx, camera, viewport, gone);
             }
             if let Some(work) = &self.digging {
-                cut_outline::show(ctx, camera, viewport, &work.outline());
+                cut_outline::show_holes(ctx, camera, viewport, &work.outline(camera.eye()));
                 let scale = f64::from(ctx.pixels_per_point());
                 let tip = work.tip(camera.eye());
                 let arrow = tip.and_then(|tip| handles::arrow_from(camera, viewport, tip, scale));

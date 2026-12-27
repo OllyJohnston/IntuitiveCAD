@@ -92,7 +92,7 @@ pub fn live_count(ui: &mut Ui, shown: u32, (fewest, most): (u32, u32)) -> (Respo
     let (number, entered) = number(ui, shown.into(), range, &Count, Edit::Live);
     let entered = entered.filter(|entered| entered.is_new);
     let entered = entered.map(|entered| entered.length.round() as u32);
-    // Typing 15 starts with 1, which can be too few until there is no more to come.
+    // What is typed first can be too few until there is no more to come.
     let entered = if number.lost_focus() {
         entered.map(|count| count.max(fewest))
     } else {

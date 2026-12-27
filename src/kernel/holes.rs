@@ -685,6 +685,78 @@ mod tests {
     }
 
     #[test]
+    fn a_long_row_is_drawn_quickly_while_it_is_tried_and_finely_once_it_is_kept() {
+        let mut modeler = drilled(-5.0, 45.0);
+        let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+        let smaller = HoleEdit::Reshape(Reshape {
+            sizes: vec![(Size::Diameter(Axis::Z), 4.0)],
+            ..Reshape::default()
+        });
+        do_all(&mut modeler, [change(&on, smaller)]);
+        let on = hole(&mut modeler, FIRST, [32.0, 25.0, 9.0], -DVec3::X);
+        let row = change(&on, repeated(9, DVec3::X * 6.0));
+        let KernelResult::Tried(Ok(tried)) =
+            modeler.execute(KernelCommand::Try(row.clone().into()))
+        else {
+            panic!("possible");
+        };
+        do_all(&mut modeler, [row]);
+        let kept = |body| modeler.body(body).expect("there").mesh.indices.len();
+        for (tried, body) in [(&tried.mesh, FIRST), (&tried.others[0].mesh, SECOND)] {
+            assert!(3 * tried.indices.len() < 2 * kept(body), "drawn again");
+        }
+        let sides = |mesh: &Mesh| {
+            let holes = mesh.rounds.iter().filter(|round| round.is_hole).count();
+            assert_eq!(holes, 10);
+            mesh.outline.len() / 2 / (2 * holes)
+        };
+        let [first, second] = [FIRST, SECOND].map(|body| {
+            let body = modeler.body(body).expect("there");
+            sides(&body.mesh)
+        });
+        assert_eq!(first, second);
+        assert!((30..40).contains(&first), "{first}");
+        let others = tried.others.iter().map(|other| &other.mesh);
+        for tried in [&tried.mesh].into_iter().chain(others) {
+            assert!((14..20).contains(&sides(tried)), "{}", sides(tried));
+        }
+    }
+
+    #[test]
+    fn holes_of_any_shape_can_touch_and_overlap_in_a_row() {
+        let slot = cuboid(
+            TOOL,
+            DVec3::new(20.0, 15.0, -5.0),
+            DVec3::new(20.0, 20.0, 50.0),
+        );
+        // How much more there is of a row for each hole that is so far from the one before it.
+        let more_of_slot = |step: f64| 20.0 * step;
+        let more_of_round = |step: f64| {
+            let half = step / 2.0;
+            let shared = 200.0 * (half / 10.0).acos() - step * (100.0 - half * half).sqrt();
+            PI * 100.0 - shared
+        };
+        let round = drill(-5.0, 45.0);
+        for (tool, first, more) in [
+            (slot, 400.0, &more_of_slot as &dyn Fn(f64) -> f64),
+            (round, PI * 100.0, &more_of_round),
+        ] {
+            for step in [20.0, 12.0, 6.0] {
+                let mut modeler = Modeler::default();
+                do_all(&mut modeler, boards().into_iter().chain([tool.clone()]));
+                cut(&mut modeler, None);
+                let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+                do_all(&mut modeler, [change(&on, repeated(3, DVec3::X * step))]);
+                let whole = BOARD.element_product();
+                for body in [FIRST, SECOND] {
+                    let gone = 18.0 * (first + 3.0 * more(step));
+                    assert_close(volume(&modeler, body), whole - gone);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_row_is_refused_if_any_of_it_would_miss() {
         let mut modeler = drilled(-5.0, 45.0);
         let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);

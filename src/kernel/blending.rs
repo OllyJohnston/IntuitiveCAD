@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use cadrum::Error;
@@ -23,11 +22,19 @@ const NEEDED: &str = "Another rounding or bevel starts from this one. Remove tha
 const SLACK: f64 = 0.01;
 
 /// What a body was before any of its edges were rounded or bevelled, and what was done to those.
-#[derive(Clone)]
 pub struct Blends {
-    pub sharp: Rc<Shape>,
+    pub sharp: Box<Shape>,
     /// In the order that they were done.
     pub all: Vec<Blended>,
+}
+
+impl Clone for Blends {
+    fn clone(&self) -> Self {
+        Self {
+            sharp: Box::new(self.sharp.same()),
+            all: self.all.clone(),
+        }
+    }
 }
 
 impl Blends {
@@ -45,7 +52,7 @@ impl Blends {
             blended
         });
         Self {
-            sharp: Rc::new(sharp),
+            sharp: Box::new(sharp),
             all: all.collect(),
         }
     }
@@ -156,7 +163,7 @@ impl Blends {
             all.push(blended);
         }
         if !all.is_empty() {
-            let sharp = Rc::new(sharp);
+            let sharp = Box::new(sharp);
             shape.blended = Some(Self { sharp, all });
         }
         Ok(shape)
@@ -186,7 +193,7 @@ impl Shape {
     pub fn blend(&self, blending: &Blending) -> Outcome<Self> {
         let (shape, blended) = self.with_blend(blending)?;
         let mut blends = self.blended.clone().unwrap_or_else(|| Blends {
-            sharp: Rc::new(self.same()),
+            sharp: Box::new(self.same()),
             all: Vec::new(),
         });
         blends.all.push(blended);

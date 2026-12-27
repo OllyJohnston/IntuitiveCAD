@@ -1,6 +1,7 @@
 //! Exact solids, worked out on a thread of their own so that the view never waits for them.
 //!
-//! Only plain data crosses between the threads: no solid ever leaves the worker.
+//! Only plain data crosses between that and the rest: no solid ever leaves the worker, or the helpers
+//! that it waits for.
 
 mod blending;
 mod cutting;
@@ -16,4 +17,5 @@ mod spares;
 mod steps;
 mod tessellator;
 mod timeline;
+mod together;
 pub mod worker;
