@@ -1,6 +1,6 @@
 //! Triangle meshes in the layout the GPU consumes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
 use std::sync::Arc;
 
@@ -336,6 +336,27 @@ impl Mesh {
             .map(|(_, ends)| ends)
     }
 
+    /// The lines around what can be seen of the body, looking at each point as `sight_to` says. Round
+    /// sides have no edges of their own there.
+    pub fn silhouette(&self, sight_to: impl Fn(DVec3) -> DVec3) -> Vec<[DVec3; 2]> {
+        // Between two triangles that are both in sight there is no such line.
+        let mut lines = HashMap::new();
+        for [a, b, c] in self.triangles() {
+            if (b - a).cross(c - a).dot(sight_to(a)) >= 0.0 {
+                continue;
+            }
+            for ends in [[a, b], [b, c], [c, a]] {
+                // Zero has two signs, which are the same place.
+                let mut key = ends.map(|end| (end + DVec3::ZERO).to_array().map(f64::to_bits));
+                key.sort_unstable();
+                if lines.remove(&key).is_none() {
+                    lines.insert(key, ends);
+                }
+            }
+        }
+        lines.into_values().collect()
+    }
+
     pub fn has(&self, part: Part) -> bool {
         match part {
             Part::Whole => true,
@@ -577,6 +598,22 @@ mod tests {
                 assert_eq!(mesh.pieces().count(), (2 * sides + uprights) as usize);
             }
         }
+    }
+
+    #[test]
+    fn a_round_side_ends_where_it_turns_out_of_sight() {
+        let rod = Mesh::rod([DVec3::ZERO, DVec3::Z * 20.0], 10.0, Vec3::ONE);
+        let upright = |ends: &[DVec3; 2]| (ends[0].z - ends[1].z).abs() > 1.0;
+        assert!(!rod.pieces().any(|(_, ends)| upright(&ends)), "no edge");
+        // From in front and a little above, by a direction that no facet lies along.
+        let sight = DVec3::new(0.01, 1.0, -0.4);
+        let lines = rod.silhouette(|_| sight);
+        let mut sides: Vec<_> = lines.iter().filter(|ends| upright(ends)).collect();
+        sides.sort_by(|a, b| a[0].x.total_cmp(&b[0].x));
+        let [left, right] = &*sides else {
+            panic!("one on each side: {sides:?}");
+        };
+        assert!(left[0].x < -9.5 && right[0].x > 9.5);
     }
 
     #[test]

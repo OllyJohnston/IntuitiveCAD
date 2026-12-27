@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use super::cutting;
+use super::parts::Assemblies;
 use super::protocol::{BodyId, KernelCommand};
 use super::shape::{Outcome, Shape, explain};
 use super::tessellator::{draft_of, mesh_of};
@@ -27,7 +29,7 @@ const NOT_A_TIMBER: &str = "Only an object with square sides all along it can be
 
 impl Body {
     /// Keeps a shape once it has proved that it can be drawn.
-    fn new(shape: Shape) -> Outcome<Rc<Self>> {
+    pub fn new(shape: Shape) -> Outcome<Rc<Self>> {
         let mesh = mesh_of(&shape).map_err(explain)?;
         Self::drawn(shape, mesh)
     }
@@ -43,30 +45,38 @@ impl Body {
     }
 }
 
-/// What an edit makes of its body, which is nothing if it deletes that.
-pub type Made = Result<Option<Rc<Body>>, Trouble>;
+/// Every body that an edit makes, changes or uses up. There is nothing left of the last.
+pub type Made = Result<Vec<(BodyId, Option<Rc<Body>>)>, Trouble>;
 
 /// The bodies that an edit is worked out from, where they are there.
 pub fn inputs(command: &KernelCommand, bodies: &Bodies) -> Vec<Option<Rc<Body>>> {
-    let own = command.body().into_iter();
-    let used = own.chain(command.tools().iter().copied());
-    let used = used.chain(command.copied());
-    used.map(|body| bodies.get(&body).cloned()).collect()
+    let numbers = command.numbers();
+    numbers.map(|body| bodies.get(&body).cloned()).collect()
 }
 
-/// Works out what an edit makes, which depends on nothing but its [`inputs`].
-pub fn work_out(command: &KernelCommand, bodies: &Bodies) -> Made {
-    if let KernelCommand::RenameBody { body, .. } = command {
-        // The very same one, so that nothing after it has to be worked out again.
-        return bodies.get(body).cloned().map(Some).ok_or(Trouble::Resting);
+/// Works out what an edit makes, which depends on nothing but its [`inputs`]. What those were merged
+/// from is only another way to look at them.
+pub fn work_out(command: &KernelCommand, bodies: &Bodies, assemblies: &Assemblies) -> Made {
+    if let KernelCommand::CutWith(cut) = command {
+        return cutting::carry_out(cut, bodies, assemblies);
     }
-    let shape = shape_after(command, bodies)?;
-    let body = shape.map(Body::new).transpose();
-    body.map_err(Trouble::Failed)
+    let Some(body) = command.body() else {
+        return Ok(Vec::new());
+    };
+    let made = if let KernelCommand::RenameBody { body, .. } = command {
+        // The very same one, so that nothing after it has to be worked out again.
+        Some(bodies.get(body).cloned().ok_or(Trouble::Resting)?)
+    } else {
+        let shape = shape_after(command, bodies)?;
+        let made = shape.map(Body::new).transpose();
+        made.map_err(Trouble::Failed)?
+    };
+    let used_up = command.tools().iter().map(|&tool| (tool, None));
+    Ok([(body, made)].into_iter().chain(used_up).collect())
 }
 
 /// Works out what an edit would make, only to be shown until the next one is tried.
-pub fn try_out(command: &KernelCommand, bodies: &Bodies) -> Made {
+pub fn try_out(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Rc<Body>>, Trouble> {
     let shape = shape_after(command, bodies)?;
     let body = shape.map(|shape| {
         let mesh = draft_of(&shape).map_err(explain)?;
@@ -161,6 +171,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             return Ok(None);
         }
         KernelCommand::RenameBody { .. }
+        | KernelCommand::CutWith(_)
         | KernelCommand::NewProject
         | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
@@ -172,6 +183,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         | KernelCommand::ChangePart { .. }
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
+        | KernelCommand::CheckCut(_)
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => unreachable!("no change of shape"),
     };
@@ -189,17 +201,13 @@ fn rotated(body: &Body, rotation: Rotation) -> Outcome<Shape> {
 }
 
 /// Puts what an edit made among the other bodies.
-pub fn apply(command: &KernelCommand, made: Option<Rc<Body>>, bodies: &mut Bodies) {
-    for tool in command.tools() {
-        bodies.remove(tool);
+pub fn apply(made: Vec<(BodyId, Option<Rc<Body>>)>, bodies: &mut Bodies) {
+    for (body, made) in made {
+        match made {
+            Some(made) => bodies.insert(body, made),
+            None => bodies.remove(&body),
+        };
     }
-    let Some(body) = command.body() else {
-        return;
-    };
-    match made {
-        Some(made) => bodies.insert(body, made),
-        None => bodies.remove(&body),
-    };
 }
 
 #[cfg(test)]
@@ -242,8 +250,8 @@ mod tests {
 
     fn carried_out(commands: &[KernelCommand], mut bodies: Bodies) -> Rc<Body> {
         for command in commands {
-            let made = work_out(command, &bodies).unwrap_or_else(|_| panic!("{command:?}"));
-            apply(command, made, &mut bodies);
+            let made = work_out(command, &bodies, &Assemblies::default());
+            apply(made.unwrap_or_else(|_| panic!("{command:?}")), &mut bodies);
         }
         bodies.remove(&BODY).expect("made")
     }
@@ -1098,10 +1106,10 @@ mod tests {
         let refused = |example: &[KernelCommand], change: Change| {
             let mut bodies = Bodies::new();
             for command in example {
-                let made = work_out(command, &bodies).expect("possible");
-                apply(command, made, &mut bodies);
+                let made = work_out(command, &bodies, &Assemblies::default());
+                apply(made.expect("possible"), &mut bodies);
             }
-            match work_out(&change.command(BODY), &bodies) {
+            match work_out(&change.command(BODY), &bodies, &Assemblies::default()) {
                 Err(Trouble::Failed(reason)) => reason,
                 _ => panic!("{change:?} was possible"),
             }
@@ -1269,9 +1277,9 @@ mod tests {
             operation: Boolean::Union,
         };
         let next = block(BodyId(99), 30.0);
-        let next = work_out(&next, &Bodies::new())
+        let next = work_out(&next, &Bodies::new(), &Assemblies::default())
             .ok()
-            .flatten()
+            .and_then(|made| made.into_iter().next()?.1)
             .expect("made");
         let rounded = blended(&[block(BODY, 0.0)], Blend::Round, 1);
         let bodies = Bodies::from([(BODY, rounded), (BodyId(99), next)]);

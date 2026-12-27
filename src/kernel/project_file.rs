@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 10;
+const VERSION: u32 = 11;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -178,7 +178,9 @@ mod tests {
     use crate::cut_list::parts::Whereabouts;
     use crate::cut_list::stock::Pile;
     use crate::grid::Grid;
-    use crate::kernel::protocol::{BodyId, Boolean, KernelCommand};
+    use crate::kernel::protocol::{
+        BoardRef, BodyId, Boolean, CutOut, CutSite, KernelCommand, PartId, StepId,
+    };
     use crate::units::LengthUnit;
     use crate::viewport::axes::Axis;
     use crate::viewport::blends::{Blend, BlendRef, Blending};
@@ -283,6 +285,30 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let site = |body, board| CutSite {
+            body: BodyId(body),
+            board,
+        };
+        let board = BoardRef {
+            id: PartId {
+                merge: StepId(4),
+                body: BodyId(7),
+            },
+            nth: 1,
+        };
+        let cut = |clearance| {
+            KernelCommand::CutWith(CutOut {
+                cutter: BODY,
+                from: vec![site(5, None), site(6, Some(board))],
+                clearance,
+            })
+        };
+        let cuts = [cut(None), cut(Some(0.1 + 0.2))];
+        cuts.into_iter().chain(tenth_edits()).collect()
+    }
+
+    /// Those of the tenth version, in which nothing could cut several others.
+    fn tenth_edits() -> Vec<KernelCommand> {
         let rename = |name: &str| KernelCommand::RenameBody {
             body: BODY,
             name: name.into(),
@@ -512,17 +538,18 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 10] = [
+        let versions: [(&[u8], _); 11] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
             (include_bytes!("testdata/version_4.icad"), fourth_edits()),
             (include_bytes!("testdata/version_5.icad"), fifth_edits()),
-            (include_bytes!("testdata/version_6.icad"), every_edit()),
-            (include_bytes!("testdata/version_7.icad"), every_edit()),
-            (include_bytes!("testdata/version_8.icad"), every_edit()),
-            (include_bytes!("testdata/version_9.icad"), every_edit()),
-            (include_bytes!("testdata/version_10.icad"), every_edit()),
+            (include_bytes!("testdata/version_6.icad"), tenth_edits()),
+            (include_bytes!("testdata/version_7.icad"), tenth_edits()),
+            (include_bytes!("testdata/version_8.icad"), tenth_edits()),
+            (include_bytes!("testdata/version_9.icad"), tenth_edits()),
+            (include_bytes!("testdata/version_10.icad"), tenth_edits()),
+            (include_bytes!("testdata/version_11.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

@@ -19,6 +19,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::bodies::Bodies;
+use crate::carver::{self, Carver};
 use crate::copying;
 use crate::cut_list::pages::Handout;
 use crate::cut_list::parts::{Part as CutPart, Whereabouts};
@@ -28,7 +29,7 @@ use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{
-    Answer, BodyId, KernelCommand, KernelResult, PartId, Past, SpareCommand, Tried,
+    Answer, Bite, BodyId, KernelCommand, KernelResult, Names, PartId, Past, SpareCommand, Tried,
 };
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
@@ -47,8 +48,9 @@ use crate::support::{Support, without_marks};
 use crate::trials::{Trial, Trials};
 use crate::ui;
 use crate::ui::angle_marks::{corners_shown, light_corner};
-use crate::ui::body_menu::{BodyMenu, Choice, Spot, Target};
+use crate::ui::body_menu::{BodyMenu, Choice, Overlap, Spot, Target};
 use crate::ui::compass::{self, ViewStatus};
+use crate::ui::cut_strip::{Cut, Cutting};
 use crate::ui::drag_label::DragLabel;
 use crate::ui::edge_strip::Blends;
 use crate::ui::floor_tags::Space;
@@ -65,8 +67,9 @@ use crate::ui::swatches::Swatches;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
-    cut_list, edge_marks, edge_numbers, floor_tags, history_list, merge_strip, mitre_marks,
-    move_arrows, move_strip, notices, shape_strip, size_handles, stats_readout, toolbar,
+    cut_list, cut_outline, cut_strip, edge_marks, edge_numbers, floor_tags, history_list,
+    merge_strip, mitre_marks, move_arrows, move_strip, notices, shape_strip, size_handles,
+    stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -358,6 +361,7 @@ struct Session {
     trials: Trials,
     support: Support,
     merger: Merger,
+    carver: Carver,
     /// What the kernel last said of the history.
     past: Past,
     menu: BodyMenu,
@@ -453,6 +457,7 @@ impl Session {
             trials: Trials::default(),
             support: Support::default(),
             merger: Merger::default(),
+            carver: Carver::default(),
             past: Past::default(),
             menu: BodyMenu::default(),
             materials: MaterialPanel::default(),
@@ -537,6 +542,11 @@ impl Session {
             }
             self.mover.hear(&result);
             self.merger.hear(&result);
+            match self.carver.hear(&result) {
+                Some(carver::Outcome::Cut(body)) => self.selection.select_body(body),
+                Some(carver::Outcome::Refused(body, reason)) => self.mover.refuse(body, &reason),
+                None => {}
+            }
             let bodies = result.bodies();
             let is_rebuilt = matches!(result, KernelResult::Rebuilt { .. });
             let refused = match &result {
@@ -614,6 +624,7 @@ impl Session {
         self.edging = None;
         self.trials = Trials::default();
         self.merger = Merger::default();
+        self.carver = Carver::default();
         self.menu.close(self.egui.egui_ctx());
         MaterialPanel::close(self.egui.egui_ctx());
         self.enter_sizes = false;
@@ -923,6 +934,7 @@ impl Session {
                 let square = end_handle_under(&squares, cursor, scale)?;
                 Some(Held::EndEdge(square.side, square.place))
             }
+            Edit::Cut => None,
             Edit::Blend => {
                 let dot = dot_of(self.edging.as_ref()?, &self.bodies)?;
                 let at = camera.pixel_of(dot, viewport)?;
@@ -1016,6 +1028,37 @@ impl Session {
         }
     }
 
+    /// Has the kernel find out what the body selected would cut, while that may be of interest, and
+    /// make the cut that was asked for once that is known to be possible.
+    fn follow_cut(&mut self) {
+        let is_wanted = self.is_cutting() || self.menu.is_open(self.egui.egui_ctx());
+        let cutter = self.selection.get().filter(|_| is_wanted);
+        if let Some(check) = self.carver.follow(cutter.map(|cutter| cutter.body)) {
+            self.kernel.send(check);
+        }
+        if let Some(cut) = self.carver.cut() {
+            self.selection.end_edit();
+            self.kernel.send(cut);
+            self.window.request_redraw();
+        }
+    }
+
+    fn is_cutting(&self) -> bool {
+        self.edited().is_some_and(|edited| edited.edit == Edit::Cut)
+    }
+
+    /// What there is to cut under the pointer, whether it is left out or not. The body that does the
+    /// cutting is never in the way.
+    fn bite_under(&self, cursor: DVec2) -> Option<&Bite> {
+        let cutter = self.edited()?.index;
+        let ray = self.navigator.camera().ray(cursor, self.viewport());
+        let others = self.bodies.meshes().iter().enumerate();
+        let others = others.filter(|(index, _)| *index != cutter);
+        let hits = others.filter_map(|(index, mesh)| Some((index, mesh.nearest_to(ray)?)));
+        let (index, distance) = hits.min_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        self.carver.under(self.bodies.id(index)?, ray, distance)
+    }
+
     /// Has the kernel work out what is to be shown now, if only that can.
     fn follow_trials(&mut self) {
         let wanted = self.wanted_trial();
@@ -1080,10 +1123,14 @@ impl Session {
         self.kernel.send(trial.command());
     }
 
-    /// Keeps whatever is being tried out on a body, and is done with it.
+    /// Keeps whatever is being tried out on a body, and is done with it. A cut is only made when that is
+    /// asked for.
     fn keep_edit(&mut self) {
         self.keep_mitre();
         self.keep_blend();
+        if self.is_cutting() {
+            self.selection.end_edit();
+        }
     }
 
     /// Keeps the mitre that is shown, if there is one that is possible, and is done with it.
@@ -1350,7 +1397,24 @@ impl Session {
                 }
             }
             let edited = Edited::find(&self.selection, &self.tools, &self.bodies);
-            if let Some(Edited { body, index, edit }) = edited {
+            let is_cutting = edited.is_some_and(|edited| edited.edit == Edit::Cut);
+            if let Some(Edited { body, .. }) = edited.filter(|_| is_cutting) {
+                let shown = cutting_with(&self.carver, body, &self.past.names);
+                let (space, entered) = cut_strip::show(ctx, bar, &shown, unit);
+                strip = space;
+                if let Some(keeps) = entered.keeps {
+                    self.carver.set_keeps(keeps);
+                }
+                if let Some(clearance) = entered.clearance {
+                    self.carver.set_clearance(clearance);
+                }
+                if entered.is_done {
+                    self.carver.ask();
+                }
+                if entered.is_cancelled {
+                    self.selection.end_edit();
+                }
+            } else if let Some(Edited { body, index, edit }) = edited {
                 let sizes = sizes_of(&self.bodies, index);
                 let carried = self.mover.carried();
                 let change = carried.and_then(|carried| carried.change);
@@ -1482,7 +1546,15 @@ impl Session {
                 (None, None) => self.selection.get().map(|_| Target::Part),
             };
             if let Some(target) = target {
-                chosen = chosen.or(self.menu.show(ctx, target, unit));
+                let cutter = self.selection.get().map(|selected| selected.body);
+                let overlapped = cutter.map(|_| overlapped_by(&self.carver, &self.past.names));
+                let overlap = match overlapped.as_deref() {
+                    _ if self.carver.is_unsure() => Overlap::Unsure,
+                    None | Some([]) if self.carver.refused().is_some() => Overlap::Unknown,
+                    None | Some([]) => Overlap::Nothing,
+                    Some(names) => Overlap::With(names),
+                };
+                chosen = chosen.or(self.menu.show(ctx, target, overlap, unit));
             }
             match &material_subject {
                 Some(subject) => {
@@ -1521,7 +1593,7 @@ impl Session {
             if let Some(preview) = &self.preview {
                 let found = joins_of((&preview.mesh, &preview.contact), None, &self.bodies);
                 joins = found.flat_map(|(_, joins)| joins).collect();
-            } else if let Some(Edited { index, .. }) = edited {
+            } else if let Some(Edited { index, .. }) = edited.filter(|_| !is_cutting) {
                 let found = joins_of(self.bodies.shown(index), Some(index), &self.bodies);
                 let found: Vec<_> = found.collect();
                 let moving = self.mover.carried().filter(|_| is_carrying);
@@ -1622,7 +1694,9 @@ impl Session {
             // Those along an edge would cover that and what is becoming of it.
             let is_blending = edited.is_some_and(|edited| edited.edit == Edit::Blend);
             let is_about_edge = is_blending || self.menu.edge(ctx).is_some();
-            let shows_sizes = self.tools.show_sizes && !is_turning && !is_about_edge;
+            // Those of the cutter would cover the lines that show what goes.
+            let is_in_the_way = is_turning || is_about_edge || is_cutting;
+            let shows_sizes = self.tools.show_sizes && !is_in_the_way;
             let sized = focus.filter(|_| shows_sizes);
             let seen = Seen { camera, viewport };
             let carried = self.mover.carried().filter(|_| is_carrying).copied();
@@ -1722,7 +1796,7 @@ impl Session {
                 &sizes.taken,
             );
             let mut taken = [sizes.taken.as_slice(), &space.taken].concat();
-            if let Some(Edited { index, edit, .. }) = edited {
+            if let Some(Edited { index, edit, .. }) = edited.filter(|_| !is_cutting) {
                 let is_dragging_pivot = is_carrying && self.pivot.is_held();
                 let bodies = &self.bodies;
                 if edit == Edit::Rotate {
@@ -1783,6 +1857,10 @@ impl Session {
                 } else if hovered.is_some() || is_on_sliding {
                     ctx.set_cursor_icon(egui::CursorIcon::Grab);
                 }
+            }
+            if is_cutting {
+                let gone = self.carver.wanted().flat_map(|bite| &bite.outline);
+                cut_outline::show(ctx, camera, viewport, gone);
             }
             // One that is pointed at says how high it is, even where that is nothing to warn of.
             let pointed_at = [pointed_out, listed].into_iter().flatten();
@@ -1865,6 +1943,7 @@ impl Session {
             self.grant(wish);
         }
         self.follow_trials();
+        self.follow_cut();
         self.update_title();
         // Judged on the plane in use now, as choosing another must not move the view.
         self.navigator.follow_workspace(
@@ -1942,6 +2021,11 @@ impl Session {
             &Scene {
                 bodies: self.bodies.uploads(),
                 selected: &selected,
+                // Its faces would cover the lines that show what goes.
+                only_edges: self
+                    .edited()
+                    .filter(|_| self.is_cutting())
+                    .map(|it| it.index),
                 preview: self.preview.as_ref().map(|preview| &preview.upload),
                 guides: &guides,
             },
@@ -1983,6 +2067,14 @@ impl Session {
                     let body = edging.body;
                     restore(&mut self.bodies, &self.mover, &self.gpu.device, body);
                 }
+            }
+            return;
+        }
+        if self.is_cutting() {
+            // A near miss must not end it.
+            let site = self.bite_under(click.cursor).map(|bite| bite.site);
+            if let Some(site) = site {
+                self.carver.toggle(site);
             }
             return;
         }
@@ -2249,6 +2341,11 @@ impl Session {
             (Choice::MoveBy(corner), Some(body)) => self.start_move(body, Some(corner)),
             (Choice::Rotate, Some(body)) => self.start_rotate(body, None),
             (Choice::RotateAbout(corner), Some(body)) => self.start_rotate(body, Some(corner)),
+            (Choice::Cut, Some(body)) => {
+                MaterialPanel::close(self.egui.egui_ctx());
+                self.selection.start_edit(body, Edit::Cut);
+                self.tools.select = true;
+            }
             (Choice::Mitre(face), Some(body)) => self.start_mitre(body, face),
             (Choice::BlendEdge(blend, _), Some(body)) => {
                 self.start_blend(body, blend, edge.into_iter().collect());
@@ -2626,6 +2723,18 @@ impl Session {
             guides.light(camera, viewport, lit);
             return;
         }
+        if self.is_cutting() {
+            let gone = self.carver.wanted().flat_map(|bite| &bite.outline);
+            guides.mark_cut(camera, viewport, gone.copied());
+            let under = cursor.and_then(|cursor| self.bite_under(cursor));
+            let under = under.map_or(&[][..], |bite| &bite.meshes);
+            let cutter = self.edited().map(|edited| &meshes[edited.index]);
+            let around = cutter.map(|mesh| mesh.silhouette(|point| camera.sight_to(point)));
+            let lit = under.iter().chain(cutter);
+            let lit = lit.flat_map(|mesh| mesh.pieces_of(Part::Whole));
+            guides.light(camera, viewport, lit.chain(around.into_iter().flatten()));
+            return;
+        }
         let pointed_at = cursor.map(|cursor| self.aim(cursor, viewport));
         let pointed_at = pointed_at.and_then(|aim| {
             if self.tools.is_selecting() {
@@ -2810,17 +2919,23 @@ fn follow_with(
     });
 }
 
-/// What a body has to be cut in, which for a merged one is each part of it.
+/// What a body has to be cut in, which for a merged one is each part of it. One that something was cut
+/// out of comes from a piece as large as it was before.
 fn cut_parts_of(bodies: &Bodies<GpuMesh>, past: &Past, body: BodyId) -> Vec<CutPart> {
     let merged = past.merged.get(&body);
     if let Some(merged) = merged.filter(|merged| !merged.is_resized) {
+        let is_one = merged.boards.len() == 1;
         let boards = merged.boards.iter().enumerate();
         let boards = boards.map(|(index, board)| CutPart {
             at: Whereabouts {
                 body,
-                board: Some(index),
+                board: (!is_one).then_some(index),
             },
-            name: object_list::title_of(&past.names, board.body, board.given.as_ref()),
+            name: if is_one {
+                object_list::title_of(&past.names, body, past.names.given.get(&body))
+            } else {
+                object_list::title_of(&past.names, board.body, board.given.as_ref())
+            },
             size: board.size,
             round_about: board.round_about,
             made_of: board.made_of,
@@ -2839,6 +2954,52 @@ fn cut_parts_of(bodies: &Bodies<GpuMesh>, past: &Past, body: BodyId) -> Vec<CutP
         round_about: round_about(mesh, contact, &own),
         made_of: Coat::on(mesh, &own).map(|coat| (coat.material, coat.along)),
     }]
+}
+
+/// What the strip says of a cut with a body.
+fn cutting_with(carver: &Carver, cutter: BodyId, names: &Names) -> Cutting {
+    let title = |body| object_list::title_of(names, body, names.given.get(&body));
+    let cuts = carver.wanted().map(|bite| {
+        let (body, given) = &bite.named;
+        let name = object_list::title_of(names, *body, given.as_ref());
+        Cut {
+            // There is no telling its boards apart any more.
+            name: if bite.is_all_of_it {
+                format!("all of {name}")
+            } else {
+                name
+            },
+            pieces: bite.pieces.clone(),
+            is_through: bite.is_through,
+        }
+    });
+    let refused = carver.refused().map(|(body, reason)| match body {
+        Some(body) => format!("{} cannot be cut. {reason}", title(body)),
+        None => reason.to_owned(),
+    });
+    Cutting {
+        cutter: title(cutter),
+        cuts: cuts.collect(),
+        none: if carver.is_unsure() || carver.refused().is_some() {
+            ""
+        } else if carver.bites().is_empty() {
+            "Overlaps nothing"
+        } else {
+            "Click an object to cut"
+        },
+        refused,
+        keeps: carver.keeps(),
+        clearance: carver.clearance().unwrap_or_default(),
+        can_cut: carver.may_cut(),
+    }
+}
+
+/// What each of the bodies that there is something to cut out of is called.
+fn overlapped_by(carver: &Carver, names: &Names) -> Vec<String> {
+    let mut bodies: Vec<_> = carver.bites().iter().map(|bite| bite.site.body).collect();
+    bodies.dedup();
+    let title = |body| object_list::title_of(names, body, names.given.get(&body));
+    bodies.into_iter().map(title).collect()
 }
 
 /// Where any of these bodies meet each other.
@@ -2936,7 +3097,7 @@ fn arrows_shown(
             sizes.bounds,
             ctx.pixels_per_point().into(),
         ),
-        Edit::Size | Edit::Rotate | Edit::Mitre | Edit::Blend => Vec::new(),
+        Edit::Size | Edit::Rotate | Edit::Mitre | Edit::Blend | Edit::Cut => Vec::new(),
     }
 }
 

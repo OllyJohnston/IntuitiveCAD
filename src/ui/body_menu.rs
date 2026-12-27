@@ -5,6 +5,7 @@ use egui::{
 };
 
 use super::length_box::pad_rows;
+use super::listed;
 use super::merge_strip;
 use glam::DVec3;
 
@@ -16,6 +17,7 @@ use crate::viewport::floor_contact::Standing;
 use crate::viewport::landmarks::Landmark;
 
 const WIDTH: f32 = 170.0;
+const CUT: &str = "Cut with this object";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
@@ -30,6 +32,8 @@ pub enum Choice {
     ChangeSize,
     Move,
     Rotate,
+    /// Take the room that it has out of others.
+    Cut,
     /// Slope the end of a timber that was right-clicked.
     Mitre(u32),
     /// Do that to the edge that was right-clicked, by its number, or else to those chosen next.
@@ -60,6 +64,18 @@ pub enum Target<'a> {
     Whole(Standing),
     /// So many bodies together.
     Several(usize, &'a Verdict),
+}
+
+/// What a body could cut out of others.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Overlap<'a> {
+    /// The kernel is still working on it.
+    Unsure,
+    Nothing,
+    /// What it could not be worked out for.
+    Unknown,
+    /// What all of them that it overlaps are called.
+    With(&'a [String]),
 }
 
 #[derive(Debug, Default)]
@@ -107,14 +123,18 @@ impl BodyMenu {
     }
 
     pub fn close(&self, ctx: &egui::Context) {
-        if Popup::is_id_open(ctx, Self::id()) {
+        if self.is_open(ctx) {
             Popup::close_id(ctx, Self::id());
         }
     }
 
+    pub fn is_open(&self, ctx: &egui::Context) -> bool {
+        Popup::is_id_open(ctx, Self::id())
+    }
+
     /// The edge that it is open for, if it can be rounded or bevelled.
     pub fn edge(&self, ctx: &egui::Context) -> Option<u32> {
-        self.on.edge.filter(|_| Popup::is_id_open(ctx, Self::id()))
+        self.on.edge.filter(|_| self.is_open(ctx))
     }
 
     /// Where it was last opened.
@@ -127,6 +147,7 @@ impl BodyMenu {
         &self,
         ctx: &egui::Context,
         target: Target<'_>,
+        overlap: Overlap<'_>,
         unit: LengthUnit,
     ) -> Option<Choice> {
         let shown = Popup::new(Self::id(), ctx.clone(), self.at, LayerId::background())
@@ -134,12 +155,18 @@ impl BodyMenu {
             .open_memory(None)
             .close_behavior(PopupCloseBehavior::CloseOnClick)
             .width(WIDTH)
-            .show(|ui| rows(ui, target, self.on, unit));
+            .show(|ui| rows(ui, target, overlap, self.on, unit));
         shown.and_then(|shown| shown.inner)
     }
 }
 
-fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<Choice> {
+fn rows(
+    ui: &mut Ui,
+    target: Target<'_>,
+    overlap: Overlap<'_>,
+    on: Spot,
+    unit: LengthUnit,
+) -> Option<Choice> {
     let Spot {
         face,
         is_end,
@@ -218,6 +245,7 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
                 _ => String::new(),
             };
             row(merge, &format!("Merge {count} objects"), &reason);
+            row(None, CUT, "One object at a time");
             row(Some(Choice::Material), "Material", material);
             row(None, "Rename", "One object at a time");
             row(Some(Choice::ClearSelection), "Clear selection", "Esc");
@@ -227,6 +255,19 @@ fn rows(ui: &mut Ui, target: Target<'_>, on: Spot, unit: LengthUnit) -> Option<C
     row(Some(Choice::Move), "Move", "");
     row(Some(Choice::Rotate), "Rotate", "");
     row(Some(Choice::ChangeSize), "Change size", "");
+    let (cut, aside) = match overlap {
+        Overlap::Unsure => (None, String::new()),
+        Overlap::Nothing => (None, "Overlaps nothing".to_owned()),
+        Overlap::Unknown => (None, "Not possible".to_owned()),
+        Overlap::With(names) => {
+            let aside = match names {
+                [first, more @ ..] if more.len() > 1 => format!("{first} and {} more", more.len()),
+                names => listed(names),
+            };
+            (Some(Choice::Cut), aside)
+        }
+    };
+    row(cut, CUT, &aside);
     if let Some(face) = face.filter(|_| is_end) {
         row(Some(Choice::Mitre(face)), "Mitre end", "");
     }
@@ -271,6 +312,7 @@ mod tests {
         screen: Screen,
         menu: BodyMenu,
         target: Target<'static>,
+        overlapped: Option<Vec<String>>,
         chosen: Vec<Choice>,
     }
 
@@ -280,6 +322,7 @@ mod tests {
                 screen: Screen::new(vec2(640.0, 600.0)),
                 menu: BodyMenu::default(),
                 target: Target::Part,
+                overlapped: Some(Vec::new()),
                 chosen: Vec::new(),
             };
             rig.settle();
@@ -290,7 +333,13 @@ mod tests {
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
-                self.chosen.extend(self.menu.show(ctx, self.target, UNIT));
+                let overlap = match self.overlapped.as_deref() {
+                    None => Overlap::Unsure,
+                    Some([]) => Overlap::Nothing,
+                    Some(names) => Overlap::With(names),
+                };
+                let chosen = self.menu.show(ctx, self.target, overlap, UNIT);
+                self.chosen.extend(chosen);
             });
         }
 
@@ -400,6 +449,33 @@ mod tests {
             rig.with(|screen, ui| screen.click("Merge 12 objects", 0, ui));
             assert_eq!(rig.chosen, []);
         }
+    }
+
+    #[test]
+    fn the_menu_says_what_a_body_would_cut_or_why_it_cannot() {
+        const APART: Verdict = Verdict::Fits(Fit::Apart(5.0));
+        let names = |count: u32| (1..=count).map(|number| format!("Box {number}")).collect();
+        for (overlapped, aside, is_possible) in [
+            (Some(names(1)), "Box 1", true),
+            (Some(names(2)), "Box 1 and Box 2", true),
+            (Some(names(3)), "Box 1 and 2 more", true),
+            (Some(names(0)), "Overlaps nothing", false),
+            (None, "Cut with this object", false),
+        ] {
+            for target in [Target::Part, Target::Whole(Standing::Touching)] {
+                let mut rig = Rig::opened_at(AT);
+                (rig.target, rig.overlapped) = (target, overlapped.clone());
+                rig.settle();
+                assert!(rig.screen.shows(aside), "{:?}", rig.screen.words);
+                rig.with(|screen, ui| screen.click(CUT, 0, ui));
+                assert_eq!(rig.chosen.len(), usize::from(is_possible), "{aside}");
+            }
+        }
+        let mut rig = Rig::opened_at(AT);
+        rig.target = Target::Several(2, &APART);
+        rig.settle();
+        rig.with(|screen, ui| screen.click(CUT, 0, ui));
+        assert_eq!(rig.chosen, []);
     }
 
     #[test]

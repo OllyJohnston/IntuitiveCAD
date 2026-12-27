@@ -78,6 +78,7 @@ fn picture(
     let scene_shown = Scene {
         bodies: &[board],
         selected: &[],
+        only_edges: None,
         preview: None,
         guides: &Guides::default(),
     };

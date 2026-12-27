@@ -46,6 +46,7 @@ pub const MARKER_COLOR: [u8; 3] = [255, 210, 63];
 /// Whatever is selected or about to be, as an sRGB colour that `scene.wgsl` has too.
 const ACCENT_COLOR: [u8; 3] = [255, 140, 26];
 const LIT_HALF_WIDTH: f32 = 1.6;
+const CUT_HALF_WIDTH: f32 = 1.2;
 const CONTACT_HALF_WIDTH: f32 = 2.0;
 const GAP_HALF_WIDTH: f32 = 1.0;
 
@@ -162,10 +163,30 @@ impl Guides {
         viewport: DVec2,
         lines: impl Iterator<Item = [DVec3; 2]>,
     ) {
+        self.add_beneath(camera, viewport, lines, (ACCENT_COLOR, LIT_HALF_WIDTH));
+    }
+
+    /// Draws what is about to be cut away, beneath the guides that are there already.
+    pub fn mark_cut(
+        &mut self,
+        camera: &Camera,
+        viewport: DVec2,
+        lines: impl Iterator<Item = [DVec3; 2]>,
+    ) {
+        self.add_beneath(camera, viewport, lines, (OVERHANG_COLOR, CUT_HALF_WIDTH));
+    }
+
+    fn add_beneath(
+        &mut self,
+        camera: &Camera,
+        viewport: DVec2,
+        lines: impl Iterator<Item = [DVec3; 2]>,
+        (color, half_width): ([u8; 3], f32),
+    ) {
         let pen = Pen::new(camera, viewport);
-        let color = linear(ACCENT_COLOR);
-        let lit = lines.filter_map(|ends| pen.line(ends, color, [1.0; 2], LIT_HALF_WIDTH));
-        self.lines.splice(0..0, lit);
+        let color = linear(color);
+        let added = lines.filter_map(|ends| pen.line(ends, color, [1.0; 2], half_width));
+        self.lines.splice(0..0, added);
     }
 }
 

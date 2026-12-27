@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use cadrum::{Solid, Tessellation};
 
-use super::parts::{self, Edit};
+use super::cutting;
+use super::parts::{Assemblies, Edit};
 use super::project_file;
 use super::protocol::{
     BodyId, Found, KernelCommand, KernelResult, Merged, PartId, Past, SpareCommand, SpareNews,
@@ -55,7 +56,17 @@ pub struct Modeler {
     /// Spares working out again whatever a change to the history makes no difference to.
     done: HashMap<StepId, Done>,
     spares: Spares,
+    assemblies: Assemblies,
     merged: Arc<HashMap<BodyId, Merged>>,
+}
+
+/// What a history comes to.
+#[derive(Default)]
+struct Built {
+    bodies: Bodies,
+    assemblies: Assemblies,
+    /// The edits that are not possible.
+    troubles: HashMap<StepId, Trouble>,
 }
 
 impl Modeler {
@@ -86,18 +97,6 @@ impl Modeler {
         }
     }
 
-    /// Works out anew which bodies were merged, and from what.
-    fn find_merged(&mut self) {
-        let edits = self.timeline.in_effect().filter_map(|step| {
-            Some(Edit {
-                step: step.id,
-                command: &step.command,
-                from: &self.done.get(&step.id)?.from,
-            })
-        });
-        self.merged = Arc::new(parts::merged(edits));
-    }
-
     fn try_execute(&mut self, command: KernelCommand) -> Outcome<KernelResult> {
         match command {
             KernelCommand::ExportStep { bodies, path } => {
@@ -117,6 +116,10 @@ impl Modeler {
             KernelCommand::CheckFit { bodies } => {
                 let fit = Shape::fit(&self.shapes(&bodies)?)?;
                 Ok(KernelResult::FitChecked { bodies, fit })
+            }
+            KernelCommand::CheckCut(plan) => {
+                let checked = cutting::check(plan, &self.bodies, &self.assemblies)?;
+                Ok(KernelResult::CutChecked(checked.into()))
             }
             KernelCommand::NewProject => {
                 Ok(self.replace(None, true, Setup::default(), Timeline::default()))
@@ -203,27 +206,34 @@ impl Modeler {
             return Err("A body cannot be combined with itself.".into());
         }
         let from = inputs(&edit, &self.bodies);
-        let made = work_out(&edit, &self.bodies).map_err(in_words)?;
-        apply(&edit, made.clone(), &mut self.bodies);
+        let made = work_out(&edit, &self.bodies, &self.assemblies).map_err(in_words)?;
+        let before = matches!(edit, KernelCommand::CutWith(_)).then(|| self.bodies.clone());
+        apply(made.clone(), &mut self.bodies);
         let is_renamed = matches!(edit, KernelCommand::RenameBody { .. });
-        let step = self.timeline.add(edit);
-        let result = match &made {
+        let step = self.timeline.add(edit.clone());
+        let result = match (before, self.bodies.get(&body)) {
+            (Some(before), _) => changes(&before, &self.bodies),
             // There is nothing new to draw.
-            Some(_) if is_renamed => KernelResult::Rebuilt {
+            _ if is_renamed => KernelResult::Rebuilt {
                 updated: Vec::new(),
                 removed: Vec::new(),
             },
-            Some(made) => KernelResult::MeshUpdate {
+            (None, Some(made)) => KernelResult::MeshUpdate {
                 body,
                 mesh: made.mesh.clone().into(),
                 contact: made.contact.clone(),
                 consumed,
             },
-            None => KernelResult::BodyDeleted { body },
+            (None, None) => KernelResult::BodyDeleted { body },
         };
+        self.assemblies.follow(&Edit {
+            step,
+            command: &edit,
+            from: &from,
+        });
+        self.merged = Arc::new(self.assemblies.described());
         let made = Ok(made);
         self.done.insert(step, Done { from, made });
-        self.find_merged();
         Ok(result)
     }
 
@@ -233,20 +243,20 @@ impl Modeler {
         let mut timeline = self.timeline.clone();
         change(&mut timeline);
         self.done.retain(|&step, _| timeline.has(step));
-        let (bodies, troubles) = self.carry_out(&timeline);
-        self.take_up(timeline, bodies, troubles)
+        let built = self.carry_out(&timeline);
+        self.take_up(timeline, built)
     }
 
     /// Makes an edit of a part of a merged body, unless that would leave any edit no longer possible.
     fn change_part(&mut self, whole: BodyId, part: PartId, edit: KernelCommand) -> KernelResult {
         let mut timeline = self.timeline.clone();
         let step = timeline.insert(edit, Some(part.merge));
-        let (bodies, troubles) = self.carry_out(&timeline);
+        let built = self.carry_out(&timeline);
         let is_in_effect = |step: &StepId| self.timeline.in_effect().any(|own| own.id == *step);
         let is_new = |id: &StepId| *id == step || is_in_effect(id);
         let trouble = {
             let mut steps = timeline.wanted().map(|step| step.id).filter(is_new);
-            steps.find_map(|step| troubles.get(&step).cloned())
+            steps.find_map(|step| built.troubles.get(&step).cloned())
         };
         if let Some(trouble) = trouble {
             // The next one to be tried has the same number.
@@ -257,34 +267,36 @@ impl Modeler {
                 reason,
             };
         }
-        self.take_up(timeline, bodies, troubles)
+        self.take_up(timeline, built)
     }
 
     /// Works out what all the edits come to, and which of them are not possible.
-    fn carry_out(&mut self, timeline: &Timeline) -> (Bodies, HashMap<StepId, Trouble>) {
-        let mut bodies = Bodies::new();
-        let mut troubles = HashMap::new();
+    fn carry_out(&mut self, timeline: &Timeline) -> Built {
+        let mut built = Built::default();
         for step in timeline.wanted() {
-            match self.recall(step, &bodies) {
-                Ok(made) => apply(&step.command, made, &mut bodies),
+            match self.recall(step, &built) {
+                Ok(made) => {
+                    apply(made, &mut built.bodies);
+                    built.assemblies.follow(&Edit {
+                        step: step.id,
+                        command: &step.command,
+                        from: &self.done[&step.id].from,
+                    });
+                }
                 Err(trouble) => {
-                    troubles.insert(step.id, trouble);
+                    built.troubles.insert(step.id, trouble);
                 }
             }
         }
-        (bodies, troubles)
+        built
     }
 
-    fn take_up(
-        &mut self,
-        mut timeline: Timeline,
-        bodies: Bodies,
-        troubles: HashMap<StepId, Trouble>,
-    ) -> KernelResult {
-        timeline.note(troubles);
+    fn take_up(&mut self, mut timeline: Timeline, built: Built) -> KernelResult {
+        timeline.note(built.troubles);
         self.timeline = timeline;
-        self.find_merged();
-        let before = mem::replace(&mut self.bodies, bodies);
+        self.merged = Arc::new(built.assemblies.described());
+        self.assemblies = built.assemblies;
+        let before = mem::replace(&mut self.bodies, built.bodies);
         changes(&before, &self.bodies)
     }
 
@@ -316,18 +328,23 @@ impl Modeler {
     }
 
     /// What a step makes of these bodies, which is often what it made of them before.
-    fn recall(&mut self, step: &Step, bodies: &Bodies) -> Made {
-        let from = inputs(&step.command, bodies);
+    fn recall(&mut self, step: &Step, so_far: &Built) -> Made {
+        let from = inputs(&step.command, &so_far.bodies);
         if let Some(done) = self.done.get(&step.id).filter(|done| done.is_from(&from)) {
             return done.made.clone();
         }
-        let made = work_out(&step.command, bodies);
+        let made = work_out(&step.command, &so_far.bodies, &so_far.assemblies);
         let done = Done {
             from,
             made: made.clone(),
         };
         self.done.insert(step.id, done);
         made
+    }
+
+    #[cfg(test)]
+    pub fn body(&self, body: BodyId) -> Option<&Rc<Body>> {
+        self.bodies.get(&body)
     }
 
     fn solids(&self, bodies: &[BodyId]) -> Outcome<Vec<&Solid>> {

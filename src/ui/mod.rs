@@ -5,6 +5,8 @@ pub mod body_menu;
 pub mod compass;
 pub mod cut_list;
 mod cut_marks;
+pub mod cut_outline;
+pub mod cut_strip;
 pub mod drag_label;
 pub mod edge_marks;
 pub mod edge_numbers;
@@ -155,6 +157,34 @@ fn went_down(ctx: &egui::Context, wanted: Key, are_right: fn(&Modifiers) -> bool
 /// Takes a press of Escape, so that it does only one thing.
 pub fn take_escape(ctx: &egui::Context) -> bool {
     ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+}
+
+/// A box to tick that is as blue as a button that is chosen while it is ticked.
+fn blue_tick(ui: &mut egui::Ui, is_ticked: &mut bool, words: &str) -> egui::Response {
+    let tick = |ui: &mut egui::Ui| {
+        if *is_ticked {
+            let visuals = ui.visuals_mut();
+            let blue = visuals.selection.bg_fill;
+            let widgets = &mut visuals.widgets;
+            for look in [
+                &mut widgets.inactive,
+                &mut widgets.hovered,
+                &mut widgets.active,
+            ] {
+                look.bg_fill = blue;
+            }
+        }
+        ui.checkbox(is_ticked, words)
+    };
+    ui.scope(tick).inner
+}
+
+/// Several things one after another, the way that they would be said.
+fn listed(names: &[String]) -> String {
+    match names {
+        [names @ .., last] if !names.is_empty() => format!("{} and {last}", names.join(", ")),
+        _ => names.concat(),
+    }
 }
 
 #[cfg(test)]

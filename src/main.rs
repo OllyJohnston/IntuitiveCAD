@@ -4,6 +4,7 @@
 
 mod app;
 mod bodies;
+mod carver;
 mod copying;
 mod cut_list;
 mod edging;

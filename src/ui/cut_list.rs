@@ -11,7 +11,7 @@ use std::sync::Arc;
 use super::icons::{Accent, Icon};
 use super::length_box;
 use super::move_strip::type_in_next;
-use super::{BACKDROP, MARGIN, PANEL_GAP};
+use super::{BACKDROP, MARGIN, PANEL_GAP, blue_tick};
 use crate::cut_list::hatching::hatches;
 use crate::cut_list::kind::{Across, Kind};
 use crate::cut_list::layout::{Place, Reason, Size};
@@ -1086,26 +1086,6 @@ fn blue_button(ui: &mut Ui, sign: &str, purpose: &str, is_enabled: bool) -> Resp
     let button = ui.add_enabled(is_enabled, button).on_hover_text(purpose);
     button.widget_info(|| WidgetInfo::labeled(Role::Button, is_enabled, purpose));
     button
-}
-
-/// A box to tick that is in that blue as well while it is.
-fn blue_tick(ui: &mut Ui, is_ticked: &mut bool, words: &str) -> Response {
-    let tick = |ui: &mut Ui| {
-        if *is_ticked {
-            let visuals = ui.visuals_mut();
-            let blue = visuals.selection.bg_fill;
-            let widgets = &mut visuals.widgets;
-            for look in [
-                &mut widgets.inactive,
-                &mut widgets.hovered,
-                &mut widgets.active,
-            ] {
-                look.bg_fill = blue;
-            }
-        }
-        ui.checkbox(is_ticked, words)
-    };
-    ui.scope(tick).inner
 }
 
 fn side_box(ui: &mut Ui, side: &mut f64, (name, purpose): (&str, &str), unit: LengthUnit) {

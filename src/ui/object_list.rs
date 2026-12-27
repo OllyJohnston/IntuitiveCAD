@@ -665,7 +665,7 @@ fn size_boxes(
 
 /// All the sizes on one line, from the longest to the shortest whichever way the object stands. What is
 /// round starts with how far across it is.
-fn describe(sizes: [Option<Listed>; 3], unit: LengthUnit) -> String {
+pub(super) fn describe(sizes: [Option<Listed>; 3], unit: LengthUnit) -> String {
     let mut sizes: Vec<_> = sizes.into_iter().flatten().collect();
     sizes.sort_by(|a, b| {
         let is_across = |own: &Listed| matches!(own.size, Size::Diameter(_));

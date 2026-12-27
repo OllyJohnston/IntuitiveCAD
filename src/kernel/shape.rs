@@ -5,7 +5,7 @@ use std::ops::{Range, RangeInclusive};
 use std::{mem, slice};
 
 use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind};
-use glam::{DMat3, DVec3, Vec3};
+use glam::{DMat3, DQuat, DVec3, Vec3};
 
 use super::blending::Blends;
 use super::distance::smallest_gap;
@@ -21,10 +21,16 @@ use crate::viewport::timber::{Reseat, TOO_SHORT, Timber};
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
 const LENGTHS: RangeInclusive<f64> = 1e-3..=1e7;
 
+/// Bodies that overlap by less than this many millimetres only touch.
+const THINNEST: f64 = 1e-4;
+
 /// Lengths closer together than this many millimetres are the same.
 const PRECISION: f64 = 1e-6;
 
 const NOT_TOUCHING: &str = "The objects do not touch face to face.";
+const ALL_GONE: &str = "Nothing would be left of it.";
+const CUT_IN_TWO: &str = "It would fall into separate pieces.";
+const NO_CLEARANCE: &str = "There is no making room all round an object of this shape.";
 const IN_THE_WAY: &str = "Another part of the object is in the way.";
 
 /// Why an operation could not be done, in words for the user.
@@ -421,13 +427,95 @@ impl Shape {
         } else {
             &[]
         };
-        let combined = self.becomes_with(added, combined?);
-        if !combined.is_of_a_piece() {
+        self.becomes_with(added, combined?).tidied()
+    }
+
+    /// Merges the faces that carry on into one another, if the body looks the same all over.
+    fn tidied(self) -> Outcome<Self> {
+        if !self.is_of_a_piece() {
             // Parts that look different would take on the looks of whatever they carry on into.
-            return Ok(combined);
+            return Ok(self);
         }
-        let finish = combined.finish();
-        combined.made_of(finish)?.seamless()
+        let finish = self.finish();
+        self.made_of(finish)?.seamless()
+    }
+
+    /// The body without any of these pieces, which leave their looks behind on the faces that they
+    /// were cut out along.
+    pub fn without(&self, pieces: &[Self]) -> Outcome<Self> {
+        let body = cadrum::Boolean::from(&self.solid);
+        let solids = pieces.iter().map(|piece| &piece.solid);
+        let left = solids.fold(body, |body, piece| body - piece);
+        let left = left.build().map_err(|error| match error {
+            Error::NotOne(0) => ALL_GONE.into(),
+            Error::NotOne(_) => CUT_IN_TWO.into(),
+            error => explain(error),
+        })?;
+        let pieces: Vec<_> = pieces.iter().collect();
+        self.becomes_with(&pieces, left).tidied()
+    }
+
+    /// What this has in common with another body, in as many pieces as that is, seen the way that this
+    /// one looks. Where they only touch, there is nothing.
+    pub fn shared_with(&self, other: &Self) -> Outcome<Vec<Self>> {
+        self.in_pieces(cadrum::Boolean::from(&self.solid) * &other.solid)
+    }
+
+    /// What there is of this without any of these others, in as many pieces as that is.
+    pub fn left_after(&self, others: &[Self]) -> Outcome<Vec<Self>> {
+        let body = cadrum::Boolean::from(&self.solid);
+        let others = others.iter().map(|other| &other.solid);
+        let left = self.in_pieces(others.fold(body, |body, other| body - other))?;
+        Ok(left.iter().map(|piece| piece.looking_like(self)).collect())
+    }
+
+    fn in_pieces(&self, made: cadrum::Boolean<'_, Solid>) -> Outcome<Vec<Self>> {
+        let pieces = match made.build_vec() {
+            Ok(pieces) => pieces,
+            Err(Error::NotOne(0)) => Vec::new(),
+            Err(error) => return Err(explain(error)),
+        };
+        let has_body = |piece: &Solid| {
+            let area: f64 = piece.iter_face().map(Face::area).sum();
+            piece.volume() > THINNEST * area / 2.0
+        };
+        let pieces = pieces.into_iter().filter(has_body);
+        Ok(pieces.map(|piece| self.becomes(piece)).collect())
+    }
+
+    /// The same body with this much more of it on every side.
+    pub fn grown(&self, by: f64) -> Outcome<Self> {
+        if by == 0.0 {
+            return Ok(self.same());
+        }
+        check_length(by)?;
+        let grown = self.solid.offset(by, self.solid.iter_face());
+        Ok(self.becomes(grown.map_err(|_| NO_CLEARANCE)?))
+    }
+
+    /// The same body, looking all over like another one does.
+    pub fn looking_like(&self, other: &Self) -> Self {
+        let mut same = self.same();
+        if let Some(&color) = other.solid.colormap().get(&other.solid.id()) {
+            same.solid = same.solid.color(color);
+            paint_faces(&mut same.solid, color);
+        }
+        let faces = same.names.faces.values();
+        let finish = other.finish();
+        same.finishes = faces.filter_map(|&face| Some((face, finish?))).collect();
+        same.blended = None;
+        same
+    }
+
+    /// The same body turned about the origin and then moved.
+    pub fn carried(&self, turn: DMat3, by: DVec3) -> Self {
+        let (axis, angle) = DQuat::from_mat3(&turn).to_axis_angle();
+        let solid = self.solid.shallow().rotate(DVec3::ZERO, axis, angle);
+        let goes = |finish: Finish| finish.turned(turn, DVec3::ZERO).moved(by);
+        Self {
+            frame: self.frame.tipped(turn),
+            ..self.placed(solid.translate(by), goes)
+        }
     }
 
     /// Whether joining these would make one body, and what is between them if not.

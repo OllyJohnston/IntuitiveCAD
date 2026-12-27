@@ -1,4 +1,5 @@
-//! What each merged body was put together from, and how big those parts are.
+//! What each merged body was put together from, and how big those parts are. For one that was cut, that
+//! is what there was before.
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -6,8 +7,9 @@ use std::rc::Rc;
 use glam::{DMat3, DVec3};
 
 use super::protocol::{
-    Board, BodyId, Boolean, KernelCommand, Merged, Names, PartId, PartOf, StepId,
+    Board, BoardRef, BodyId, Boolean, CutOut, KernelCommand, Merged, Names, PartId, PartOf, StepId,
 };
+use super::shape::{Outcome, Shape};
 use super::steps::Body;
 use crate::viewport::axes::Axis;
 use crate::viewport::finish::{Coat, Material};
@@ -53,6 +55,23 @@ struct Piece {
     /// What all of the merged body has been made of since, and which way the grain went when this
     /// was made.
     coat: Option<(Material, DVec3)>,
+    /// What was cut out of it since.
+    cuts: Vec<Removed>,
+}
+
+/// The room that a body took out of a piece, which goes wherever that does.
+#[derive(Clone)]
+struct Removed {
+    cutter: Rc<Body>,
+    clearance: f64,
+    motion: Motion,
+}
+
+impl Removed {
+    fn shape(&self) -> Outcome<Shape> {
+        let Motion { turn, by } = self.motion;
+        Ok(self.cutter.shape.grown(self.clearance)?.carried(turn, by))
+    }
 }
 
 impl Piece {
@@ -92,6 +111,46 @@ impl Piece {
         }
     }
 
+    fn carry(&mut self, next: Motion) {
+        self.motion = self.motion.then(next);
+        for cut in &mut self.cuts {
+            cut.motion = cut.motion.then(next);
+        }
+    }
+
+    /// What there is of it by now, which can be several shapes: what else there is of the body may be
+    /// all that holds them together.
+    fn left(&self) -> Outcome<Vec<Shape>> {
+        let whole = self.shape()?;
+        if self.cuts.is_empty() {
+            return Ok(vec![whole]);
+        }
+        let cuts: Vec<_> = self
+            .cuts
+            .iter()
+            .map(Removed::shape)
+            .collect::<Outcome<_>>()?;
+        whole.left_after(&cuts)
+    }
+
+    /// The whole piece where it is now, as if nothing had been cut out of it since.
+    fn shape(&self) -> Outcome<Shape> {
+        let Motion { turn, by } = self.motion;
+        let Body {
+            shape,
+            mesh,
+            contact,
+        } = &*self.made;
+        let Some((material, _)) = self.coat else {
+            return Ok(shape.carried(turn, by));
+        };
+        let own = OwnBox::of(mesh, contact);
+        let made_of = self.as_board().made_of;
+        let along = made_of.map_or(Axis::X, |(_, along)| along);
+        let coated = shape.coated(&own, Coat::new(material, along, &own))?;
+        Ok(coated.carried(turn, by))
+    }
+
     fn outline(&self) -> Vec<[DVec3; 2]> {
         let Motion { turn, by } = self.motion;
         let edges = self.made.mesh.pieces_of(Part::Whole);
@@ -108,78 +167,154 @@ struct Assembly {
     is_resized: bool,
 }
 
-/// Every body that was merged, by going through all the edits in effect in order.
-pub fn merged<'a>(edits: impl Iterator<Item = Edit<'a>>) -> HashMap<BodyId, Merged> {
-    let mut all: HashMap<BodyId, Assembly> = HashMap::new();
-    let mut names = Names::default();
-    for Edit {
-        step,
-        command,
-        from,
-    } in edits
-    {
-        if let KernelCommand::BooleanOp {
-            body,
-            tools,
-            operation,
-        } = command
-        {
-            let mut joined = Assembly::default();
-            for (&body, made) in [body].into_iter().chain(tools).zip(from) {
-                let before = all.remove(&body).filter(|before| !before.is_resized);
-                let mut before = before.unwrap_or_default();
-                let itself = made.iter().map(|made| Piece {
-                    id: PartId { merge: step, body },
-                    given: names.given.get(&body).cloned(),
-                    made: Rc::clone(made),
-                    motion: Motion::NONE,
-                    coat: None,
-                });
-                for pieces in [&mut before.parts, &mut before.boards] {
-                    if pieces.is_empty() {
-                        pieces.extend(itself.clone());
+/// Every body that was merged or cut, and what each of those is made up of.
+#[derive(Default)]
+pub struct Assemblies {
+    all: HashMap<BodyId, Assembly>,
+    pub names: Names,
+}
+
+/// One of the boards that a body was merged from.
+pub struct BoardOf {
+    pub at: BoardRef,
+    /// The body that it was made as, and what the user had called that.
+    pub named: (BodyId, Option<String>),
+    /// What there is of it by now, in as many pieces as that is.
+    pub shapes: Vec<Shape>,
+}
+
+impl Assemblies {
+    /// Goes along with the next edit in effect.
+    pub fn follow(&mut self, edit: &Edit<'_>) {
+        let Edit {
+            step,
+            command,
+            from,
+        } = *edit;
+        match command {
+            KernelCommand::BooleanOp {
+                body,
+                tools,
+                operation,
+            } => self.join(step, [body].into_iter().chain(tools), from, *operation),
+            KernelCommand::CutWith(cut) => {
+                for (body, made) in command.numbers().zip(from).skip(1) {
+                    // What it is cut from is as large as it was before.
+                    let whole = self.piece(step, body, made);
+                    let assembly = self.all.entry(body).or_insert_with(|| Assembly {
+                        parts: Vec::new(),
+                        boards: whole.into_iter().collect(),
+                        is_resized: false,
+                    });
+                    if let Some(Some(cutter)) = from.first() {
+                        assembly.lose(cutter, cut, body);
                     }
                 }
-                joined.parts.append(&mut before.parts);
-                joined.boards.append(&mut before.boards);
+                if cut.clearance.is_none() {
+                    self.all.remove(&cut.cutter);
+                }
             }
-            if *operation == Boolean::Union {
-                all.insert(*body, joined);
+            KernelCommand::DuplicateBody { body, of, by } => {
+                if let Some(original) = self.all.get(of) {
+                    let mut copy = Assembly {
+                        parts: Vec::new(),
+                        boards: original.boards.clone(),
+                        is_resized: original.is_resized,
+                    };
+                    copy.shift(*by);
+                    self.all.insert(*body, copy);
+                }
             }
-            continue;
-        }
-        if let KernelCommand::DuplicateBody { body, of, by } = command
-            && let Some(original) = all.get(of)
-        {
-            let mut copy = Assembly {
-                parts: Vec::new(),
-                boards: original.boards.clone(),
-                is_resized: original.is_resized,
-            };
-            copy.shift(*by);
-            all.insert(*body, copy);
-            continue;
-        }
-        if let KernelCommand::RenameBody { body, name } = command {
-            names.give(*body, name);
-        }
-        let assembly = command.body().and_then(|body| all.get_mut(&body));
-        if let Some((assembly, Some(before))) = assembly.zip(from.first()) {
-            assembly.follow(command, before);
-        }
-        if let KernelCommand::DeleteBody { body } = command {
-            all.remove(body);
+            KernelCommand::RenameBody { body, name } => self.names.give(*body, name),
+            KernelCommand::DeleteBody { body } => {
+                self.all.remove(body);
+            }
+            command => {
+                let assembly = command.body().and_then(|body| self.all.get_mut(&body));
+                if let Some((assembly, Some(before))) = assembly.zip(from.first()) {
+                    assembly.follow(command, before);
+                }
+            }
         }
     }
-    let described = all.into_iter().map(|(body, assembly)| {
-        let merged = Merged {
-            parts: assembly.parts.iter().map(Piece::described).collect(),
-            is_resized: assembly.is_resized,
-            boards: assembly.boards.iter().map(Piece::as_board).collect(),
-        };
-        (body, merged)
-    });
-    described.collect()
+
+    fn piece(&self, step: StepId, body: BodyId, made: &Option<Rc<Body>>) -> Option<Piece> {
+        Some(Piece {
+            id: PartId { merge: step, body },
+            given: self.names.given.get(&body).cloned(),
+            made: Rc::clone(made.as_ref()?),
+            motion: Motion::NONE,
+            coat: None,
+            cuts: Vec::new(),
+        })
+    }
+
+    fn join<'a>(
+        &mut self,
+        step: StepId,
+        bodies: impl Iterator<Item = &'a BodyId>,
+        from: &[Option<Rc<Body>>],
+        operation: Boolean,
+    ) {
+        let mut joined = Assembly::default();
+        let mut into = None;
+        for (&body, made) in bodies.zip(from) {
+            into.get_or_insert(body);
+            let before = self.all.remove(&body).filter(|before| !before.is_resized);
+            let mut before = before.unwrap_or_default();
+            let itself = self.piece(step, body, made);
+            // One that was only ever cut or copied goes by the name that it has now.
+            if let ([only], Some(itself)) = (&mut *before.boards, &itself) {
+                only.id = itself.id;
+                only.given.clone_from(&itself.given);
+            }
+            for pieces in [&mut before.parts, &mut before.boards] {
+                if pieces.is_empty() {
+                    pieces.extend(itself.clone());
+                }
+            }
+            joined.parts.append(&mut before.parts);
+            joined.boards.append(&mut before.boards);
+        }
+        if let Some(into) = into.filter(|_| operation == Boolean::Union) {
+            self.all.insert(into, joined);
+        }
+    }
+
+    /// The boards of a body that was merged, if it is still known where those are. Something that was
+    /// only ever one piece has none.
+    pub fn boards(&self, body: BodyId) -> Outcome<Vec<BoardOf>> {
+        let assembly = self.all.get(&body);
+        let assembly = assembly.filter(|own| !own.is_resized && own.boards.len() > 1);
+        let boards = assembly.into_iter().flat_map(Assembly::boards);
+        let boards = boards.map(|(at, piece)| {
+            Ok(BoardOf {
+                at,
+                named: (piece.id.body, piece.given.clone()),
+                shapes: piece.left()?,
+            })
+        });
+        boards.collect()
+    }
+
+    /// Whether a body was merged from several.
+    pub fn is_merged(&self, body: BodyId) -> bool {
+        let assembly = self.all.get(&body);
+        assembly.is_some_and(|own| own.boards.len() > 1)
+    }
+
+    /// What there is to say of them all.
+    pub fn described(&self) -> HashMap<BodyId, Merged> {
+        let described = self.all.iter().map(|(&body, assembly)| {
+            let merged = Merged {
+                parts: assembly.parts.iter().map(Piece::described).collect(),
+                is_resized: assembly.is_resized,
+                boards: assembly.boards.iter().map(Piece::as_board).collect(),
+            };
+            (body, merged)
+        });
+        described.collect()
+    }
 }
 
 impl Assembly {
@@ -187,9 +322,39 @@ impl Assembly {
         self.parts.iter_mut().chain(&mut self.boards)
     }
 
+    fn boards(&self) -> impl Iterator<Item = (BoardRef, &Piece)> {
+        let mut seen: HashMap<PartId, usize> = HashMap::new();
+        self.boards.iter().map(move |piece| {
+            let count = seen.entry(piece.id).or_default();
+            let nth = *count;
+            *count += 1;
+            (BoardRef { id: piece.id, nth }, piece)
+        })
+    }
+
+    /// Takes note of what a cut took out of those of the boards of a `body` that it was about.
+    fn lose(&mut self, cutter: &Rc<Body>, cut: &CutOut, body: BodyId) {
+        let sites = || cut.from.iter().filter(|site| site.body == body);
+        let is_cut = |at| sites().any(|site| site.board.is_none_or(|board| board == at));
+        let is_cut: Vec<_> = self.boards().map(|(at, _)| is_cut(at)).collect();
+        for (piece, _) in self
+            .boards
+            .iter_mut()
+            .zip(is_cut)
+            .filter(|(_, is_cut)| *is_cut)
+        {
+            piece.cuts.push(Removed {
+                cutter: Rc::clone(cutter),
+                clearance: cut.clearance.unwrap_or_default(),
+                motion: Motion::NONE,
+            });
+        }
+    }
+
     fn shift(&mut self, by: DVec3) {
+        let turn = DMat3::IDENTITY;
         for piece in self.pieces() {
-            piece.motion.by += by;
+            piece.carry(Motion { turn, by });
         }
     }
 
@@ -201,7 +366,7 @@ impl Assembly {
             KernelCommand::RotateBody { rotation, .. } => {
                 if let Some((turn, by)) = rotation.motion(&before.mesh, &before.contact) {
                     for piece in self.pieces() {
-                        piece.motion = piece.motion.then(Motion { turn, by });
+                        piece.carry(Motion { turn, by });
                     }
                 }
             }

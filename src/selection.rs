@@ -28,6 +28,8 @@ pub enum Edit {
     Mitre,
     /// Its edges are being rounded or bevelled.
     Blend,
+    /// It is about to cut others.
+    Cut,
 }
 
 /// What the last click did, which decides what a second one just after it means.

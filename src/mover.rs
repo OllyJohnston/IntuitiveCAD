@@ -611,6 +611,7 @@ impl Mover {
             KernelResult::KernelError { body: None, .. }
             | KernelResult::Tried(_)
             | KernelResult::FitChecked { .. }
+            | KernelResult::CutChecked(_)
             | KernelResult::ExportComplete { .. }
             | KernelResult::ProjectOpened { .. }
             | KernelResult::ProjectGone { .. }

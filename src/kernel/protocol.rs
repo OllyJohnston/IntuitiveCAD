@@ -131,6 +131,8 @@ pub enum KernelCommand {
         tools: Vec<BodyId>,
         operation: Boolean,
     },
+    /// Takes the room that one body has out of others, all in one edit.
+    CutWith(CutOut),
     DeleteBody {
         body: BodyId,
     },
@@ -173,6 +175,8 @@ pub enum KernelCommand {
     CheckFit {
         bodies: Vec<BodyId>,
     },
+    /// Finds out what one body would cut out of others, without changing anything.
+    CheckCut(CutPlan),
     ExportStep {
         bodies: Vec<BodyId>,
         path: PathBuf,
@@ -181,6 +185,40 @@ pub enum KernelCommand {
         bodies: Vec<BodyId>,
         path: PathBuf,
     },
+}
+
+/// What to cut, and with what.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CutOut {
+    pub cutter: BodyId,
+    pub from: Vec<CutSite>,
+    /// How much room to leave on each side of the cutter, in millimetres, if that is to stay there.
+    /// Otherwise it is used up.
+    pub clearance: Option<f64>,
+}
+
+/// A body to cut, or only one of the boards that it was merged from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CutSite {
+    pub body: BodyId,
+    pub board: Option<BoardRef>,
+}
+
+/// Finds a board again after changes to the history. One that is merged with a copy of itself has the
+/// same `id` twice, and then it is the `nth` of those.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BoardRef {
+    pub id: PartId,
+    pub nth: usize,
+}
+
+/// How to cut whatever a body overlaps, but for what is left out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CutPlan {
+    pub cutter: BodyId,
+    /// The same as in a [`CutOut`].
+    pub clearance: Option<f64>,
+    pub left_out: Vec<CutSite>,
 }
 
 /// What to do with the spare copies that are there in case the app crashes.
@@ -243,13 +281,13 @@ impl KernelCommand {
     /// Whether this goes on without the user having any part in it.
     pub fn is_in_passing(&self) -> bool {
         match self {
-            Self::Try(_) => true,
+            Self::Try(_) | Self::CheckCut(_) => true,
             Self::Spare(command) => *command != SpareCommand::Recover,
             _ => false,
         }
     }
 
-    /// The body that this makes or changes, if it is about just one.
+    /// The body that this makes or changes, or cuts others with, if it is about just one.
     pub fn body(&self) -> Option<BodyId> {
         match self {
             Self::CreateBox { body, .. }
@@ -270,6 +308,7 @@ impl KernelCommand {
             | Self::SharpenEdges { body, .. }
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body }
+            | Self::CutWith(CutOut { cutter: body, .. })
             | Self::RenameBody { body, .. } => Some(*body),
             Self::NewProject
             | Self::StartWith(_)
@@ -282,6 +321,7 @@ impl KernelCommand {
             | Self::ChangePart { .. }
             | Self::Try(_)
             | Self::CheckFit { .. }
+            | Self::CheckCut(_)
             | Self::ExportStep { .. }
             | Self::ExportStl { .. } => None,
         }
@@ -303,6 +343,19 @@ impl KernelCommand {
         }
     }
 
+    /// The bodies that this takes something out of, each of them once.
+    pub fn cut(&self) -> Vec<BodyId> {
+        let mut bodies = Vec::new();
+        if let Self::CutWith(CutOut { from, .. }) = self {
+            for site in from {
+                if !bodies.contains(&site.body) {
+                    bodies.push(site.body);
+                }
+            }
+        }
+        bodies
+    }
+
     /// Whether it goes down in the history.
     pub fn is_an_edit(&self) -> bool {
         self.body().is_some()
@@ -311,7 +364,8 @@ impl KernelCommand {
     /// Every body that this has to do with.
     pub fn numbers(&self) -> impl Iterator<Item = BodyId> {
         let own = self.body().into_iter();
-        own.chain(self.tools().iter().copied()).chain(self.copied())
+        let used = self.tools().iter().copied().chain(self.copied());
+        own.chain(used).chain(self.cut())
     }
 
     pub fn makes_a_new_body(&self) -> bool {
@@ -348,6 +402,7 @@ impl KernelCommand {
             Self::ReblendEdges { .. } => "ReblendEdges",
             Self::SharpenEdges { .. } => "SharpenEdges",
             Self::BooleanOp { .. } => "BooleanOp",
+            Self::CutWith(_) => "CutWith",
             Self::DeleteBody { .. } => "DeleteBody",
             Self::RenameBody { .. } => "RenameBody",
             Self::NewProject => "NewProject",
@@ -368,6 +423,7 @@ impl KernelCommand {
             Self::ChangePart { .. } => "ChangePart",
             Self::Try(_) => "Try",
             Self::CheckFit { .. } => "CheckFit",
+            Self::CheckCut(_) => "CheckCut",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
         }
@@ -425,6 +481,7 @@ pub enum KernelResult {
         bodies: Vec<BodyId>,
         fit: Fit,
     },
+    CutChecked(Box<CutChecked>),
     ExportComplete {
         path: PathBuf,
     },
@@ -494,6 +551,7 @@ impl KernelResult {
             // Nothing about them has changed.
             Self::Tried(_)
             | Self::FitChecked { .. }
+            | Self::CutChecked(_)
             | Self::ExportComplete { .. }
             | Self::ProjectGone { .. }
             | Self::ProjectSaved { .. }
@@ -504,6 +562,34 @@ impl KernelResult {
             }
         }
     }
+}
+
+/// What came of looking into a cut.
+#[derive(Clone, Debug)]
+pub struct CutChecked {
+    pub plan: CutPlan,
+    /// All that the cutter overlaps, whether it is left out or not.
+    pub bites: Vec<Bite>,
+    /// The first of the bodies that could not be cut, and why, in words for the user.
+    pub refused: Option<(BodyId, String)>,
+}
+
+/// What a cut takes out of a body, or out of one of its boards.
+#[derive(Clone, Debug)]
+pub struct Bite {
+    pub site: CutSite,
+    /// What it is called: the body that it was made as, and what the user called that, if anything.
+    pub named: (BodyId, Option<String>),
+    /// Whether the body was merged, but can only be cut as a whole.
+    pub is_all_of_it: bool,
+    /// The sizes of each separate piece that goes.
+    pub pieces: Vec<[Option<Listed>; 3]>,
+    /// Whether it comes out at the other side.
+    pub is_through: bool,
+    /// The edges of what goes.
+    pub outline: Vec<[DVec3; 2]>,
+    /// What it is taken out of, in as many pieces as there are of that by now.
+    pub meshes: Vec<Mesh>,
 }
 
 /// A body as it would be.

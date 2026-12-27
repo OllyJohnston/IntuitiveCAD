@@ -192,7 +192,7 @@ impl Timeline {
                 } else {
                     let body = step.command.body();
                     let used = step.command.tools().iter().copied();
-                    let others = used.chain(step.command.copied());
+                    let others = used.chain(step.command.copied()).chain(step.command.cut());
                     let called = body.map(|body| name(&names, body)).unwrap_or_default();
                     (called, others.map(|body| name(&names, body)).collect())
                 };

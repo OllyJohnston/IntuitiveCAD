@@ -192,6 +192,8 @@ pub struct Scene<'a> {
     pub bodies: &'a [GpuMesh],
     /// The places of some bodies among them, and which part of each to light up.
     pub selected: &'a [(usize, Part)],
+    /// The place of a body among them that only its edges are drawn of, so that it hides nothing.
+    pub only_edges: Option<usize>,
     /// A body not put in place yet, which is see-through.
     pub preview: Option<&'a GpuMesh>,
     pub guides: &'a Guides,
@@ -369,8 +371,10 @@ impl SceneRenderer {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(1, self.looks.slice(..));
         pass.set_pipeline(&self.solids);
-        for (look, body) in (0..).zip(scene.bodies) {
-            body.draw_faces(&mut pass, look);
+        for (index, body) in scene.bodies.iter().enumerate() {
+            if scene.only_edges != Some(index) {
+                body.draw_faces(&mut pass, index as u32);
+            }
         }
         pass.set_pipeline(&self.outlines);
         for body in scene.bodies.iter().filter(|body| body.piece_count > 0) {
@@ -527,6 +531,18 @@ pub mod test_support {
         preview: Option<&Mesh>,
         guides: &Guides,
     ) -> Image {
+        render_all(camera, viewport, bodies, (selected, None), preview, guides)
+    }
+
+    /// The same, with only the edges of one of the bodies.
+    pub fn render_all(
+        camera: &Camera,
+        viewport: DVec2,
+        bodies: &[Mesh],
+        (selected, only_edges): (&[(usize, Part)], Option<usize>),
+        preview: Option<&Mesh>,
+        guides: &Guides,
+    ) -> Image {
         let gpu = &*Gpu::headless();
         let size =
             TargetSize::new(viewport.x as u32, viewport.y as u32, 8192).expect("non-zero size");
@@ -538,7 +554,7 @@ pub mod test_support {
         });
         let mut renderer = SceneRenderer::new(&gpu.device, format);
         let targets = RenderTargets::new(&gpu.device, size, format);
-        let mut draw = |bodies: &[Mesh], selected, preview: Option<&Mesh>, guides: &Guides| {
+        let mut draw = |bodies: &[Mesh], preview: Option<&Mesh>, guides: &Guides| {
             let meshes: Vec<_> = bodies
                 .iter()
                 .map(|body| GpuMesh::upload(&gpu.device, body))
@@ -548,7 +564,8 @@ pub mod test_support {
             let preview = preview.map(|body| GpuMesh::upload(&gpu.device, body));
             let scene = Scene {
                 bodies: &meshes,
-                selected,
+                selected: if bodies.is_empty() { &[] } else { selected },
+                only_edges: only_edges.filter(|_| !bodies.is_empty()),
                 preview: preview.as_ref(),
                 guides,
             };
@@ -556,9 +573,9 @@ pub mod test_support {
             gpu.queue.submit([encoder.finish()]);
             read_pixels(gpu, &color, size)
         };
-        let empty = draw(&[], &[], None, &Guides::default())[0];
+        let empty = draw(&[], None, &Guides::default())[0];
         Image {
-            pixels: draw(bodies, selected, preview, guides),
+            pixels: draw(bodies, preview, guides),
             width: viewport.x as i32,
             height: viewport.y as i32,
             background: [empty[0], empty[1], empty[2]].map(i32::from),
@@ -576,11 +593,12 @@ mod tests {
     use super::super::floor_contact::FloorContact;
     use super::super::frame::OwnBox;
     use super::super::targets::TargetSize;
-    use super::test_support::{Image, render_scene};
+    use super::test_support::{Image, render_all, render_scene};
     use super::*;
     use crate::gpu::Gpu;
     use crate::gpu::test_support::{read_pixels, resolve_texture};
     use crate::shape_maker::PLAIN_COLOR;
+    use crate::shape_maker::Placed;
     use crate::ui::painter::EguiPainter;
 
     const SIZE: u32 = 64;
@@ -634,6 +652,7 @@ mod tests {
             &Scene {
                 bodies: &uploaded,
                 selected: &[],
+                only_edges: None,
                 preview: None,
                 guides: &Guides::default(),
             },
@@ -852,6 +871,25 @@ mod tests {
         let strength = |image: &Image| image.contrast(image.at(front));
         assert!(strength(&preview) > 40);
         assert!(strength(&preview) < strength(&solid) - 20);
+    }
+
+    #[test]
+    fn a_body_with_only_its_edges_hides_nothing() {
+        let camera = front_right(70.0);
+        let front = pixel_at(&camera, [10.0, 0.0, 10.0]);
+        let inside = Placed::Box {
+            min: DVec3::splat(1.0),
+            size: DVec3::splat(18.0),
+        };
+        let shot = |bodies: &[Mesh], only_edges| {
+            let guides = Guides::default();
+            let looks = (&[][..], only_edges);
+            let image = render_all(&camera, VIEWPORT, bodies, looks, None, &guides);
+            image.at(front)
+        };
+        let both = [block(), inside.preview()];
+        assert_eq!(shot(&both, None), shot(&[block()], None), "it is hidden");
+        assert_eq!(shot(&both, Some(0)), shot(&[inside.preview()], None));
     }
 
     /// A board with its grain along X, as seen straight from above.

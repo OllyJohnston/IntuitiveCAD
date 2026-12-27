@@ -75,6 +75,7 @@ impl Merger {
             } => self.verdict = Verdict::Failed(message.clone()),
             KernelResult::KernelError { .. }
             | KernelResult::FitChecked { .. }
+            | KernelResult::CutChecked(_)
             | KernelResult::Tried(_)
             | KernelResult::ExportComplete { .. }
             | KernelResult::ProjectOpened { .. }

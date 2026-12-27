@@ -134,6 +134,8 @@ pub fn show(
                 let entered = edge_strip::show(ui, numbers, place.blends?, unit, takes_typing);
                 entered.map(Entry::Blend)
             }
+            // That has a strip of its own.
+            Edit::Cut => None,
         });
         rows.inner
     })

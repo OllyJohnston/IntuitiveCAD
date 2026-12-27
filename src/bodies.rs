@@ -227,7 +227,10 @@ impl<G> Bodies<G> {
             KernelResult::PartRefused { reason, .. } => {
                 log::warn!(reason; "Part cannot be changed")
             }
-            KernelResult::Tried(_) | KernelResult::FitChecked { .. } | KernelResult::Spare(_) => {}
+            KernelResult::Tried(_)
+            | KernelResult::FitChecked { .. }
+            | KernelResult::CutChecked(_)
+            | KernelResult::Spare(_) => {}
             KernelResult::KernelError {
                 command, message, ..
             } => {

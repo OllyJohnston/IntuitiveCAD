@@ -6,7 +6,7 @@ use egui::{
 };
 use glam::DVec3;
 
-use super::{BACKDROP, MARGIN, PANEL_GAP, to_color};
+use super::{BACKDROP, MARGIN, PANEL_GAP, listed, to_color};
 use crate::kernel::protocol::{BodyId, Boolean, KernelCommand, Past, Row, RowState, StepId, Turn};
 use crate::units::{LengthUnit, degrees, percentage};
 use crate::viewport::axes::Axis;
@@ -89,7 +89,9 @@ pub fn show(ctx: &egui::Context, past: &Past, unit: LengthUnit, room: Rect) -> S
                     }
                     let (shown, switch) = edit(ui, row, unit);
                     if shown.contains_pointer() {
-                        pointed_at = row.command.body();
+                        // What was cut is still there, unlike most of what does the cutting.
+                        let cut = row.command.cut().first().copied();
+                        pointed_at = cut.or(row.command.body());
                     }
                     if switch.is_some_and(|switch| switch.clicked()) {
                         let (step, on) = (row.step, row.state == RowState::Off);
@@ -348,6 +350,15 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             };
             [what, format!("with {}", listed(&row.others))]
         }
+        KernelCommand::CutWith(cut) => {
+            let room = match cut.clearance {
+                None => String::new(),
+                Some(0.0) => ", which stays".to_owned(),
+                Some(room) => format!(", which stays with {} clearance", unit.describe(room)),
+            };
+            let what = format!("Cut {}", listed(&row.others));
+            [what, format!("with {name}{room}")]
+        }
         KernelCommand::DeleteBody { .. } => [format!("Delete {name}"), nothing()],
         KernelCommand::RenameBody { name: new, .. } => {
             let to = if new.is_empty() {
@@ -368,6 +379,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::ChangePart { .. }
         | KernelCommand::Try(_)
         | KernelCommand::CheckFit { .. }
+        | KernelCommand::CheckCut(_)
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
     }
@@ -377,14 +389,6 @@ fn edges(count: usize) -> String {
     match count {
         1 => "edge".to_owned(),
         count => format!("{count} edges"),
-    }
-}
-
-/// Names one after another, the way that they would be said.
-fn listed(names: &[String]) -> String {
-    match names {
-        [names @ .., last] if !names.is_empty() => format!("{} and {last}", names.join(", ")),
-        _ => names.concat(),
     }
 }
 
@@ -409,6 +413,7 @@ pub(super) fn capitalised(words: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::kernel::protocol::CutOut;
     use egui::{Key, Pos2, Shape, pos2, vec2};
     use glam::{DVec3, Vec3};
 
@@ -695,6 +700,21 @@ mod tests {
         assert_eq!(three, "Merge into box 1 | with box 2, cylinder 1 and box 3");
         let cut = combined(Boolean::Subtract, &["cylinder 1"]);
         assert_eq!(cut, "Cut into box 1 | with cylinder 1");
+        let cut = |clearance| {
+            let cut = CutOut {
+                cutter: BodyId(6),
+                from: Vec::new(),
+                clearance,
+            };
+            let mut row = row(0, KernelCommand::CutWith(cut), RowState::InEffect);
+            row.others = vec!["box 2".into(), "box 3".into()];
+            describe(&row, UNIT).join(" | ")
+        };
+        let used_up = "Cut box 2 and box 3 | with box 1";
+        assert_eq!(cut(None), used_up);
+        assert_eq!(cut(Some(0.0)), format!("{used_up}, which stays"));
+        let room = format!("{used_up}, which stays with 0.2 mm clearance");
+        assert_eq!(cut(Some(0.2)), room);
         let body = BodyId(6);
         let width = Size::Along(Axis::X, End::Max);
         for (size, called, expected) in [
