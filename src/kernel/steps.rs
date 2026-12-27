@@ -7,7 +7,7 @@ use glam::DVec3;
 
 use super::cutting;
 use super::parts::Assemblies;
-use super::protocol::{BodyId, KernelCommand};
+use super::protocol::{BodyId, KernelCommand, Placed};
 use super::shape::{Outcome, Shape, explain};
 use super::tessellator::{draft_of, mesh_of};
 use super::timeline::Trouble;
@@ -15,6 +15,7 @@ use crate::viewport::changes::Change;
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::frame::OwnBox;
 use crate::viewport::mesh::Mesh;
+use crate::viewport::mirror::Mirror;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::position_of;
 use crate::viewport::wedge::NOT_A_WEDGE;
@@ -48,9 +49,20 @@ impl Body {
         }))
     }
 
+    fn copied(&self, placed: Placed) -> Outcome<Rc<Self>> {
+        match placed {
+            Placed::Beside(by) => self.beside(by),
+            Placed::Mirrored(mirror) => Self::new(self.mirrored(mirror)?),
+        }
+    }
+
+    fn mirrored(&self, mirror: Mirror) -> Outcome<Shape> {
+        self.shape.mirrored(mirror.axis, mirror.at(&self.contact))
+    }
+
     /// Another one like it, so far away from it. What is drawn goes along, as working that out again
     /// would take longer than all of the rest.
-    fn copied(&self, by: DVec3) -> Outcome<Rc<Self>> {
+    fn beside(&self, by: DVec3) -> Outcome<Rc<Self>> {
         let shape = self.shape.duplicate(by)?;
         let drawn = Change::Move(by).apply(&self.mesh, &self.contact);
         let (mesh, contact) = drawn.ok_or(NOTHING_LEFT)?;
@@ -79,8 +91,8 @@ pub fn work_out(command: &KernelCommand, bodies: &Bodies, assemblies: &Assemblie
     }
     if let Some((of, copies)) = command.copies() {
         let original = bodies.get(&of).ok_or(Trouble::Resting)?;
-        let made = copies.into_iter().map(|(body, by)| {
-            let copy = original.copied(by).map_err(Trouble::Failed)?;
+        let made = copies.into_iter().map(|(body, placed)| {
+            let copy = original.copied(placed).map_err(Trouble::Failed)?;
             Ok((body, Some(copy)))
         });
         return made.collect();
@@ -194,6 +206,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             let tools: Result<Vec<_>, _> = tools.iter().map(shape).collect();
             shape(body)?.combine(&tools?, *operation)
         }
+        KernelCommand::MirrorBody { body, mirror, .. } => there(body)?.mirrored(*mirror),
         KernelCommand::DeleteBody { body } => {
             there(body)?;
             return Ok(None);
@@ -931,6 +944,10 @@ mod tests {
         for (triangle, corners) in mesh.indices.as_chunks::<3>().0.iter().zip(mesh.triangles()) {
             let [a, b, c] = corners;
             let across = (b - a).cross(c - a).normalize_or_zero();
+            if across == DVec3::ZERO {
+                // Where a rounded corner comes to a point.
+                continue;
+            }
             for &corner in triangle {
                 let normal = mesh.vertices[corner as usize].normal.as_dvec3();
                 // Round sides are lit as if they were not made of flat ones.
@@ -954,44 +971,7 @@ mod tests {
             let exact = after(&body, &[change]);
             let applied = change.apply(&body.mesh, &body.contact);
             let (mesh, contact) = applied.expect("something is left");
-            let own = OwnBox::of(&mesh, &contact);
-            let exact_own = OwnBox::of(&exact.mesh, &exact.contact);
-            for end in 0..2 {
-                let [shown, exact] = [&contact, &exact.contact].map(|c| c.bounds[end]);
-                assert!(shown.abs_diff_eq(exact, CLOSE), "{what}: {shown} {exact}");
-                let [shown, exact] = [&own, &exact_own].map(|own| own.corner([End::ALL[end]; 3]));
-                assert!(shown.abs_diff_eq(exact, 1e-6), "{what}: {shown} {exact}");
-            }
-            assert_same_grain(&mesh, &exact.mesh, &what);
-            assert_stands_alike(&contact, &exact.contact, &what);
-            assert!(!contact.corners.is_empty(), "{what}");
-            let position = position_of(&mesh, &contact);
-            let exactly = position_of(&exact.mesh, &exact.contact);
-            assert!(position.abs_diff_eq(exactly, CLOSE), "{what}");
-            let ends = |mesh: &Mesh| {
-                mesh.edges
-                    .iter()
-                    .flat_map(|edge| edge.ends)
-                    .collect::<Vec<_>>()
-            };
-            assert_same_points(&ends(&mesh), &ends(&exact.mesh), &what);
-            for edge in &mesh.edges {
-                let is_same = |other: &&Edge| {
-                    let [a, b] = edge.ends;
-                    let is_at = |ends: [DVec3; 2]| {
-                        ends[0].abs_diff_eq(a, 1e-3) && ends[1].abs_diff_eq(b, 1e-3)
-                    };
-                    is_at(other.ends) || is_at([other.ends[1], other.ends[0]])
-                };
-                let same = exact.mesh.edges.iter().find(is_same).expect("there");
-                assert_same_points(&edge.faces, &same.faces, &what);
-            }
-            assert_looks_right(&mesh, &what);
-            assert_eq!(mesh.rounds.len(), exact.mesh.rounds.len());
-            for (shown, exact) in mesh.rounds.iter().zip(&exact.mesh.rounds) {
-                assert!((shown.radius - exact.radius).abs() < CLOSE, "{what}");
-                assert_same_points(&shown.ends, &exact.ends, &what);
-            }
+            assert_same_shown((&mesh, &contact), &exact, &what);
             let is_round = matches!(
                 change,
                 Change::Resize {
@@ -1001,13 +981,60 @@ mod tests {
             ) && !mesh.rounds.is_empty();
             // A bigger circle is made of more short lines.
             if !is_round {
-                let outline =
-                    |mesh: &Mesh| mesh.pieces().flat_map(|(_, ends)| ends).collect::<Vec<_>>();
-                assert_same_points(&outline(&mesh), &outline(&exact.mesh), &what);
+                assert_same_outline(&mesh, &exact.mesh, &what);
             }
-            let hit = mesh.bounds().expect("sorted");
-            assert!(hit[0].cmple(contact.bounds[1]).all());
         }
+    }
+
+    fn assert_same_outline(shown: &Mesh, exact: &Mesh, what: &str) {
+        let outline = |mesh: &Mesh| mesh.pieces().flat_map(|(_, ends)| ends).collect::<Vec<_>>();
+        assert_same_points(&outline(shown), &outline(exact), what);
+    }
+
+    /// Checks everything that there is to see and to measure of a body, but for its outline.
+    fn assert_same_shown((mesh, contact): (&Mesh, &FloorContact), exact: &Body, what: &str) {
+        let own = OwnBox::of(mesh, contact);
+        let exact_own = OwnBox::of(&exact.mesh, &exact.contact);
+        for end in 0..2 {
+            let [shown, exact] = [contact, &exact.contact].map(|c| c.bounds[end]);
+            assert!(shown.abs_diff_eq(exact, CLOSE), "{what}: {shown} {exact}");
+            let [shown, exact] = [&own, &exact_own].map(|own| own.corner([End::ALL[end]; 3]));
+            assert!(shown.abs_diff_eq(exact, 1e-6), "{what}: {shown} {exact}");
+        }
+        assert_same_grain(mesh, &exact.mesh, what);
+        assert_stands_alike(contact, &exact.contact, what);
+        assert!(
+            !contact.corners.is_empty() || !mesh.blends.is_empty(),
+            "{what}"
+        );
+        let position = position_of(mesh, contact);
+        let exactly = position_of(&exact.mesh, &exact.contact);
+        assert!(position.abs_diff_eq(exactly, CLOSE), "{what}");
+        let ends = |mesh: &Mesh| {
+            mesh.edges
+                .iter()
+                .flat_map(|edge| edge.ends)
+                .collect::<Vec<_>>()
+        };
+        assert_same_points(&ends(mesh), &ends(&exact.mesh), what);
+        for edge in &mesh.edges {
+            let is_same = |other: &&Edge| {
+                let [a, b] = edge.ends;
+                let is_at =
+                    |ends: [DVec3; 2]| ends[0].abs_diff_eq(a, 1e-3) && ends[1].abs_diff_eq(b, 1e-3);
+                is_at(other.ends) || is_at([other.ends[1], other.ends[0]])
+            };
+            let same = exact.mesh.edges.iter().find(is_same).expect("there");
+            assert_same_points(&edge.faces, &same.faces, what);
+        }
+        assert_looks_right(mesh, what);
+        assert_eq!(mesh.rounds.len(), exact.mesh.rounds.len());
+        for (shown, exact) in mesh.rounds.iter().zip(&exact.mesh.rounds) {
+            assert!((shown.radius - exact.radius).abs() < CLOSE, "{what}");
+            assert_same_points(&shown.ends, &exact.ends, what);
+        }
+        let hit = mesh.bounds().expect("sorted");
+        assert!(hit[0].cmple(contact.bounds[1]).all());
     }
 
     #[test]
@@ -1528,7 +1555,7 @@ mod tests {
         let tilted: Vec<_> = bodies.iter().map(|body| after(body, &tilts()[3])).collect();
         for (number, body) in bodies.iter().chain(&tilted).enumerate() {
             let what = format!("body {number}");
-            let copy = body.copied(by).expect("copied");
+            let copy = body.beside(by).expect("copied");
             let again = Body::new(copy.shape.duplicate(DVec3::ZERO).expect("the same"));
             let again = again.expect("worked out");
             assert_drawn_alike(&copy.mesh, &again.mesh, &what);
@@ -1544,6 +1571,74 @@ mod tests {
                     assert!(one.abs_diff_eq(other, 1e-6), "{what}: {one} {other}");
                 }
             }
+        }
+    }
+
+    fn mirrored(axis: Axis, by: f64) -> KernelCommand {
+        KernelCommand::MirrorBody {
+            body: BODY,
+            copy: None,
+            mirror: Mirror { axis, by },
+        }
+    }
+
+    #[test]
+    fn an_image_is_shown_at_once_as_the_kernel_then_makes_it() {
+        let mut bodies: Vec<_> = examples().iter().map(|example| made(example)).collect();
+        bodies.push(made(&bracket(DVec3::new(30.0, 10.0, 12.0))));
+        bodies.push(made(&patchwork(
+            DVec3::ZERO,
+            [Material::Oak, Material::Pine],
+        )));
+        bodies.extend(timbers().iter().map(|timber| made(timber)));
+        for (blend, count) in [(Blend::Round, 12), (Blend::Bevel, 3)] {
+            bodies.push(blended(&examples()[0], blend, count));
+        }
+        let tilted: Vec<_> = bodies.iter().map(|body| after(body, &tilts()[3])).collect();
+        for (number, body) in bodies.iter().chain(&tilted).enumerate() {
+            for (axis, by) in Axis::ALL.into_iter().zip([0.0, 180.5, -75.0]) {
+                let what = format!("body {number} along {axis:?}");
+                let mirror = Mirror { axis, by };
+                let shown = mirror.apply(&body.mesh, &body.contact);
+                let (mesh, contact) = shown.expect("something is there");
+                let bodies = Bodies::from([(BODY, Rc::clone(body))]);
+                let exact = carried_out(&[mirrored(axis, by)], bodies);
+                assert_same_shown((&mesh, &contact), &exact, &what);
+                assert_same_outline(&mesh, &exact.mesh, &what);
+                assert_same_borders(&mesh, &exact.mesh, &what);
+                if axis != Axis::Z {
+                    // It is still as low in the same places.
+                    let low = [&contact, &exact.contact].map(|own| own.corners.is_empty());
+                    assert_eq!(low[0], low[1], "{what}");
+                }
+                // It takes up the same room, only somewhere else.
+                for end in 0..2 {
+                    let expected = body.contact.bounds[end] + axis.direction() * by;
+                    let found = exact.contact.bounds[end];
+                    assert!(found.abs_diff_eq(expected, 1e-6), "{what}: {found}");
+                }
+                let color = |mesh: &Mesh| -> BTreeMap<_, _> {
+                    let vertices = mesh.vertices.iter();
+                    let colors = vertices.map(|vertex| (vertex.face, vertex.color.to_array()));
+                    colors
+                        .map(|(face, color)| (face, color.map(f32::to_bits)))
+                        .collect()
+                };
+                assert_eq!(color(&mesh), color(&exact.mesh), "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_can_be_changed_like_any_other_body() {
+        let mut examples = examples();
+        examples.push(bracket(DVec3::new(900.0, -700.0, 0.0)));
+        examples.extend(timbers());
+        for (example, axis) in examples.into_iter().zip(Axis::ALL.into_iter().cycle()) {
+            let image = [mirrored(axis, 90.0)];
+            let example: Vec<_> = example.into_iter().chain(image).collect();
+            assert_shown_as_made(&example, &[]);
+            assert_shown_as_made(&example, &tilts()[3]);
         }
     }
 

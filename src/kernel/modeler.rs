@@ -247,7 +247,9 @@ impl Modeler {
         let made = work_out(&edit, &self.bodies, &self.assemblies).map_err(in_words)?;
         let is_about_several = matches!(
             edit,
-            KernelCommand::CutWith(_) | KernelCommand::RepeatBody { .. }
+            KernelCommand::CutWith(_)
+                | KernelCommand::RepeatBody { .. }
+                | KernelCommand::MirrorBody { copy: Some(_), .. }
         );
         let before = is_about_several.then(|| self.bodies.clone());
         apply(made.clone(), &mut self.bodies);
@@ -562,6 +564,7 @@ mod tests {
     use crate::viewport::landmarks::{Kind, landmarks};
     use crate::viewport::mesh::Mesh;
     use crate::viewport::mesh::bounds_of;
+    use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
     use crate::viewport::sizes::{Listed, position_of};
     use crate::viewport::timber::{Mitre, Timber};
@@ -1329,6 +1332,52 @@ mod tests {
         assert_eq!(model(&modeler), after);
         rebuilt(switch(&mut modeler, 0, false));
         assert_eq!(modeler.past().rows[1].state, RowState::Resting);
+    }
+
+    #[test]
+    fn a_mirrored_copy_is_made_in_one_step_and_goes_along_with_what_it_is_of() {
+        let mirror = |copy, by| KernelCommand::MirrorBody {
+            body: BLOCK,
+            copy,
+            mirror: Mirror { axis: Axis::X, by },
+        };
+        let mut modeler = Modeler::default();
+        let shift = KernelCommand::MoveBody {
+            body: BLOCK,
+            by: DVec3::X * 7.0,
+        };
+        for command in [block(), shift] {
+            updated(modeler.execute(command));
+        }
+        let before = model(&modeler);
+        let (new, removed) = rebuilt(modeler.execute(mirror(Some(NEXT), 60.0)));
+        assert_eq!((new, removed), (vec![NEXT], vec![]));
+        let left = |modeler: &Modeler, body| modeler.bodies[&body].contact.bounds[0].x;
+        let lefts = |modeler: &Modeler| [BLOCK, NEXT].map(|body| left(modeler, body));
+        assert_eq!(lefts(&modeler), [7.0, 67.0]);
+        let row = &modeler.past().rows[2];
+        assert_eq!(
+            (&*row.name, &*row.others),
+            ("box 1", &["box 2".to_owned()][..])
+        );
+        rebuilt(switch(&mut modeler, 1, false));
+        assert_eq!(lefts(&modeler), [0.0, 60.0]);
+        rebuilt(switch(&mut modeler, 1, true));
+        let after = model(&modeler);
+        rebuilt(modeler.execute(KernelCommand::Undo));
+        rebuilt(modeler.execute(KernelCommand::Undo));
+        let (_, removed) = rebuilt(modeler.execute(KernelCommand::Undo));
+        assert_eq!(removed, [NEXT]);
+        assert_eq!(model(&modeler), before);
+        for _ in 0..3 {
+            rebuilt(modeler.execute(KernelCommand::Redo));
+        }
+        assert_eq!(model(&modeler), after);
+        assert_refused(modeler.execute(mirror(Some(NEXT), 90.0)));
+        assert_refused(modeler.execute(mirror(None, 1e9)));
+        let (body, ..) = updated(modeler.execute(mirror(None, 0.0)));
+        assert_eq!(body, BLOCK);
+        assert_eq!(modeler.bodies.len(), 2);
     }
 
     #[test]

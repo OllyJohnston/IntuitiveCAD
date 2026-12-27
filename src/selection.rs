@@ -34,6 +34,8 @@ pub enum Edit {
     Hole,
     /// A row is being made of it.
     Repeat,
+    /// Its mirror image is being made.
+    Mirror,
 }
 
 /// What the last click did, which decides what a second one just after it means.

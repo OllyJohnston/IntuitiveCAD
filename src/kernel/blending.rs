@@ -39,19 +39,14 @@ impl Blends {
         turn: DMat3,
         factor: f64,
     ) -> Self {
-        let mut all = self.all.clone();
-        for blended in &mut all {
+        let all = self.all.iter().map(|blended| {
+            let mut blended = blended.on(&goes_to, turn);
             blended.blending.size *= factor;
-            for border in blended.borders() {
-                border.look = turn * border.look;
-                for place in border.places() {
-                    *place = goes_to(*place);
-                }
-            }
-        }
+            blended
+        });
         Self {
             sharp: Rc::new(sharp),
-            all,
+            all: all.collect(),
         }
     }
 }
@@ -306,6 +301,7 @@ mod tests {
     use crate::viewport::changes::{End, Size};
     use crate::viewport::finish::{Coat, Material};
     use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::mirror::reflection;
     use crate::viewport::rotation::Rotation;
 
     const SIZE: DVec3 = DVec3::new(100.0, 40.0, 20.0);
@@ -824,6 +820,70 @@ mod tests {
         // Once the first is gone, the second is where the first had been.
         let after = without(0).reblend(&nth(&without(0), 0), Blend::Bevel, 2.0);
         assert_volume(&after.expect("room"), volume - 40.0 * 2.0);
+    }
+
+    #[test]
+    fn each_of_several_edges_between_the_same_faces_is_still_the_one_it_was_in_an_image() {
+        let notch = Shape::cuboid(
+            DVec3::new(40.0, -5.0, 5.0),
+            DVec3::new(30.0, 60.0, 30.0),
+            GREY,
+        );
+        let notched = board().combine(&[&notch.expect("a box")], Boolean::Subtract);
+        let notched = notched.expect("one body");
+        let slot = Shape::cuboid(
+            DVec3::new(-2.0, -20.0, 15.0),
+            DVec3::new(4.0, 40.0, 10.0),
+            GREY,
+        );
+        let slotted =
+            rod([0.0; 3], 10.0, 20.0).combine(&[&slot.expect("a box")], Boolean::Subtract);
+        let slotted = slotted.expect("still one");
+        let left = |at: DVec3| front(at) && at.x == 20.0;
+        let right = |at: DVec3| front(at) && at.x == 85.0;
+        let top = |at: DVec3| (at.z - 20.0).abs() < 1e-9;
+        let one = |at: DVec3| top(at) && at.x > 2.1;
+        let other = |at: DVec3| top(at) && at.x < -2.1;
+        let shapes = [
+            (
+                &notched,
+                [2.0, 3.0],
+                [&left as &dyn Fn(DVec3) -> bool, &right],
+                2.5,
+            ),
+            (&slotted, [2.0, 1.0], [&one, &other], 1.5),
+        ];
+        let shapes = shapes.map(|(shape, sizes, edges, size)| {
+            let first = blended(shape, Blend::Bevel, sizes[0], edges[0]);
+            (blended(&first, Blend::Round, sizes[1], edges[1]), size)
+        });
+        for (shape, size) in &shapes {
+            for axis in Axis::ALL {
+                let image = shape.mirrored(axis, 12.0).expect("not far");
+                let changed = |shape: &Shape, index: usize| {
+                    let which = nth(shape, index);
+                    let sharp = shape.sharpen(&which).expect("sharp");
+                    let larger = shape.reblend(&which, Blend::Bevel, *size).expect("room");
+                    [sharp, larger]
+                };
+                for index in 0..2 {
+                    let of_image = changed(&image, index).into_iter();
+                    for (one, other) in of_image.zip(changed(shape, index)) {
+                        assert_volume(&one, other.solid.volume());
+                        let expected = other.mirrored(axis, 12.0).expect("not far").reach();
+                        for (one, other) in one.reach().into_iter().zip(expected) {
+                            assert!(one.abs_diff_eq(other, 1e-6), "{one} {other}");
+                        }
+                        assert_eq!(numbers(&one), numbers(&other));
+                        let middle = |shape: &Shape| shape.solid.center();
+                        let turn = reflection(axis);
+                        let expected = turn * middle(&other) + axis.direction() * 24.0;
+                        let found = middle(&one);
+                        assert!(found.abs_diff_eq(expected, 1e-6), "{found} {expected}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

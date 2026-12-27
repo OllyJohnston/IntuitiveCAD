@@ -227,7 +227,8 @@ impl Timeline {
                     let body = step.command.body();
                     let used = step.command.tools().iter().copied();
                     let cut = self.cut_by(&step.command);
-                    let others = used.chain(step.command.copied()).chain(cut);
+                    let image = step.command.image();
+                    let others = used.chain(step.command.copied()).chain(image).chain(cut);
                     let called = body.map(|body| name(&names, body)).unwrap_or_default();
                     (called, others.map(|body| name(&names, body)).collect())
                 };

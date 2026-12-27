@@ -20,6 +20,7 @@ pub mod landing;
 pub mod landmarks;
 pub mod measure;
 pub mod mesh;
+pub mod mirror;
 pub mod navigation;
 pub mod outline;
 pub mod picking;

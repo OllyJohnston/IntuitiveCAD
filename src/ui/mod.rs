@@ -23,6 +23,7 @@ pub mod material_panel;
 pub mod measure_lines;
 pub mod merge_strip;
 pub mod met;
+pub mod mirror_strip;
 pub mod mitre_marks;
 mod mitre_strip;
 pub mod move_arrows;

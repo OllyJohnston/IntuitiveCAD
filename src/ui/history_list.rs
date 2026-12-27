@@ -323,6 +323,11 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let makes = format!("makes {} more, each {by} further", copies.len());
             [format!("Repeat {name}"), makes]
         }
+        KernelCommand::MirrorBody { copy, mirror, .. } => {
+            let along = format!("along {}", mirror.axis.name());
+            let makes = copy.map(|_| format!("makes {}, {along}", listed(&row.others)));
+            [format!("Mirror {name}"), makes.unwrap_or(along)]
+        }
         KernelCommand::MoveBody { by, .. } => [format!("Move {name}"), distances(*by, unit)],
         KernelCommand::SnapToFloor { .. } => [format!("Snap {name} to floor"), nothing()],
         KernelCommand::FilletEdges { radius, .. } => {
@@ -454,6 +459,7 @@ mod tests {
     use crate::viewport::blends::{Blend, BlendRef};
     use crate::viewport::changes::{End, Size};
     use crate::viewport::finish::{Coat, Material};
+    use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
     use crate::viewport::wedge::Slope;
@@ -724,6 +730,22 @@ mod tests {
             millimetre(repeated),
             "Repeat box 1 | makes 2 more, each X -80 mm further"
         );
+        let mirrored = |copy: Option<BodyId>| {
+            let command = KernelCommand::MirrorBody {
+                body: BodyId(6),
+                copy,
+                mirror: Mirror {
+                    axis: Axis::X,
+                    by: 180.0,
+                },
+            };
+            let mut row = row(0, command, RowState::InEffect);
+            row.others = copy.map(|_| "box 2".to_owned()).into_iter().collect();
+            describe(&row, UNIT).join(" | ")
+        };
+        let image = mirrored(Some(BodyId(7)));
+        assert_eq!(image, "Mirror box 1 | makes box 2, along X");
+        assert_eq!(mirrored(None), "Mirror box 1 | along X");
         let combined = |operation, tools: &[&str]| {
             let command = KernelCommand::BooleanOp {
                 body: BodyId(6),

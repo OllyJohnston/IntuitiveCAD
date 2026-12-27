@@ -15,6 +15,7 @@ use crate::viewport::changes::{Change, Size};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::mesh::Mesh;
+use crate::viewport::mirror::Mirror;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::Listed;
 use crate::viewport::timber::Mitre;
@@ -98,6 +99,12 @@ pub enum KernelCommand {
         copies: Vec<BodyId>,
         /// How far the first copy is from it, and each of the others from the one before.
         by: DVec3,
+    },
+    /// Makes a mirror image of `body`, either as a new one beside it or in its place.
+    MirrorBody {
+        body: BodyId,
+        copy: Option<BodyId>,
+        mirror: Mirror,
     },
     /// Shifts a body without changing anything else about it.
     MoveBody {
@@ -197,6 +204,25 @@ pub enum KernelCommand {
         bodies: Vec<BodyId>,
         path: PathBuf,
     },
+}
+
+/// Where a new body is that is like another one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placed {
+    /// This far from it.
+    Beside(DVec3),
+    Mirrored(Mirror),
+}
+
+impl Placed {
+    /// How a point of the other body goes to the same one of the new body: first through the matrix,
+    /// and then shifted.
+    pub fn motion(self, of: &FloorContact) -> (DMat3, DVec3) {
+        match self {
+            Self::Beside(by) => (DMat3::IDENTITY, by),
+            Self::Mirrored(mirror) => mirror.motion(of),
+        }
+    }
 }
 
 /// What to cut, and with what.
@@ -370,6 +396,7 @@ impl KernelCommand {
             | Self::SetMaterial { body, .. }
             | Self::DuplicateBody { body, .. }
             | Self::RepeatBody { body, .. }
+            | Self::MirrorBody { body, .. }
             | Self::MoveBody { body, .. }
             | Self::SnapToFloor { body }
             | Self::FilletEdges { body, .. }
@@ -415,15 +442,27 @@ impl KernelCommand {
         }
     }
 
-    /// The body that this makes others like, if it does, and those others with how far each of them is
-    /// from it.
-    pub fn copies(&self) -> Option<(BodyId, Vec<(BodyId, DVec3)>)> {
+    /// The new body that this makes the mirror image of another, unless it is to be in place of that.
+    pub fn image(&self) -> Option<BodyId> {
         match self {
-            Self::DuplicateBody { body, of, by } => Some((*of, vec![(*body, *by)])),
+            Self::MirrorBody { copy, .. } => *copy,
+            _ => None,
+        }
+    }
+
+    /// The body that this makes others like, if it does, and those others with where they are.
+    pub fn copies(&self) -> Option<(BodyId, Vec<(BodyId, Placed)>)> {
+        match self {
+            Self::DuplicateBody { body, of, by } => Some((*of, vec![(*body, Placed::Beside(*by))])),
             Self::RepeatBody { body, copies, by } => {
-                let places = (1..).map(|count| *by * f64::from(count));
+                let places = (1..).map(|count| Placed::Beside(*by * f64::from(count)));
                 Some((*body, copies.iter().copied().zip(places).collect()))
             }
+            Self::MirrorBody {
+                body,
+                copy: Some(copy),
+                mirror,
+            } => Some((*body, vec![(*copy, Placed::Mirrored(*mirror))])),
             _ => None,
         }
     }
@@ -455,6 +494,7 @@ impl KernelCommand {
             _ => &[],
         };
         own.chain(used)
+            .chain(self.image())
             .chain(self.cut())
             .chain(repeated.iter().copied())
     }
@@ -491,6 +531,7 @@ impl KernelCommand {
             Self::SetMaterial { .. } => "SetMaterial",
             Self::DuplicateBody { .. } => "DuplicateBody",
             Self::RepeatBody { .. } => "RepeatBody",
+            Self::MirrorBody { .. } => "MirrorBody",
             Self::MoveBody { .. } => "MoveBody",
             Self::SnapToFloor { .. } => "SnapToFloor",
             Self::FilletEdges { .. } => "FilletEdges",

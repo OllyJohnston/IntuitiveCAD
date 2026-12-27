@@ -1,10 +1,10 @@
 //! The strip above the toolbar while a row is being made of a body.
 
-use egui::{Button, Id, Rect, RichText, Sense, Ui, Vec2};
+use egui::{Button, Id, Rect, Response, RichText, Sense, Ui, Vec2};
 
 use super::counter::Counter;
 use super::join_marks::green;
-use super::move_strip::takes_typing;
+use super::move_strip::{takes_typing, type_in_next};
 use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use super::{length_box, to_color};
 use crate::repeating::{FEWEST, Fit, MOST};
@@ -78,7 +78,13 @@ fn tell(ui: &mut Ui, shown: &Shown) {
     ui.add_space(PART_GAP);
     ui.label(format!("Makes {} more", shown.number - 1));
     ui.add_space(PART_GAP);
-    let fit = match shown.fit {
+    tell_fit(ui, shown.fit);
+    ui.label(RichText::new("Drag the last one").weak());
+}
+
+/// Says so if one is up against the next, or in its way.
+pub(super) fn tell_fit(ui: &mut Ui, fit: Fit) {
+    let fit = match fit {
         Fit::Apart => None,
         Fit::Closed => Some((green(), "No gap")),
         Fit::Overlapping => Some((to_color(OVERHANG_COLOR), "They may overlap")),
@@ -89,7 +95,22 @@ fn tell(ui: &mut Ui, shown: &Shown) {
         ui.colored_label(color, words);
         ui.add_space(PART_GAP);
     }
-    ui.label(RichText::new("Drag the last one").weak());
+}
+
+/// Shows a length by its name, and returns what was typed for it. `is_to_type` says to start with that.
+pub(super) fn length(
+    ui: &mut Ui,
+    (name, hint): (&str, &str),
+    value: Value,
+    unit: LengthUnit,
+    is_to_type: bool,
+) -> (Response, Option<f64>) {
+    let name = ui.label(name).on_hover_text(hint);
+    if is_to_type {
+        type_in_next(ui);
+    }
+    let (number, typed) = length_box::live(ui, value.length, value.limits, unit);
+    (number.labelled_by(name.id).on_hover_text(hint), typed)
 }
 
 fn fill_in(
@@ -133,20 +154,15 @@ fn fill_in(
     entered.turns_round = flip.clicked();
 
     ui.add_space(NUMBER_PART_GAP);
-    let mut length = |ui: &mut Ui, name: &str, hint: &str, value: Value| {
-        let name = ui.label(name).on_hover_text(hint);
-        let (number, typed) = length_box::live(ui, value.length, value.limits, unit);
-        let number = number.labelled_by(name.id).on_hover_text(hint);
-        numbers.push(&number);
-        (number, typed)
-    };
     let hint = "The space between one and the next. The overall size follows from it.";
     let gap;
-    (gap, entered.gap) = length(ui, "Gap", hint, shown.gap);
+    (gap, entered.gap) = length(ui, ("Gap", hint), shown.gap, unit, false);
+    numbers.push(&gap);
     ui.add_space(NUMBER_PART_GAP);
     let hint = "From the outside of the first to the outside of the last. The gap follows from it.";
     let overall;
-    (overall, entered.overall) = length(ui, "Overall", hint, shown.overall);
+    (overall, entered.overall) = length(ui, ("Overall", hint), shown.overall, unit, false);
+    numbers.push(&overall);
 
     ui.add_space(NUMBER_PART_GAP);
     let boxes = [&number, &gap, &overall];

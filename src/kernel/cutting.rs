@@ -284,6 +284,7 @@ mod tests {
     use super::super::protocol::{Boolean, KernelCommand, KernelResult, RowState};
     use super::*;
     use crate::viewport::finish::{Coat, Material};
+    use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
 
     const TOOL: BodyId = BodyId(0);
@@ -523,6 +524,44 @@ mod tests {
         }
         cut(&mut modeler, None, &[1]);
         assert_close(volume(&modeler, COPY), whole - 2.0 * HOLE);
+    }
+
+    #[test]
+    fn one_board_of_a_mirrored_merged_body_can_be_cut_where_the_mirror_put_it() {
+        // The middle layer sticks out to one side, so that it matters which way round they are.
+        let middle = cuboid(
+            SECOND,
+            DVec3::new(0.0, 0.0, 18.0),
+            DVec3::new(160.0, 100.0, 18.0),
+        );
+        for copy in [None, Some(COPY)] {
+            let mirror = KernelCommand::MirrorBody {
+                body: FIRST,
+                copy,
+                mirror: Mirror {
+                    axis: Axis::X,
+                    by: 400.0,
+                },
+            };
+            let edits = [
+                layer(1),
+                middle.clone(),
+                layer(3),
+                merge(&[SECOND, BodyId(3)]),
+            ];
+            let drills = drill(DVec3::new(510.0, 50.0, -5.0), 70.0);
+            let mut modeler = modeler(edits.into_iter().chain([mirror, drills]));
+            let body = copy.unwrap_or(FIRST);
+            let whole = volume(&modeler, body);
+            let found = checked(&mut modeler, None, &[]).bites;
+            assert_eq!(found.len(), 3, "{copy:?}");
+            cut(&mut modeler, None, &[0, 2]);
+            assert_close(volume(&modeler, body), whole - HOLE);
+            // Only the middle one goes as far as this.
+            assert_done(&modeler.execute(drill(DVec3::new(420.0, 50.0, -5.0), 70.0)));
+            let found = checked(&mut modeler, None, &[]).bites;
+            assert_eq!(found.len(), 1, "{copy:?}");
+        }
     }
 
     #[test]

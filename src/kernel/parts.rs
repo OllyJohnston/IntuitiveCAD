@@ -30,8 +30,15 @@ pub struct Edit<'a> {
 /// Where something has gone to since, without changing its size.
 #[derive(Clone, Copy)]
 struct Motion {
+    /// This makes a mirror image of it as well if it was mirrored.
     turn: DMat3,
     by: DVec3,
+}
+
+impl From<(DMat3, DVec3)> for Motion {
+    fn from((turn, by): (DMat3, DVec3)) -> Self {
+        Self { turn, by }
+    }
 }
 
 impl Motion {
@@ -230,9 +237,16 @@ impl Assemblies {
             self.pivots.insert(step, pivot - before.contact.middle());
         }
         if let Some((of, copies)) = command.copies() {
-            for (body, by) in copies {
-                let copied = self.all.get(&of).map(|original| original.copied(by));
-                self.all.extend(copied.map(|copy| (body, copy)));
+            let mut bodies = command.numbers().zip(from);
+            let made = bodies.find(|(body, _)| *body == of);
+            let made = made.and_then(|(_, made)| made.as_ref());
+            if let Some((original, made)) = self.all.get(&of).zip(made) {
+                let copies = copies.into_iter().map(|(body, placed)| {
+                    let motion = placed.motion(&made.contact).into();
+                    (body, original.copied(motion))
+                });
+                let copies: Vec<_> = copies.collect();
+                self.all.extend(copies);
             }
             return;
         }
@@ -398,8 +412,8 @@ impl Assembly {
         })
     }
 
-    /// What there is to know of a copy this far away.
-    fn copied(&self, by: DVec3) -> Self {
+    /// What there is to know of a copy that has gone there.
+    fn copied(&self, motion: Motion) -> Self {
         let holes = self.holes.iter().cloned();
         let holes = holes.map(|hole| HoleMade {
             is_copy: true,
@@ -411,7 +425,7 @@ impl Assembly {
             is_resized: self.is_resized,
             holes: holes.collect(),
         };
-        copy.shift(by);
+        copy.carry(motion);
         copy
     }
 
@@ -468,9 +482,12 @@ impl Assembly {
             KernelCommand::MoveBody { by, .. } => self.shift(*by),
             KernelCommand::SnapToFloor { .. } => self.shift(before.contact.to_floor()),
             KernelCommand::RotateBody { rotation, .. } => {
-                if let Some((turn, by)) = rotation.motion(&before.mesh, &before.contact) {
-                    self.carry(Motion { turn, by });
+                if let Some(motion) = rotation.motion(&before.mesh, &before.contact) {
+                    self.carry(motion.into());
                 }
+            }
+            KernelCommand::MirrorBody { mirror, .. } => {
+                self.carry(mirror.motion(&before.contact).into());
             }
             KernelCommand::SetMaterial { coat, .. } => {
                 let own = OwnBox::of(&before.mesh, &before.contact);

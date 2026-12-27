@@ -35,6 +35,7 @@ use crate::kernel::protocol::{
 };
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
+use crate::mirror_image::MirrorImage;
 use crate::mitring::Mitring;
 use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover, length_objection};
 use crate::paper::{self, PDF_FILES, Paper};
@@ -42,7 +43,7 @@ use crate::pivot::Pivot;
 use crate::project::{Errand, Now, Project, Reply, Wish};
 use crate::recent::Recent;
 use crate::redraw::{NextRedraw, event_needs_redraw};
-use crate::repeating::Repeating;
+use crate::repeating::{self, Repeating};
 use crate::selection::{Edit, Selected, Selection};
 use crate::setup::Setup;
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
@@ -51,7 +52,7 @@ use crate::support::{Support, without_marks};
 use crate::trials::{Trial, Trials};
 use crate::ui;
 use crate::ui::angle_marks::{corners_shown, light_corner};
-use crate::ui::body_menu::{BodyMenu, Choice, Hollow, Overlap, Spot, Target};
+use crate::ui::body_menu::{BodyMenu, Choice, Hollow, Overlap, Side, Spot, Target};
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::cut_strip::{Cut, Cutting};
 use crate::ui::drag_label::DragLabel;
@@ -71,15 +72,15 @@ use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
     cut_list, cut_outline, cut_strip, edge_marks, edge_numbers, floor_tags, history_list,
-    hole_strip, measure_lines, merge_strip, mitre_marks, move_arrows, move_strip, notices,
-    repeat_strip, shape_strip, size_handles, stats_readout, toolbar,
+    hole_strip, measure_lines, merge_strip, mirror_strip, mitre_marks, move_arrows, move_strip,
+    notices, repeat_strip, shape_strip, size_handles, stats_readout, toolbar,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::blends::{self, Blend, BlendRef, Border, EdgeRef, SharpEdge};
 use crate::viewport::camera::{Camera, millimetres_per_pixel_at_unit_depth};
-use crate::viewport::changes::Change;
+use crate::viewport::changes::{Change, End};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
@@ -92,9 +93,10 @@ use crate::viewport::joins::{self, Join};
 use crate::viewport::landing::points_near;
 use crate::viewport::landmarks::{self, Kind, Landmark};
 use crate::viewport::mesh::Mesh;
+use crate::viewport::mirror;
 use crate::viewport::navigation::{Click, Navigator, Over};
 use crate::viewport::picking::{Aim, Part, Ray, body_under, edge_near, part_under, surface_under};
-use crate::viewport::renderer::{GpuMesh, Scene, SceneRenderer, View};
+use crate::viewport::renderer::{Ghost, GhostKind, GpuMesh, Scene, SceneRenderer, View};
 use crate::viewport::rings::{self, Rings, reach_of};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sheet::{Pointing, Sheet};
@@ -325,17 +327,15 @@ enum Held {
     BlendDot,
     /// The hole being changed, anywhere in it.
     Hole,
-    /// The last one of the row being made, or its arrow, near a point on it.
-    LastCopy(DVec3),
+    /// The last one of the row being made, or its arrow, or else the mirror, near a point on it.
+    Row(repeating::Hold, DVec3),
 }
 
 impl Held {
     fn grip(self) -> Option<Grip> {
         match self {
             Self::Body(grip, _) => Some(grip),
-            Self::Pivot | Self::EndEdge(..) | Self::BlendDot | Self::Hole | Self::LastCopy(_) => {
-                None
-            }
+            Self::Pivot | Self::EndEdge(..) | Self::BlendDot | Self::Hole | Self::Row(..) => None,
         }
     }
 }
@@ -375,10 +375,12 @@ struct Session {
     /// Which hole the menu was opened on, and one being changed.
     finder: Finder,
     digging: Option<Digging>,
-    /// The row being made of a body, if there is one.
+    /// The row being made of a body, or its mirror image, if there is one.
     repeating: Option<Repeating>,
     /// The one that the kernel was asked for, until it is there.
     repeated: Option<Repeating>,
+    /// What the latest of those shows, if that was a mirror image.
+    image: Option<MirrorImage>,
     /// The bodies shown as that would leave them.
     dug: Vec<BodyId>,
     trials: Trials,
@@ -481,6 +483,7 @@ impl Session {
             digging: None,
             repeating: None,
             repeated: None,
+            image: None,
             dug: Vec::new(),
             trials: Trials::default(),
             support: Support::default(),
@@ -588,7 +591,11 @@ impl Session {
                     self.mover.refuse(row.body(), message);
                 }
             }
-            if is_rebuilt {
+            if !is_rebuilt {
+                // One that was flipped over is there by itself.
+                self.repeated
+                    .take_if(|row| !row.makes_more() && bodies.contains(&row.body()));
+            } else {
                 self.repeated = None;
                 // The body may be somewhere else now, or gone.
                 if self.repeating.take().is_some() {
@@ -886,9 +893,9 @@ impl Session {
                         digging.grab(ray, on);
                     }
                 }
-                (Held::LastCopy(near), _) => {
+                (Held::Row(by, near), _) => {
                     if let Some(row) = &mut self.repeating {
-                        row.grab(near, ray);
+                        row.grab(by, near, ray);
                     }
                 }
                 (Held::EndEdge(side, near), sizes) => {
@@ -1007,7 +1014,7 @@ impl Session {
             }
             Edit::Cut => None,
             Edit::Hole => self.is_on_hole(cursor).then_some(Held::Hole),
-            Edit::Repeat => self.last_copy_under(cursor, index).map(Held::LastCopy),
+            Edit::Repeat | Edit::Mirror => self.row_under(cursor, index),
             Edit::Blend => {
                 let dot = dot_of(self.edging.as_ref()?, &self.bodies)?;
                 let at = camera.pixel_of(dot, viewport)?;
@@ -1032,25 +1039,33 @@ impl Session {
         grip.is_some_and(|grip| nearest.is_none_or(|nearest| grip <= nearest + IN_FRONT))
     }
 
-    /// Where the pointer is on the last copy of the body at `index`, or on the arrow beside that.
-    fn last_copy_under(&self, cursor: DVec2, index: usize) -> Option<DVec3> {
-        let row = self.repeating.as_ref()?;
+    /// What the pointer could take the row of the body at `index` by: the last one, the arrow beside that,
+    /// or the mirror.
+    fn row_under(&self, cursor: DVec2, index: usize) -> Option<Held> {
+        use repeating::Hold::{Last, Mirror};
+        let row = self.repeating.as_ref().filter(|row| row.makes_more())?;
         let (camera, viewport) = (self.navigator.camera(), self.viewport());
         let scale = self.window.scale_factor();
         let arrow = row_arrow(row, Seen { camera, viewport }, scale);
         if let Some(arrow) = handle_under(arrow.as_slice(), cursor, scale) {
-            return Some(arrow.base);
+            return Some(Held::Row(Last, arrow.base));
         }
         let ray = camera.ray(cursor, viewport);
-        let meshes = self.bodies.meshes();
+        let shown = row_shown(row, self.image.as_ref(), &self.bodies, index);
         let moved = Ray {
             origin: ray.origin - row.last(),
             ..ray
         };
-        let distance = meshes[index].nearest_to(moved)?;
+        let last = shown.mesh.nearest_to(moved);
+        let glass = shown.glass;
+        let glass = glass.and_then(|(image, away)| image.glass.nearest_to(ray, away));
+        let holds = [(Last, last), (Mirror, glass)].into_iter();
+        let holds = holds.filter_map(|(hold, distance)| Some((hold, distance?)));
+        let (hold, distance) = holds.min_by(|(_, a), (_, b)| a.total_cmp(b))?;
+        let meshes = self.bodies.meshes();
         let in_front = body_under(ray, meshes).and_then(|body| meshes[body].nearest_to(ray));
         let is_clear = in_front.is_none_or(|front| distance <= front + IN_FRONT);
-        is_clear.then(|| ray.at(distance))
+        is_clear.then(|| Held::Row(hold, ray.at(distance)))
     }
 
     /// A drilled hole that the pointer is in, though nothing of the body may be under it there, and
@@ -1171,8 +1186,8 @@ impl Session {
         }
     }
 
-    /// Takes the last copy in hand to where the pointer is, up against the one before it or as far as
-    /// some other body if that is near.
+    /// Takes the last copy to where the pointer takes the row, up against the one before it or as far
+    /// as some other body if that is near.
     fn drag_row(&mut self) {
         let index = self.edited().map(|edited| edited.index);
         let (snap, unit) = (self.snap(), self.setup.sheet.unit);
@@ -1189,9 +1204,10 @@ impl Session {
         let share = share_on_screen(camera, viewport, at, reach).filter(|_| snap.is_on);
         let pulled = share.and_then(|share| {
             let seen = Seen { camera, viewport };
-            let shown = self.bodies.shown(index);
+            let shown = row_shown(row, self.image.as_ref(), &self.bodies, index);
+            let shown = (shown.mesh, shown.contact);
             let around = surroundings_of(&self.bodies, index, shown, seen);
-            let position = sizes_of(&self.bodies, index).position;
+            let position = position_of(shown.0, shown.1);
             let wanted = position + along * last;
             let other = around.pull(wanted, &[along], &share);
             let other = other.map(|pulled| (pulled.to - position).dot(along));
@@ -1206,7 +1222,8 @@ impl Session {
 
     /// Gives up on a row once something else is being done.
     fn follow_repeating(&mut self) {
-        let edited = self.edited().filter(|edited| edited.edit == Edit::Repeat);
+        let is_row = |edited: &Edited| matches!(edited.edit, Edit::Repeat | Edit::Mirror);
+        let edited = self.edited().filter(is_row);
         let body = edited.map(|edited| edited.body);
         self.repeating.take_if(|row| Some(row.body()) != body);
     }
@@ -1219,17 +1236,11 @@ impl Session {
         };
         self.selection.end_edit();
         if row.objection().is_none() {
-            let copies = self.shapes.number(row.more());
+            let copies = self.shapes.number(row.new_bodies());
             self.mover.forget_failure();
             self.kernel.send(row.command(copies));
             self.repeated = Some(row);
         }
-    }
-
-    /// The place of the body that a row is being made of, and how far from it each copy is.
-    fn row_shown(&self) -> Option<(usize, Vec<DVec3>)> {
-        let row = self.repeating.as_ref().or(self.repeated.as_ref())?;
-        Some((self.bodies.index_of(row.body())?, row.places()))
     }
 
     /// Puts everything back once a hole is not being changed any more.
@@ -1712,7 +1723,8 @@ impl Session {
             let is_cutting = edited.is_some_and(|edited| edited.edit == Edit::Cut);
             let is_digging = edited.is_some_and(|edited| edited.edit == Edit::Hole);
             // What is done to the object as a whole, with handles and where it touches others.
-            let is_repeating = edited.is_some_and(|edited| edited.edit == Edit::Repeat);
+            let is_repeating =
+                edited.is_some_and(|edited| matches!(edited.edit, Edit::Repeat | Edit::Mirror));
             let handled = edited.filter(|_| !is_cutting && !is_digging && !is_repeating);
             if let Some(Edited { body, .. }) = edited.filter(|_| is_cutting) {
                 let shown = cutting_with(&self.carver, body, &self.past.names);
@@ -1740,6 +1752,28 @@ impl Session {
                     digging.set(number, length);
                 }
                 is_edit_done = entered.is_done;
+                if entered.is_cancelled {
+                    self.selection.end_edit();
+                }
+            } else if let Some(row) = self
+                .repeating
+                .as_mut()
+                .filter(|row| is_repeating && row.is_mirrored())
+            {
+                let shown = mirrored(row, &self.past.names);
+                let enter = &mut self.enter_sizes;
+                let (space, entered) = mirror_strip::show(ctx, bar, &shown, unit, enter);
+                strip = space;
+                if let Some(makes_copy) = entered.makes_copy {
+                    row.set_makes_more(makes_copy);
+                }
+                if let Some(between) = entered.between {
+                    row.set_gap(between);
+                }
+                if let Some(overall) = entered.overall {
+                    row.set_overall(overall);
+                }
+                is_row_done = entered.is_done;
                 if entered.is_cancelled {
                     self.selection.end_edit();
                 }
@@ -1977,8 +2011,8 @@ impl Session {
             } else if let Some(row) = self.repeating.as_ref().filter(|row| row.is_held())
                 && let Some(Edited { index, .. }) = edited
             {
-                let (mesh, contact) = self.bodies.shown(index);
-                let last = Change::Move(row.last()).apply(mesh, contact);
+                let shown = row_shown(row, self.image.as_ref(), &self.bodies, index);
+                let last = Change::Move(row.last()).apply(shown.mesh, shown.contact);
                 if let Some((mesh, contact)) = &last {
                     let (last, seen) = ((mesh, contact), Seen { camera, viewport });
                     let found: Vec<_> = joins_of(last, Some(index), &self.bodies).collect();
@@ -2255,8 +2289,12 @@ impl Session {
                 let depth = camera.sight_to(near.midpoint(far)).length();
                 let beside =
                     ROW_LINE_GAP * scale * depth * millimetres_per_pixel_at_unit_depth(viewport);
-                let arrow = row_arrow(row, seen, scale);
-                let is_lit = row.is_held() || matches!(hovered, Some(Held::LastCopy(_)));
+                let arrow = row_arrow(row, seen, scale).filter(|_| row.makes_more());
+                let hovered_by = match hovered {
+                    Some(Held::Row(by, _)) => Some(by),
+                    _ => None,
+                };
+                let is_lit = row.held_by().or(hovered_by) == Some(repeating::Hold::Last);
                 let lit = arrow.filter(|_| is_lit).map(|arrow| arrow.axis);
                 taken.extend(move_arrows::show(ctx, arrow.as_slice(), lit, None));
                 let measures = row.measures(camera.eye(), beside);
@@ -2425,7 +2463,32 @@ impl Session {
         } else {
             self.light_edges(&mut guides, cursor, listed, size.as_dvec2());
         }
-        let (original, copies) = self.row_shown().unwrap_or_default();
+        let row = self.repeating.as_ref().or(self.repeated.as_ref());
+        let row = row.and_then(|row| {
+            let index = self.bodies.index_of(row.body())?;
+            let shown = row_shown(row, self.image.as_ref(), &self.bodies, index);
+            // What is flipped over is not there any more, but for its edges.
+            Some((shown, (!row.makes_more()).then_some(index)))
+        });
+        let flipped = row.as_ref().and_then(|(_, flipped)| *flipped);
+        let new = self.preview.iter().map(|preview| Ghost {
+            mesh: &preview.upload,
+            kind: GhostKind::New,
+            places: &[DVec3::ZERO],
+        });
+        let copies = row.iter().map(|(shown, _)| Ghost {
+            mesh: shown.upload,
+            kind: GhostKind::Copy,
+            places: &shown.places,
+        });
+        let mirrors = row.iter().filter_map(|(shown, _)| shown.glass.as_ref());
+        let mirrors = mirrors.map(|(image, away)| Ghost {
+            mesh: &image.glass_upload,
+            kind: GhostKind::Mirror,
+            places: slice::from_ref(away),
+        });
+        let ghosts: Vec<_> = new.chain(copies).chain(mirrors).collect();
+        let cutter = self.edited().filter(|_| self.is_cutting());
         self.scene.draw(
             &self.gpu.queue,
             &mut encoder,
@@ -2435,12 +2498,8 @@ impl Session {
                 bodies: self.bodies.uploads(),
                 selected: &selected,
                 // Its faces would cover the lines that show what goes.
-                only_edges: self
-                    .edited()
-                    .filter(|_| self.is_cutting())
-                    .map(|it| it.index),
-                preview: self.preview.as_ref().map(|preview| &preview.upload),
-                copies: (original, &copies),
+                only_edges: cutter.map(|it| it.index).or(flipped),
+                ghosts: &ghosts,
                 guides: &guides,
             },
         );
@@ -2569,9 +2628,13 @@ impl Session {
         let around = made
             .zip(face)
             .map_or(0, |(borders, face)| blends::around(borders, face).count());
-        let blended = shown.zip(face).and_then(|(((mesh, _), _), face)| {
+        let blended = shown.as_ref().zip(face).and_then(|(((mesh, _), _), face)| {
             let mut blends = mesh.blends.iter();
             blends.find(|blended| blended.faces.contains(&face))
+        });
+        let side = shown.zip(face).map(|(((mesh, _), _), face)| {
+            let side = mirror::facing(mesh, face);
+            side.map_or_else(Side::Unfit, |(axis, end)| Side::Square(axis, end))
         });
         let near = self.bodies.index_of(on.body);
         let near = near.map(|index| self.point_at(click.cursor, index));
@@ -2583,6 +2646,7 @@ impl Session {
             edge: edge.map(|(_, edge)| edge),
             around,
             blended: blended.map(|blended| (blended.blending.blend, blended.run.len())),
+            side: side.unwrap_or_default(),
             ..self.spot_beside(on.body)
         };
         self.look_for_hole(hollow);
@@ -2671,10 +2735,30 @@ impl Session {
         let bounds = self.bodies.contacts()[index].bounds;
         let (sheet, unit) = (&self.setup.sheet, self.setup.sheet.unit);
         let row = Repeating::start(body, bounds, sheet.sheet(WorkPlane::XY), unit);
-        self.repeating = Some(row);
+        self.start_row(row, Edit::Repeat);
+    }
+
+    /// Starts making the mirror image of a body, with the mirror facing its side at that end.
+    fn start_mirroring(&mut self, body: BodyId, facing: (Axis, End)) {
+        let Some(index) = self.bodies.index_of(body) else {
+            return;
+        };
+        let shown = self.bodies.shown(index);
+        self.image = MirrorImage::new(&self.gpu.device, facing.0, shown);
+        if self.image.is_none() {
+            return;
+        }
+        let (sheet, unit) = (&self.setup.sheet, self.setup.sheet.unit);
+        let sheet = sheet.sheet(WorkPlane::XY);
+        let pair = Repeating::mirror(body, shown.1.bounds, facing, sheet, unit);
+        self.start_row(pair, Edit::Mirror);
+    }
+
+    fn start_row(&mut self, row: Repeating, edit: Edit) {
         MaterialPanel::close(self.egui.egui_ctx());
         self.mover.forget_failure();
-        self.selection.start_edit(body, Edit::Repeat);
+        self.selection.start_edit(row.body(), edit);
+        self.repeating = Some(row);
         self.tools.select = true;
         self.enter_sizes = true;
     }
@@ -2863,6 +2947,7 @@ impl Session {
                 object_list::start_naming(self.egui.egui_ctx(), body, &self.past.names);
             }
             (Choice::Repeat, Some(body)) => self.start_repeating(body),
+            (Choice::Mirror(axis, end), Some(body)) => self.start_mirroring(body, (axis, end)),
             (Choice::Duplicate, Some(body)) => self.duplicate(body),
             (Choice::Delete, Some(body)) => self.delete(body),
         }
@@ -3222,12 +3307,26 @@ impl Session {
         if self.digging.is_some() {
             return;
         }
-        if let Some((original, copies)) = self.row_shown() {
-            let own: Vec<_> = meshes[original].pieces_of(Part::Whole).collect();
-            let edges = copies.into_iter();
-            let edges = edges.flat_map(|by| own.iter().map(move |ends| ends.map(|end| end + by)));
+        if let Some(row) = self.repeating.as_ref().or(self.repeated.as_ref())
+            && let Some(original) = self.bodies.index_of(row.body())
+        {
+            let shown = row_shown(row, self.image.as_ref(), &self.bodies, original);
+            let edges = |mesh: &Mesh| mesh.pieces_of(Part::Whole).collect::<Vec<_>>();
+            let own = edges(shown.mesh);
+            if let Some((image, away)) = shown.glass {
+                guides.mark_mirror(camera, viewport, image.glass.outline(away));
+            }
+            // What is there afterwards stands out among what is not.
+            let before = edges(&meshes[original]).into_iter();
+            if !row.makes_more() {
+                guides.mark_copies(camera, viewport, before);
+                guides.light(camera, viewport, own.into_iter());
+                return;
+            }
+            let edges = shown.places.iter();
+            let edges = edges.flat_map(|&by| own.iter().map(move |ends| ends.map(|end| end + by)));
             guides.mark_copies(camera, viewport, edges);
-            guides.light(camera, viewport, own.iter().copied());
+            guides.light(camera, viewport, before);
             return;
         }
         if self.is_cutting() {
@@ -3437,6 +3536,56 @@ fn dug_out(digging: &Digging, names: &Names, refused: Option<&str>) -> hole_stri
         is_slanted: digging.is_slanted(),
         values: values.collect(),
         refused: refused.map(str::to_owned),
+    }
+}
+
+/// How a row that is not there yet is shown.
+struct RowShown<'a> {
+    /// What each one after the first looks like, where the first is.
+    mesh: &'a Mesh,
+    contact: &'a FloorContact,
+    upload: &'a GpuMesh,
+    /// How far from there they are.
+    places: Vec<DVec3>,
+    /// The mirror, if there is one, and how far that is from the middle of the body.
+    glass: Option<(&'a MirrorImage, DVec3)>,
+}
+
+/// How to show a row of the body at `index`, or its `image`.
+fn row_shown<'a>(
+    row: &Repeating,
+    image: Option<&'a MirrorImage>,
+    bodies: &'a Bodies<GpuMesh>,
+    index: usize,
+) -> RowShown<'a> {
+    let image = image.filter(|_| row.is_mirrored());
+    let (mesh, contact) = bodies.shown(index);
+    RowShown {
+        mesh: image.map_or(mesh, |image| &image.mesh),
+        contact: image.map_or(contact, |image| &image.contact),
+        upload: image.map_or(&bodies.uploads()[index], |image| &image.upload),
+        places: row.places(),
+        glass: image.map(|image| (image, row.last() / 2.0)),
+    }
+}
+
+/// What the strip says of a mirror image being made.
+fn mirrored(pair: &Repeating, names: &Names) -> mirror_strip::Shown {
+    let repeat_strip::Shown {
+        body,
+        gap,
+        overall,
+        fit,
+        objection,
+        ..
+    } = lined_up(pair, names);
+    mirror_strip::Shown {
+        body,
+        makes_copy: pair.makes_more(),
+        between: gap,
+        overall,
+        fit,
+        objection,
     }
 }
 
@@ -3713,7 +3862,8 @@ fn arrows_shown(
         | Edit::Blend
         | Edit::Cut
         | Edit::Hole
-        | Edit::Repeat => Vec::new(),
+        | Edit::Repeat
+        | Edit::Mirror => Vec::new(),
     }
 }
 
@@ -3893,9 +4043,7 @@ fn show_rings(
     let lit = hovered.and_then(|held| match held {
         Held::Pivot => Some(rings::Hold::Pivot),
         Held::Body(Grip::Ring(hinge), near) => Some(rings::Hold::Ring(hinge.axis, near)),
-        Held::Body(..) | Held::EndEdge(..) | Held::BlendDot | Held::Hole | Held::LastCopy(_) => {
-            None
-        }
+        Held::Body(..) | Held::EndEdge(..) | Held::BlendDot | Held::Hole | Held::Row(..) => None,
     });
     turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
 }

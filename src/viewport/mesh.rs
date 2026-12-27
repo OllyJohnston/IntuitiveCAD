@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
+use std::mem;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -214,6 +215,28 @@ impl Mesh {
         turned.frame = turned.frame.turned(turn, pivot);
         turned.carry_finishes(|finish| finish.turned(turn, pivot));
         turned
+    }
+
+    /// The image of the body in a mirror through a point, with its triangles still to be sorted.
+    pub fn mirrored(&self, reflection: DMat3, pivot: DVec3) -> Self {
+        let mut image = self.turned(reflection, pivot);
+        let (triangles, _) = image.indices.as_chunks_mut::<3>();
+        for [_, second, third] in triangles {
+            // Or they would look inwards.
+            mem::swap(second, third);
+        }
+        for border in &mut image.borders {
+            border.is_left = !border.is_left;
+        }
+        let goes_to = |point| pivot + reflection * (point - pivot);
+        if reflection * DVec3::Z == DVec3::Z {
+            let undersides = self.undersides.iter();
+            image.undersides = undersides.map(|ends| ends.map(goes_to)).collect();
+        }
+        let blends = self.blends.iter();
+        let blends = blends.map(|blended| blended.on(goes_to, reflection));
+        image.blends = blends.collect();
+        image
     }
 
     /// Puts what the faces are made of somewhere else, as their body goes there.

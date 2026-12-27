@@ -13,7 +13,9 @@ use glam::DVec3;
 use crate::kernel::protocol::Fit;
 use crate::merger::Verdict;
 use crate::units::LengthUnit;
+use crate::viewport::axes::Axis;
 use crate::viewport::blends::Blend;
+use crate::viewport::changes::End;
 use crate::viewport::floor_contact::Standing;
 use crate::viewport::landmarks::Landmark;
 
@@ -57,6 +59,8 @@ pub enum Choice {
     Rename,
     /// Make an even row of more like it.
     Repeat,
+    /// Make its mirror image, with the mirror facing this side of it.
+    Mirror(Axis, End),
     /// Make another one like it.
     Duplicate,
     /// Choose what it is made of.
@@ -126,6 +130,19 @@ pub struct Spot {
     pub blended: Option<(Blend, usize)>,
     /// What all that is selected is made of, in a word.
     pub material: &'static str,
+    pub side: Side,
+}
+
+/// What a mirror could face.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Side {
+    /// It was not a side that was right-clicked.
+    #[default]
+    Unknown,
+    /// One that no mirror square to an axis can face, and why not, in a few words.
+    Unfit(&'static str),
+    /// One that looks straight along an axis, by which end of the body it is.
+    Square(Axis, End),
 }
 
 impl BodyMenu {
@@ -207,6 +224,7 @@ fn rows(
         around,
         blended,
         material,
+        side,
         near: _,
     } = on;
     pad_rows(ui);
@@ -282,6 +300,7 @@ fn rows(
             row(Some(Choice::Material), "Material", material);
             row(None, "Rename", "One object at a time");
             row(None, "Repeat", "One object at a time");
+            row(None, "Mirror", "One object at a time");
             row(Some(Choice::ClearSelection), "Clear selection", "Esc");
             return chosen;
         }
@@ -316,6 +335,12 @@ fn rows(
     row(Some(Choice::Material), "Material", material);
     row(Some(Choice::Rename), "Rename", "");
     row(Some(Choice::Repeat), "Repeat", "");
+    let (mirror, aside) = match side {
+        Side::Unknown => (None, "Not on a side"),
+        Side::Unfit(reason) => (None, reason),
+        Side::Square(axis, end) => (Some(Choice::Mirror(axis, end)), ""),
+    };
+    row(mirror, "Mirror", aside);
     row(Some(Choice::Duplicate), "Duplicate", "Ctrl+D");
     row(Some(Choice::Delete), "Delete object", "Del");
     chosen
@@ -338,7 +363,7 @@ mod tests {
     use crate::viewport::landmarks::Kind;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
-    const AT: Pos2 = pos2(300.0, 150.0);
+    const AT: Pos2 = pos2(300.0, 120.0);
     const ON_FACE: Spot = Spot {
         near: DVec3::ZERO,
         face: Some(3),
@@ -349,6 +374,7 @@ mod tests {
         around: 4,
         blended: None,
         material: "Oak",
+        side: Side::Square(Axis::X, End::Max),
     };
 
     struct Rig {
@@ -407,6 +433,7 @@ mod tests {
             ("Material", Choice::Material),
             ("Rename", Choice::Rename),
             ("Repeat", Choice::Repeat),
+            ("Mirror", Choice::Mirror(Axis::X, End::Max)),
             ("Duplicate", Choice::Duplicate),
             ("Delete object", Choice::Delete),
         ] {
@@ -416,6 +443,25 @@ mod tests {
             rig.with(|screen, ui| screen.click(words, 0, ui));
             assert_eq!(rig.chosen, [choice]);
             assert!(!rig.screen.shows("Move"), "it stays open");
+        }
+    }
+
+    #[test]
+    fn a_side_that_no_mirror_can_face_says_why() {
+        for (side, reason) in [
+            (Side::Unknown, "Not on a side"),
+            (Side::Unfit("At an angle"), "At an angle"),
+        ] {
+            let mut rig = Rig::opened_at(AT);
+            let on = Spot {
+                side,
+                ..rig.menu.on
+            };
+            rig.menu.open(&rig.screen.ctx, AT, on);
+            rig.settle();
+            assert!(rig.screen.shows(reason));
+            rig.with(|screen, ui| screen.click("Mirror", 0, ui));
+            assert_eq!(rig.chosen, []);
         }
     }
 

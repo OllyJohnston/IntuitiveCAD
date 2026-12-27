@@ -49,6 +49,9 @@ const LIT_HALF_WIDTH: f32 = 1.6;
 const CUT_HALF_WIDTH: f32 = 1.2;
 /// Thin, as there can be a lot of them close together.
 const COPY_HALF_WIDTH: f32 = 0.5;
+/// The edges of a mirror, as an sRGB colour.
+const MIRROR_COLOR: [u8; 3] = [170, 210, 255];
+const MIRROR_HALF_WIDTH: f32 = 0.7;
 const CONTACT_HALF_WIDTH: f32 = 2.0;
 const GAP_HALF_WIDTH: f32 = 1.0;
 
@@ -176,6 +179,16 @@ impl Guides {
         lines: impl Iterator<Item = [DVec3; 2]>,
     ) {
         self.add_beneath(camera, viewport, lines, (ACCENT_COLOR, COPY_HALF_WIDTH));
+    }
+
+    /// Draws the edges of a mirror, beneath the guides that are there already.
+    pub fn mark_mirror(
+        &mut self,
+        camera: &Camera,
+        viewport: DVec2,
+        lines: impl Iterator<Item = [DVec3; 2]>,
+    ) {
+        self.add_beneath(camera, viewport, lines, (MIRROR_COLOR, MIRROR_HALF_WIDTH));
     }
 
     /// Draws what is about to be cut away, beneath the guides that are there already.

@@ -1,4 +1,5 @@
-//! Making a row of copies of a body, from asking for that until it is kept or given up.
+//! Making a row of copies of a body, or its mirror image, from asking for that until it is kept or given
+//! up.
 
 use glam::DVec3;
 
@@ -10,6 +11,7 @@ use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::End;
 use crate::viewport::measure::Measure;
+use crate::viewport::mirror::Mirror;
 use crate::viewport::picking::Ray;
 
 /// How few and how many there can be in a row, counting the one that is there already.
@@ -43,9 +45,38 @@ struct Row {
     spacing: Spacing,
 }
 
-/// The last one in hand.
+/// What there is in a row besides the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Others {
+    Copies,
+    /// Only one, which is the mirror image of the body.
+    Image,
+    /// None, as the body itself turns into its mirror image right where it stands.
+    Nothing,
+}
+
+/// What the row is dragged by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hold {
+    Last,
+    /// The mirror, which always stands halfway to the image.
+    Mirror,
+}
+
+impl Hold {
+    /// How far the last one goes for each millimetre that this goes.
+    fn pull(self) -> f64 {
+        match self {
+            Self::Last => 1.0,
+            Self::Mirror => 2.0,
+        }
+    }
+}
+
+/// The last one in hand, or the mirror.
 #[derive(Clone, Copy, Debug)]
 struct Held {
+    by: Hold,
     /// The point that stays under the pointer.
     from: DVec3,
     /// What to go back to.
@@ -68,6 +99,7 @@ pub struct Repeating {
     body: BodyId,
     /// The box around the body that is there already.
     bounds: Bounds,
+    others: Others,
     row: Row,
     held: Option<Held>,
 }
@@ -81,6 +113,7 @@ impl Repeating {
         let mut new = Self {
             body,
             bounds,
+            others: Others::Copies,
             row: Row {
                 number: FIRST_NUMBER,
                 along,
@@ -89,18 +122,71 @@ impl Repeating {
             },
             held: None,
         };
-        let is_on_sheet = |own: &Self| {
-            let axis = along as usize;
-            let last = own.last()[axis];
-            bounds[0][axis] + last >= sheet[0][axis] && bounds[1][axis] + last <= sheet[1][axis]
-        };
-        if !is_on_sheet(&new) {
+        if !new.ends_on(sheet) {
             new.turn_round();
-            if !is_on_sheet(&new) {
+            if !new.ends_on(sheet) {
                 new.turn_round();
             }
         }
         new
+    }
+
+    /// Starts on the mirror image of a body, with the mirror facing its side at that end of an axis.
+    /// The two start half as far apart as the body is long, if there is room for that.
+    pub fn mirror(
+        body: BodyId,
+        bounds: Bounds,
+        (along, end): (Axis, End),
+        sheet: Bounds,
+        unit: LengthUnit,
+    ) -> Self {
+        let size = bounds[1] - bounds[0];
+        let wide = tidy(size.max_element() / 2.0, unit);
+        let mut new = Self {
+            body,
+            bounds,
+            others: Others::Image,
+            row: Row {
+                number: 2,
+                along,
+                is_backwards: end == End::Min,
+                spacing: Spacing::Gap(wide),
+            },
+            held: None,
+        };
+        if !new.ends_on(sheet) {
+            new.set_gap(tidy(size[along as usize], unit).min(wide));
+        }
+        new
+    }
+
+    /// Whether the last one is on the sheet, as far as it goes along that.
+    fn ends_on(&self, sheet: Bounds) -> bool {
+        let axis = self.row.along as usize;
+        let [min, max] = self.end().2;
+        self.row.along == Axis::Z || (min[axis] >= sheet[0][axis] && max[axis] <= sheet[1][axis])
+    }
+
+    /// Whether it is about the mirror image of the body.
+    pub fn is_mirrored(&self) -> bool {
+        self.others != Others::Copies
+    }
+
+    /// Whether there will be more than the body itself.
+    pub fn makes_more(&self) -> bool {
+        self.others != Others::Nothing
+    }
+
+    /// Whether the mirror image is to be a new body, or else what the body itself turns into.
+    pub fn set_makes_more(&mut self, makes_more: bool) {
+        if self.is_mirrored() {
+            self.held = None;
+            self.others = if makes_more {
+                Others::Image
+            } else {
+                Others::Nothing
+            };
+        }
     }
 
     pub fn body(&self) -> BodyId {
@@ -111,9 +197,14 @@ impl Repeating {
         self.row.number
     }
 
-    /// How many more there are going to be.
-    pub fn more(&self) -> u32 {
+    /// How many there are going to be after the first.
+    fn more(&self) -> u32 {
         self.row.number - 1
+    }
+
+    /// How many bodies are going to be new.
+    pub fn new_bodies(&self) -> u32 {
+        if self.makes_more() { self.more() } else { 0 }
     }
 
     /// Whichever length was set last stays as it is.
@@ -204,8 +295,11 @@ impl Repeating {
         if self.row.is_backwards { -along } else { along }
     }
 
-    /// How far each new one is from the body.
+    /// How far each one that is not there yet is from the body.
     pub fn places(&self) -> Vec<DVec3> {
+        if !self.makes_more() {
+            return vec![DVec3::ZERO];
+        }
         let by = self.towards() * self.step();
         (1..self.row.number)
             .map(|count| by * f64::from(count))
@@ -214,7 +308,11 @@ impl Repeating {
 
     /// How far the last one is from the body.
     pub fn last(&self) -> DVec3 {
-        self.towards() * self.reach()
+        if self.makes_more() {
+            self.towards() * self.reach()
+        } else {
+            DVec3::ZERO
+        }
     }
 
     /// The side of the last one that looks away from the body, and the box around it.
@@ -232,11 +330,27 @@ impl Repeating {
     pub fn objection(&self) -> Option<&'static str> {
         let (_, _, bounds) = self.end();
         let furthest = bounds.map(|corner| corner.abs().max_element());
-        (furthest[0].max(furthest[1]) > REACH).then_some("That row would be too long.")
+        let is_too_far = furthest[0].max(furthest[1]) > REACH;
+        is_too_far.then_some(if self.is_mirrored() {
+            "That would be too far away."
+        } else {
+            "That row would be too long."
+        })
     }
 
-    /// What to ask of the kernel to make it, with a number for each new one.
+    /// What to ask of the kernel to make it, with a number for each new body.
     pub fn command(&self, copies: Vec<BodyId>) -> KernelCommand {
+        if self.is_mirrored() {
+            let axis = self.row.along;
+            return KernelCommand::MirrorBody {
+                body: self.body,
+                copy: copies.first().copied(),
+                mirror: Mirror {
+                    axis,
+                    by: self.last()[axis as usize],
+                },
+            };
+        }
         KernelCommand::RepeatBody {
             body: self.body,
             copies,
@@ -244,10 +358,11 @@ impl Repeating {
         }
     }
 
-    /// Takes hold of the last one near a point on it.
-    pub fn grab(&mut self, near: DVec3, ray: Ray) {
+    /// Takes hold of the last one or the mirror near a point on it.
+    pub fn grab(&mut self, by: Hold, near: DVec3, ray: Ray) {
         let along = self.row.along.direction();
         self.held = Some(Held {
+            by,
             from: nearest_on_line(near, along, ray).unwrap_or(near),
             before: self.row,
         });
@@ -257,8 +372,13 @@ impl Repeating {
         self.held.is_some()
     }
 
+    /// What it is held by.
+    pub fn held_by(&self) -> Option<Hold> {
+        self.held.map(|held| held.by)
+    }
+
     /// Where the pointer takes the last one, as how far along the axis from the body, and the point
-    /// that it is held by.
+    /// that the row is held by.
     pub fn aimed_at(&self, ray: Ray) -> Option<(f64, DVec3)> {
         let held = self.held?;
         let along = self.row.along.direction();
@@ -267,7 +387,8 @@ impl Repeating {
             row: held.before,
             ..self.clone()
         };
-        Some(((before.last() + at - held.from).dot(along), at))
+        let gone = (at - held.from) * held.by.pull();
+        Some(((before.last() + gone).dot(along), at))
     }
 
     /// Where the last one would be with all of them up against each other, on the side of `last`.
@@ -298,6 +419,9 @@ impl Repeating {
     /// Its gap, unless there is none, and its overall size. They are along edges on the side of a
     /// viewer, the second of them this far beside it so that both can be told apart.
     pub fn measures(&self, eye: DVec3, beside: f64) -> Vec<Measure> {
+        if !self.makes_more() {
+            return Vec::new();
+        }
         let along = self.row.along;
         let way = along as usize;
         let (across, other) = match along {
@@ -386,7 +510,11 @@ mod tests {
 
     /// Drags the last one from one place to another in whole steps.
     fn drag(row: &mut Repeating, from: f64, to: f64) {
-        row.grab(DVec3::new(from, 200.0, 20.0), down_at(from));
+        drag_by(row, Hold::Last, from, to);
+    }
+
+    fn drag_by(row: &mut Repeating, by: Hold, from: f64, to: f64) {
+        row.grab(by, DVec3::new(from, 200.0, 20.0), down_at(from));
         let (last, _) = row.aimed_at(down_at(to)).expect("in front");
         row.put_last(row.in_steps(last, steps(), UNIT));
         row.let_go(false);
@@ -457,7 +585,7 @@ mod tests {
         drag(&mut row, -300.0, 10.0);
         assert!(row.last().x.abs() >= 2.0 * LEAST_STEP * 0.999);
         assert_eq!(row.fit(), Fit::Overlapping);
-        row.grab(DVec3::new(0.0, 200.0, 20.0), down_at(0.0));
+        row.grab(Hold::Last, DVec3::new(0.0, 200.0, 20.0), down_at(0.0));
         row.put_last(300.0);
         row.let_go(true);
         assert!(row.overall() < 100.0, "back where it was");
@@ -472,6 +600,80 @@ mod tests {
         assert_eq!(row.measures(DVec3::splat(900.0), 10.0).len(), 1);
         row.set_gap(-5.0);
         assert_eq!((row.fit(), row.overall()), (Fit::Overlapping, 280.0));
+    }
+
+    /// The left side of a case, 18 mm thick, with a mirror facing one of its sides.
+    fn side(facing: End, sheet: Bounds) -> Repeating {
+        let bounds = [DVec3::ZERO, DVec3::new(18.0, 300.0, 700.0)];
+        Repeating::mirror(BodyId(1), bounds, (Axis::X, facing), sheet, UNIT)
+    }
+
+    fn mirror_of(row: &Repeating, copies: Vec<BodyId>) -> (Option<BodyId>, Mirror) {
+        match row.command(copies) {
+            KernelCommand::MirrorBody { body, copy, mirror } => {
+                assert_eq!(body, BodyId(1));
+                (copy, mirror)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Where the mirror stands, which is halfway from the middle of the side.
+    fn stands_at(pair: &Repeating) -> f64 {
+        9.0 + pair.last().x / 2.0
+    }
+
+    #[test]
+    fn a_mirror_faces_the_side_that_was_chosen() {
+        for (facing, way) in [(End::Max, 1.0), (End::Min, -1.0)] {
+            let mut pair = side(facing, SHEET);
+            assert_eq!((pair.gap(), pair.fit()), (250.0, Fit::Apart));
+            pair.set_overall(800.0);
+            assert_eq!(pair.gap(), 764.0);
+            assert_eq!(pair.places(), [DVec3::X * 782.0 * way]);
+
+            let (copy, mirror) = mirror_of(&pair, vec![BodyId(7)]);
+            assert_eq!(copy, Some(BodyId(7)));
+            assert_eq!((mirror.axis, mirror.by), (Axis::X, 782.0 * way));
+            assert_eq!(pair.new_bodies(), 1);
+        }
+        // Closer by where it would end up beside the sheet.
+        let narrow = [SHEET[0], DVec3::new(100.0, 500.0, 0.0)];
+        assert_eq!(side(End::Max, narrow).gap(), 20.0);
+        let mut far = side(End::Max, SHEET);
+        far.set_gap(99_999.0);
+        assert_eq!(far.objection(), Some("That would be too far away."));
+    }
+
+    #[test]
+    fn dragging_the_mirror_takes_the_image_twice_as_far() {
+        let mut pair = side(End::Max, SHEET);
+        pair.set_overall(400.0);
+        drag_by(&mut pair, Hold::Mirror, 200.0, 250.0);
+        assert_eq!((pair.overall(), stands_at(&pair)), (500.0, 250.0));
+        drag_by(&mut pair, Hold::Last, 490.0, 590.0);
+        assert_eq!((pair.overall(), stands_at(&pair)), (600.0, 300.0));
+        // Through the body to its other side.
+        drag_by(&mut pair, Hold::Mirror, 300.0, -100.0);
+        assert_eq!((pair.end().1, stands_at(&pair) < 0.0), (End::Min, true));
+    }
+
+    #[test]
+    fn without_a_copy_the_body_turns_round_where_it_stands() {
+        let mut pair = side(End::Max, SHEET);
+        let gap = pair.gap();
+        pair.set_makes_more(false);
+        assert_eq!((pair.new_bodies(), pair.places()), (0, vec![DVec3::ZERO]));
+        assert_eq!(pair.last(), DVec3::ZERO);
+        assert!(pair.measures(DVec3::splat(900.0), 10.0).is_empty());
+        let (copy, mirror) = mirror_of(&pair, vec![]);
+        assert_eq!((copy, mirror.by), (None, 0.0));
+        pair.set_makes_more(true);
+        assert_eq!((pair.gap(), pair.new_bodies()), (gap, 1));
+        // There is no such thing for a row.
+        let mut row = slats();
+        row.set_makes_more(false);
+        assert_eq!(row.places().len(), 4);
     }
 
     #[test]

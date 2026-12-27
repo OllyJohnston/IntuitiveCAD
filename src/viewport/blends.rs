@@ -5,9 +5,10 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 use std::ops::Range;
 use std::sync::Arc;
 
-use glam::{DVec2, DVec3};
+use glam::{DMat3, DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
+use super::mirror::is_reflected;
 use super::outline::{self, Side};
 
 /// Points closer together than this many millimetres are the same.
@@ -101,6 +102,29 @@ pub struct Blended {
 }
 
 impl Blended {
+    /// The same on a body that is somewhere else, with where each point of it is then. If `turn` makes
+    /// a mirror image of it, the edges between two faces come in another order.
+    pub fn on(&self, goes_to: impl Fn(DVec3) -> DVec3, turn: DMat3) -> Self {
+        let mut after = self.clone();
+        let is_image = is_reflected(turn);
+        for border in after.borders() {
+            border.look = turn * border.look;
+            border.is_left ^= is_image;
+            for place in border.places() {
+                *place = goes_to(*place);
+            }
+        }
+        if is_image {
+            let before = Arc::clone(&after.before);
+            for edge in after.blending.edges.iter_mut().chain(&mut after.run) {
+                let same = edge_at(&self.before, *edge);
+                let same = same.and_then(|same| ref_to(&before, same.number));
+                *edge = same.unwrap_or(*edge);
+            }
+        }
+        after
+    }
+
     /// What went round the faces, to put it somewhere else along with the body.
     pub fn borders(&mut self) -> &mut Vec<Border> {
         Arc::make_mut(&mut self.before)

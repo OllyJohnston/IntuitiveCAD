@@ -14,6 +14,7 @@ use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size, rise};
 use crate::viewport::finish::{Coat, Finish};
 use crate::viewport::frame::{Frame, OwnBox};
+use crate::viewport::mirror::{is_reflected, reflection};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::stretch::Stretch;
 use crate::viewport::timber::{Reseat, TOO_SHORT, Timber};
@@ -412,6 +413,31 @@ impl Shape {
         })
     }
 
+    /// The image of the body in a mirror square to an axis, which is this far along that. It has no
+    /// face or edge in common with the body either.
+    pub fn mirrored(&self, axis: Axis, at: f64) -> Outcome<Self> {
+        // Checked first, as the library stops the whole program if it cannot do this.
+        check_point(axis.direction() * at)?;
+        Ok(self.image(axis, at))
+    }
+
+    fn image(&self, axis: Axis, at: f64) -> Self {
+        let pivot = axis.direction() * at;
+        let turn = reflection(axis);
+        let solid = self.solid.mirror(pivot, axis.direction());
+        let sharp = |blended: &Blends| {
+            let sharp = blended.sharp.image(axis, at);
+            blended.on(sharp, |point| pivot + turn * (point - pivot), turn, 1.0)
+        };
+        Self {
+            blended: self.blended.as_ref().map(sharp),
+            names: self.names.handed_over(&self.solid, &solid),
+            frame: self.frame.tipped(turn),
+            finishes: self.finishes_after(|finish| finish.turned(turn, pivot)),
+            solid,
+        }
+    }
+
     /// Works all the tools in at once, so that it does not matter in what order they are.
     pub fn combine(&self, tools: &[&Self], operation: Boolean) -> Outcome<Self> {
         let body = cadrum::Boolean::from(&self.solid);
@@ -513,6 +539,11 @@ impl Shape {
 
     /// The same body turned about the origin and then moved.
     pub fn carried(&self, turn: DMat3, by: DVec3) -> Self {
+        if is_reflected(turn) {
+            // The rest of it is a turn like any other.
+            let image = self.image(Axis::X, 0.0);
+            return image.carried(turn * reflection(Axis::X), by);
+        }
         let (axis, angle) = DQuat::from_mat3(&turn).to_axis_angle();
         let solid = self.solid.shallow().rotate(DVec3::ZERO, axis, angle);
         let goes = |finish: Finish| finish.turned(turn, DVec3::ZERO).moved(by);
@@ -1153,6 +1184,51 @@ mod tests {
         }
         assert_eq!(scaled.names.next_face, joined.names.next_face);
         assert_eq!(scaled.names.next_edge, joined.names.next_edge);
+    }
+
+    /// Checks that each face and edge of an image is that of the one with the same number.
+    fn assert_image(image: &Shape, of: &Shape, goes_to: impl Fn(DVec3) -> DVec3, turn: DMat3) {
+        assert_volume(image, of.solid.volume());
+        assert_eq!(image.names.faces.len(), of.names.faces.len());
+        assert_eq!(image.names.edges.len(), of.names.edges.len());
+        for face in of.solid.iter_face() {
+            let same = image.face(of.names.faces[&face.id()]).expect("there");
+            assert!((same.area() - face.area()).abs() < EXACT);
+            let (at, look) = face.project(face.center());
+            let (image_at, image_look) = same.project(goes_to(at));
+            assert!(image_at.abs_diff_eq(goes_to(at), EXACT), "{image_at}");
+            assert!(image_look.abs_diff_eq(turn * look, EXACT), "{image_look}");
+        }
+        for edge in of.solid.iter_edge() {
+            let same = image.edge(of.names.edges[&edge.id()]).expect("there");
+            let ends = [edge.start_point(), edge.end_point()].map(&goes_to);
+            let [from, to] = [same.start_point(), same.end_point()];
+            let is_at = |[a, b]: [DVec3; 2]| from.distance(a) + to.distance(b) < EXACT;
+            assert!(is_at(ends) || is_at([ends[1], ends[0]]));
+        }
+    }
+
+    #[test]
+    fn an_image_has_every_number_where_the_mirror_puts_it_and_still_looks_outwards() {
+        let ways = [(Axis::X, 70.0), (Axis::Y, 0.0), (Axis::Z, -12.5)];
+        for shape in [joined(), ramp(), rod(4.0, 30.0)] {
+            for (axis, at) in ways {
+                let turn = reflection(axis);
+                let shift = axis.direction() * 2.0 * at;
+                let image = shape.mirrored(axis, at).expect("not far");
+                assert_image(&image, &shape, |point| turn * point + shift, turn);
+                assert_eq!(image.names.next_face, shape.names.next_face);
+                assert_eq!(image.names.next_edge, shape.names.next_edge);
+                let back = image.mirrored(axis, at).expect("not far");
+                assert_image(&back, &shape, |point| point, DMat3::IDENTITY);
+                // Wherever it has gone to since.
+                let turned = DMat3::from_rotation_z(0.7) * turn;
+                let by = DVec3::new(3.0, 40.0, -9.0);
+                let carried = shape.carried(turned, by);
+                assert_image(&carried, &shape, |point| turned * point + by, turned);
+            }
+        }
+        assert!(joined().mirrored(Axis::X, 1e9).is_err());
     }
 
     #[test]

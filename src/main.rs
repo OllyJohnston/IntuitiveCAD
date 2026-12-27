@@ -15,6 +15,7 @@ mod gpu;
 mod grid;
 mod kernel;
 mod merger;
+mod mirror_image;
 mod mitring;
 mod mover;
 mod paper;

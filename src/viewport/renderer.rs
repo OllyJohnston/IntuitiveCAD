@@ -36,6 +36,8 @@ const BODY_TINT: f32 = 0.45;
 /// How solid a body looks before it is put in place.
 const PREVIEW_OPACITY: f32 = 0.45;
 const COPY_OPACITY: f32 = 0.6;
+/// Next to nothing, as there is a lot to see behind it.
+const MIRROR_OPACITY: f32 = 0.14;
 
 /// What a corner of a triangle is made of, beside the [`Vertex`] itself.
 #[repr(C)]
@@ -196,11 +198,27 @@ pub struct Scene<'a> {
     pub selected: &'a [(usize, Part)],
     /// The place of a body among them that only its edges are drawn of, so that it hides nothing.
     pub only_edges: Option<usize>,
-    /// A body not put in place yet, which is see-through.
-    pub preview: Option<&'a GpuMesh>,
-    /// The place of a body among them, and how far from it each copy is that is about to be made.
-    pub copies: (usize, &'a [DVec3]),
+    /// What is not there yet, in the order to draw it in.
+    pub ghosts: &'a [Ghost<'a>],
     pub guides: &'a Guides,
+}
+
+/// Something see-through.
+#[derive(Clone, Copy)]
+pub struct Ghost<'a> {
+    pub mesh: &'a GpuMesh,
+    pub kind: GhostKind,
+    /// How far from where the mesh is it is to be seen, which can be in several places.
+    pub places: &'a [DVec3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GhostKind {
+    /// A body not put in place yet.
+    New,
+    /// One made after another, which shows what it is made of.
+    Copy,
+    Mirror,
 }
 
 /// What sets a whole body apart from the others.
@@ -233,17 +251,18 @@ impl Look {
         opacity: 1.0,
         offset: Vec3::ZERO,
     };
-    const PREVIEW: Self = Self {
-        opacity: PREVIEW_OPACITY,
-        tint: 1.0,
-        ..Self::PLAIN
-    };
-
-    /// A copy shows what it is made of, unlike the body itself, which is selected.
-    fn copied(by: DVec3) -> Self {
+    /// One of the bodies that are not there yet. A copy shows what it is made of, unlike the body itself,
+    /// which is selected.
+    fn ghost(kind: GhostKind, place: DVec3) -> Self {
+        let (opacity, tint) = match kind {
+            GhostKind::New => (PREVIEW_OPACITY, 1.0),
+            GhostKind::Copy => (COPY_OPACITY, 0.0),
+            GhostKind::Mirror => (MIRROR_OPACITY, 0.0),
+        };
         Self {
-            opacity: COPY_OPACITY,
-            offset: by.as_vec3(),
+            opacity,
+            tint,
+            offset: place.as_vec3(),
             ..Self::PLAIN
         }
     }
@@ -276,7 +295,7 @@ pub struct SceneRenderer {
     outlines: wgpu::RenderPipeline,
     view: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// One for each body, then one for the preview, and one for each copy.
+    /// One for each body, and then one for each place of whatever is not there yet.
     looks: wgpu::Buffer,
     guides: GuideRenderer,
 }
@@ -402,13 +421,11 @@ impl SceneRenderer {
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(1, self.looks.slice(..));
         pass.set_pipeline(&self.previews);
-        let last = scene.bodies.len() as u32;
-        if let Some(preview) = scene.preview {
-            preview.draw_faces(&mut pass, last..last + 1);
-        }
-        let (original, copies) = scene.copies;
-        if let Some(original) = scene.bodies.get(original).filter(|_| !copies.is_empty()) {
-            original.draw_faces(&mut pass, last + 1..last + 1 + copies.len() as u32);
+        let mut first = scene.bodies.len() as u32;
+        for ghost in scene.ghosts {
+            let next = first + ghost.places.len() as u32;
+            ghost.mesh.draw_faces(&mut pass, first..next);
+            first = next;
         }
         self.guides.draw_lines(queue, &mut pass, scene.guides);
     }
@@ -418,8 +435,10 @@ impl SceneRenderer {
         for &(body, part) in scene.selected {
             looks[body] = Look::lit(part);
         }
-        looks.push(Look::PREVIEW);
-        looks.extend(scene.copies.1.iter().copied().map(Look::copied));
+        looks.extend(scene.ghosts.iter().flat_map(|ghost| {
+            let places = ghost.places.iter();
+            places.map(|place| Look::ghost(ghost.kind, *place))
+        }));
         let bytes: &[u8] = bytemuck::cast_slice(&looks);
         if self.looks.size() < bytes.len() as wgpu::BufferAddress {
             self.looks = look_buffer(&self.device, looks.len().next_power_of_two());
@@ -586,12 +605,21 @@ pub mod test_support {
             let mut encoder = gpu.device.create_command_encoder(&Default::default());
             renderer.set_view(&gpu.queue, View::new(camera, viewport));
             let preview = preview.map(|body| GpuMesh::upload(&gpu.device, body));
+            let new = preview.iter().map(|mesh| Ghost {
+                mesh,
+                kind: GhostKind::New,
+                places: &[DVec3::ZERO],
+            });
+            let copies = meshes.first().map(|mesh| Ghost {
+                mesh,
+                kind: GhostKind::Copy,
+                places: copies,
+            });
             let scene = Scene {
                 bodies: &meshes,
                 selected: if bodies.is_empty() { &[] } else { selected },
                 only_edges: only_edges.filter(|_| !bodies.is_empty()),
-                preview: preview.as_ref(),
-                copies: (0, copies),
+                ghosts: &new.chain(copies).collect::<Vec<_>>(),
                 guides,
             };
             renderer.draw(&gpu.queue, &mut encoder, &targets, &view, &scene);
@@ -678,8 +706,7 @@ mod tests {
                 bodies: &uploaded,
                 selected: &[],
                 only_edges: None,
-                preview: None,
-                copies: (0, &[]),
+                ghosts: &[],
                 guides: &Guides::default(),
             },
         );

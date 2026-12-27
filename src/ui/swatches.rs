@@ -79,8 +79,7 @@ fn picture(
         bodies: &[board],
         selected: &[],
         only_edges: None,
-        preview: None,
-        copies: (0, &[]),
+        ghosts: &[],
         guides: &Guides::default(),
     };
     scene.draw(&gpu.queue, &mut encoder, targets, &view, &scene_shown);

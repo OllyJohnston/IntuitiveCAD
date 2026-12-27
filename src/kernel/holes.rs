@@ -106,6 +106,7 @@ mod tests {
     use crate::viewport::axes::Axis;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::mesh::Mesh;
+    use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
 
     const TOOL: BodyId = BodyId(0);
@@ -389,6 +390,82 @@ mod tests {
         move_hole(&mut modeler, FIRST, DVec3::X * 40.0);
         assert_stays(&modeler, COPY, before, "turned");
         assert!((removed(&modeler).solid.center() - was).length() > 39.0);
+    }
+
+    fn mirrored(copy: Option<BodyId>, axis: Axis, by: f64) -> KernelCommand {
+        KernelCommand::MirrorBody {
+            body: FIRST,
+            copy,
+            mirror: Mirror { axis, by },
+        }
+    }
+
+    #[test]
+    fn a_hole_in_a_mirrored_body_can_still_be_changed_and_goes_the_way_that_it_is_shown() {
+        for axis in Axis::ALL {
+            let mut modeler = drilled(-5.0, 45.0);
+            do_all(&mut modeler, [mirrored(None, axis, 0.0)]);
+            let place = |modeler: &Modeler| modeler.holes_of(FIRST)[0].removed.cutter();
+            let was = place(&modeler).solid.center();
+            let middle = DVec3::new(30.0, 25.0, 9.0);
+            let mut at = middle;
+            at[axis as usize] = BOARD[axis as usize] - middle[axis as usize];
+            assert!(
+                was.with_z(9.0).abs_diff_eq(at, 1e-6),
+                "{axis:?}: {was} {at}"
+            );
+            // It really is not there any more on the other side.
+            let own = modeler.body(FIRST).expect("there");
+            assert!(!own.shape.solid.contains(at), "{axis:?}");
+            assert_close(volume(&modeler, FIRST), BOARD.element_product() - HOLE);
+            let on = hole(
+                &mut modeler,
+                FIRST,
+                (at + DVec3::X * 10.0).to_array(),
+                -DVec3::X,
+            );
+            assert!((on.contact.middle() - was).length() < 1e-6, "{axis:?}");
+            let by = DVec3::new(7.0, 4.0, 0.0);
+            let reshape = Reshape {
+                by: on.turn.transpose() * by,
+                sizes: vec![(Size::Diameter(Axis::Z), 16.0)],
+                clearance: None,
+            };
+            do_all(&mut modeler, [change(&on, HoleEdit::Reshape(reshape))]);
+            let now = place(&modeler).solid.center();
+            assert!(now.abs_diff_eq(was + by, 1e-6), "{axis:?}: {now}");
+            assert_close(
+                volume(&modeler, FIRST),
+                BOARD.element_product() - 0.64 * HOLE,
+            );
+        }
+    }
+
+    #[test]
+    fn a_mirrored_copy_has_its_hole_on_the_other_side_and_that_follows_the_original() {
+        let mut modeler = drilled(-5.0, 45.0);
+        let copy = mirrored(Some(COPY), Axis::X, 200.0);
+        do_all(&mut modeler, [copy, turn(COPY, Axis::Z)]);
+        let before = bounds(&modeler, COPY);
+        let removed = |modeler: &Modeler| modeler.holes_of(COPY)[0].removed.cutter();
+        let was = removed(&modeler).solid.center();
+        let is_there = |modeler: &Modeler| {
+            let copy = modeler.body(COPY).expect("there");
+            !copy
+                .shape
+                .solid
+                .contains(removed(modeler).solid.center().with_z(9.0))
+        };
+        assert!(is_there(&modeler));
+        let at = was + DVec3::X * 10.0;
+        let in_copy = found(&mut modeler, COPY, at.with_z(9.0).to_array(), -DVec3::X);
+        assert_eq!(in_copy.expect_err("only a copy"), A_COPY);
+        move_hole(&mut modeler, FIRST, DVec3::X * 40.0);
+        assert_stays(&modeler, COPY, before, "turned");
+        // What went to the right goes to the left in the image, which was turned from there.
+        let now = removed(&modeler).solid.center();
+        assert!(now.abs_diff_eq(was - DVec3::Y * 40.0, 1e-6), "{was} {now}");
+        assert!(is_there(&modeler));
     }
 
     #[test]
