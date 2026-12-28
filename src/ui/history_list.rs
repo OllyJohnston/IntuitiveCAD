@@ -887,6 +887,7 @@ mod tests {
                 size,
                 called,
                 length: 45.0,
+                keeps_raised: true,
             };
             assert_eq!(millimetre(resize), expected);
         }

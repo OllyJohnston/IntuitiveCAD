@@ -216,10 +216,15 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             ..
         } => Shape::prism(outline, *sweep, *color),
         KernelCommand::ResizeBody {
-            body, size, length, ..
+            body,
+            size,
+            length,
+            keeps_raised,
+            ..
         } => {
             let body = there(body)?;
             let own = OwnBox::of(&body.mesh, &body.contact);
+            let own = if *keeps_raised { own } else { own.all_one() };
             body.shape.resize(&own, *size, *length)
         }
         KernelCommand::ScaleBody { body, factor } => {
@@ -238,7 +243,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         }
         KernelCommand::SlopeBody { body, slope } => {
             let body = there(body)?;
-            let own = OwnBox::of(&body.mesh, &body.contact);
+            let own = OwnBox::of(&body.mesh, &body.contact).all_one();
             match slope.applied(&body.mesh, &own) {
                 Some((size, length)) => body.shape.resize(&own, size, length),
                 None => Err(NOT_A_WEDGE.into()),
@@ -329,17 +334,21 @@ pub fn apply(made: Vec<(BodyId, Option<Rc<Body>>)>, bodies: &mut Bodies) {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::f64::consts::PI;
     use std::slice;
 
     use glam::Vec3;
 
-    use super::super::protocol::Boolean;
+    use super::super::protocol::{Boolean, CutOut, CutSite};
+    use super::super::shape::IN_THE_WAY;
     use super::*;
+    use crate::shape_maker::SIZE_LIMITS;
     use crate::viewport::axes::{Axis, WorkPlane};
     use crate::viewport::blends::{self, Blend, Blending};
     use crate::viewport::box_edges::Edge;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::cuts::Cut;
+    use crate::viewport::drawing::{Drawing, Figure, Pull};
     use crate::viewport::finish::{Coat, Finish, Material};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::joins;
@@ -1056,6 +1065,296 @@ mod tests {
         }
     }
 
+    /// A shape to draw on a board, by which ways it goes, its middle, and how far it is pulled.
+    type Shaped = ([DVec3; 3], [f64; 3], Figure, f64);
+
+    /// A pinned tenon at one end, a peg at the other, and a block on top that goes all the way across.
+    fn shapes() -> Vec<Shaped> {
+        let round = |radius| Figure::Circle { radius };
+        let (x, y, z) = (DVec3::X, DVec3::Y, DVec3::Z);
+        let block = Figure::Rectangle([20.0, 80.0]);
+        vec![
+            (
+                [y, z, x],
+                [120.0, 40.0, 9.0],
+                Figure::Rectangle([40.0, 10.0]),
+                30.0,
+            ),
+            ([x, y, z], [135.0, 40.0, 14.0], round(3.0), -10.0),
+            ([z, y, -x], [0.0, 30.0, 9.0], round(5.0), 12.0),
+            ([x, y, z], [50.0, 40.0, 18.0], block, 25.0),
+        ]
+    }
+
+    /// Two tenons at one end, of which the longer one is as thick as the board and has a peg on it.
+    fn twins() -> Vec<Shaped> {
+        let ways = [DVec3::Y, DVec3::Z, DVec3::X];
+        let thick = Figure::Rectangle([20.0, 18.0]);
+        vec![
+            (
+                ways,
+                [120.0, 15.0, 9.0],
+                Figure::Rectangle([20.0, 10.0]),
+                20.0,
+            ),
+            (ways, [120.0, 60.0, 9.0], thick, 30.0),
+            (
+                ways,
+                [150.0, 60.0, 9.0],
+                Figure::Circle { radius: 4.0 },
+                8.0,
+            ),
+        ]
+    }
+
+    fn board_with(shapes: Vec<Shaped>) -> Vec<KernelCommand> {
+        let min = DVec3::new(3.0, 4.0, 0.0);
+        let drawn = (2..).zip(shapes);
+        let drawn = drawn.map(|(cutter, (ways, middle, figure, by))| {
+            KernelCommand::CutWith(CutOut {
+                cutter: BodyId(cutter),
+                from: vec![CutSite {
+                    body: BODY,
+                    board: None,
+                }],
+                clearance: None,
+                drawn: Some(
+                    Drawing {
+                        ways,
+                        middle: min + DVec3::from(middle),
+                        figure,
+                        pull: Pull::By(by),
+                    }
+                    .into(),
+                ),
+                is_separate: false,
+                reshaped: Vec::new(),
+                rows: Vec::new(),
+            })
+        });
+        let board = cuboid(BODY, min, DVec3::new(120.0, 80.0, 18.0));
+        [board].into_iter().chain(drawn).collect()
+    }
+
+    #[test]
+    fn a_new_length_leaves_every_number_as_it_was() {
+        let numbers = |body: &Body| {
+            let names = &body.shape.names;
+            [&names.faces, &names.edges].map(|names| {
+                let mut names: Vec<_> = names.values().copied().collect();
+                names.sort_unstable();
+                names
+            })
+        };
+        for shapes in [shapes(), twins()] {
+            let body = made(&board_with(shapes));
+            let own = OwnBox::of(&body.mesh, &body.contact);
+            let ends = [
+                (Axis::X, End::Max),
+                (Axis::X, End::Min),
+                (Axis::Z, End::Max),
+            ];
+            let mut ends = ends.to_vec();
+            ends.retain(|&(axis, end)| own.standing_out_at(axis, end) > 0.0);
+            assert!(!ends.is_empty());
+            for (axis, end) in ends {
+                let size = Size::Along(axis, end);
+                let grown = |body: &Body, by| Change::Resize {
+                    size,
+                    called: axis,
+                    length: size.within(&OwnBox::of(&body.mesh, &body.contact)) + by,
+                };
+                let longer = after(&body, &[grown(&body, 50.0)]);
+                let back = after(&longer, &[grown(&longer, -50.0)]);
+                for changed in [&longer, &back] {
+                    assert_eq!(numbers(changed), numbers(&body), "{size:?}");
+                    let next = |body: &Body| body.shape.names.next();
+                    assert_eq!(next(changed), next(&body), "{size:?}");
+                }
+                assert_same_shown((&back.mesh, &back.contact), &body, "there and back");
+            }
+        }
+    }
+
+    #[test]
+    fn a_body_with_shapes_drawn_out_is_shown_as_the_kernel_then_makes_it() {
+        let turns = [turn(Axis::Z, 30.0), turn(Axis::X, 20.0)];
+        assert_shown_as_made(&board_with(shapes()), &turns);
+        assert_shown_as_made(&board_with(twins()), &[]);
+    }
+
+    #[test]
+    fn what_is_drawn_out_stays_as_it_is_when_the_body_changes_length() {
+        let body = made(&board_with(shapes()));
+        let own = |body: &Body| OwnBox::of(&body.mesh, &body.contact);
+        let standing = [DVec3::X * 12.0, DVec3::new(30.0, 0.0, 25.0)];
+        let volume = |body: &Body| body.shape.solid.volume();
+        for (axis, end, length, across) in [
+            (Axis::X, End::Max, 212.0, 80.0 * 18.0),
+            (Axis::X, End::Max, 130.0, 80.0 * 18.0),
+            (Axis::X, End::Min, 212.0, 80.0 * 18.0),
+            (Axis::Z, End::Max, 55.0, 120.0 * 80.0),
+        ] {
+            let what = format!("{axis:?} {end:?} {length}");
+            let before = own(&body);
+            let size = Size::Along(axis, end);
+            let change = Change::Resize {
+                size,
+                called: axis,
+                length,
+            };
+            let longer = after(&body, &[change]);
+            let own = own(&longer);
+            assert!((size.within(&own) - length).abs() < 1e-6, "{what}");
+            let gained = volume(&longer) - volume(&body);
+            let by = length - size.within(&before);
+            assert!((gained - by * across).abs() < 1e-3, "{what}: {gained}");
+            for [found, depths] in [0, 1].map(|end| [own.standing_out[end], standing[end]]) {
+                assert!(found.abs_diff_eq(depths, 1e-6), "{what}: {found}");
+            }
+            // The pin hole goes along with the tenon that it is through.
+            let pin = |body: &Body| {
+                let mut rounds = body.mesh.rounds.iter();
+                rounds.find(|round| round.is_hole).expect("there").ends[0].x
+            };
+            let goes = if (axis, end) == (Axis::X, End::Max) {
+                by
+            } else {
+                0.0
+            };
+            assert!((pin(&longer) - pin(&body) - goes).abs() < 1e-6, "{what}");
+        }
+        let scaled = own(&after(&body, &[Change::Scale(2.0)]));
+        assert!(scaled.standing_out[1].abs_diff_eq(standing[1] * 2.0, 1e-6));
+    }
+
+    #[test]
+    fn a_rounded_board_keeps_its_tenon_whichever_came_first() {
+        let shapes = board_with(shapes());
+        let before = blended(&shapes[..1], Blend::Round, 1);
+        let drawn_later = carried_out(&shapes[1..], Bodies::from([(BODY, before)]));
+        for body in [drawn_later, blended(&shapes, Blend::Round, 4)] {
+            let own = |mesh: &Mesh, contact: &FloorContact| OwnBox::of(mesh, contact);
+            let was = own(&body.mesh, &body.contact);
+            assert!((was.standing_out[1].x - 30.0).abs() < 1e-6, "{was:?}");
+            let size = Size::Along(Axis::X, End::Max);
+            let change = Change::Resize {
+                size,
+                called: Axis::X,
+                length: 212.0,
+            };
+            let longer = after(&body, &[change]);
+            let gained = longer.shape.solid.volume() - body.shape.solid.volume();
+            let by = 212.0 - size.within(&was);
+            // A little less, for each edge that goes that way and is rounded.
+            assert!(
+                (gained / (by * 80.0 * 18.0) - 1.0).abs() < 0.005,
+                "{gained}"
+            );
+            let own = own(&longer.mesh, &longer.contact);
+            assert!((size.within(&own) - 212.0).abs() < 1e-6);
+            assert!((own.standing_out[1].x - 30.0).abs() < 1e-6, "{own:?}");
+        }
+    }
+
+    #[test]
+    fn a_tenon_on_an_end_that_was_rounded_all_around_stays_as_long_as_it_is() {
+        let shapes = board_with(shapes());
+        let rounded = blended(&shapes[..1], Blend::Round, 12);
+        let body = carried_out(&shapes[1..2], Bodies::from([(BODY, rounded)]));
+        let across = 80.0 * 18.0 - (4.0 - PI) * 2.0 * 2.0;
+        let volume = |body: &Body| body.shape.solid.volume();
+        for length in [151.0, 200.0, 100.0] {
+            let change = Change::Resize {
+                size: Size::Along(Axis::X, End::Max),
+                called: Axis::X,
+                length,
+            };
+            let longer = after(&body, &[change]);
+            let shown = change.apply(&body.mesh, &body.contact).expect("there");
+            assert_same_shown((&shown.0, &shown.1), &longer, "rounded");
+            let gained = volume(&longer) - volume(&body);
+            assert!(
+                (gained - (length - 150.0) * across).abs() < 1e-3,
+                "{gained}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_peg_lower_down_than_the_side_does_not_stand_out_there() {
+        let ways = [DVec3::X, DVec3::Y, DVec3::Z];
+        let step = Figure::Rectangle([40.0, 80.0]);
+        let peg = Figure::Circle { radius: 5.0 };
+        let body = made(&board_with(vec![
+            (ways, [20.0, 40.0, 18.0], step, -10.0),
+            (ways, [20.0, 40.0, 8.0], peg, 4.0),
+        ]));
+        let own = OwnBox::of(&body.mesh, &body.contact);
+        assert_eq!(own.standing_out[1].z, 0.0);
+    }
+
+    #[test]
+    fn the_board_needs_some_length_besides_what_stands_out() {
+        let shorter = |body: &Rc<Body>, end, length, keeps_raised| {
+            let edit = KernelCommand::ResizeBody {
+                body: BODY,
+                size: Size::Along(Axis::X, end),
+                called: Axis::X,
+                length,
+                keeps_raised,
+            };
+            let bodies = Bodies::from([(BODY, Rc::clone(body))]);
+            match work_out(&edit, &bodies, &Assemblies::default()) {
+                Err(Trouble::Failed(reason)) => reason,
+                _ => panic!("it is too short"),
+            }
+        };
+        let both = made(&board_with(shapes()[..3].to_vec()));
+        let one = made(&board_with(twins()[1..2].to_vec()));
+        for end in End::ALL {
+            let reason = "The parts standing out take 42 mm of that.";
+            assert_eq!(shorter(&both, end, 35.0, true), reason);
+            assert_eq!(shorter(&both, end, 42.0, true), reason);
+            let reason = "The part standing out takes 30 mm of that.";
+            assert_eq!(shorter(&one, end, 30.0, true), reason);
+        }
+        assert_eq!(shorter(&both, End::Max, 30.0, false), IN_THE_WAY);
+        // Down to the least there is, it is shown as it is then made.
+        for (body, standing) in [(&both, 42.0), (&one, 30.0)] {
+            for end in End::ALL {
+                let change = Change::Resize {
+                    size: Size::Along(Axis::X, end),
+                    called: Axis::X,
+                    length: standing + SIZE_LIMITS.0,
+                };
+                let shown = change.apply(&body.mesh, &body.contact).expect("there");
+                let exact = after(body, &[change]);
+                assert_same_shown((&shown.0, &shown.1), &exact, &format!("{change:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_resize_from_an_older_project_still_makes_the_tenon_longer() {
+        let resize = |length, keeps_raised| KernelCommand::ResizeBody {
+            body: BODY,
+            size: Size::Along(Axis::X, End::Max),
+            called: Axis::X,
+            length,
+            keeps_raised,
+        };
+        let mut example = board_with(shapes());
+        example.push(resize(182.0, false));
+        let old = made(&example);
+        let tenon = |body: &Body| OwnBox::of(&body.mesh, &body.contact).standing_out[1].x;
+        assert!((tenon(&old) - 50.0).abs() < 1e-6);
+        // From then on it stays that long.
+        let longer = [resize(200.0, true)];
+        let longer = carried_out(&longer, Bodies::from([(BODY, old)]));
+        assert!((tenon(&longer) - 50.0).abs() < 1e-6);
+    }
+
     fn assert_same_outline(shown: &Mesh, exact: &Mesh, what: &str) {
         let outline = |mesh: &Mesh| mesh.pieces().flat_map(|(_, ends)| ends).collect::<Vec<_>>();
         assert_same_points(&outline(shown), &outline(exact), what);
@@ -1065,6 +1364,9 @@ mod tests {
     fn assert_same_shown((mesh, contact): (&Mesh, &FloorContact), exact: &Body, what: &str) {
         let own = OwnBox::of(mesh, contact);
         let exact_own = OwnBox::of(&exact.mesh, &exact.contact);
+        for (shown, exact) in own.standing_out.iter().zip(&exact_own.standing_out) {
+            assert!(shown.abs_diff_eq(*exact, 1e-6), "{what}: {shown} {exact}");
+        }
         for end in 0..2 {
             let [shown, exact] = [contact, &exact.contact].map(|c| c.bounds[end]);
             assert!(shown.abs_diff_eq(exact, CLOSE), "{what}: {shown} {exact}");

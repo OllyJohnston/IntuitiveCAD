@@ -577,6 +577,7 @@ mod tests {
             size: Size::Along(Axis::X, End::Max),
             called: Axis::X,
             length: 150.0,
+            keeps_raised: true,
         };
         do_all(&mut modeler, [merge, copy, longer]);
         let in_copy = found(&mut modeler, COPY, [40.0, 225.0, 9.0], -DVec3::X);

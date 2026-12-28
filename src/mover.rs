@@ -9,7 +9,7 @@ use crate::shape_maker::SIZE_LIMITS;
 use crate::snap::Snap;
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
-use crate::viewport::changes::{Change, Size, slope};
+use crate::viewport::changes::{Change, Size, slope, taken_up};
 use crate::viewport::finish::Coat;
 use crate::viewport::frame::OwnBox;
 use crate::viewport::landmarks::{Kind, Landmark};
@@ -313,7 +313,9 @@ impl Carried {
                 snap.round(before + by.dot(outwards) * 2.0 / (1.0 + rise), unit)
             }
         };
-        let least = side.least.max(SIZE_LIMITS.0);
+        let standing_out: f64 = side.size.standing_out(&self.own).iter().sum();
+        let least = standing_out + SIZE_LIMITS.0;
+        let least = side.least.max(least);
         length.clamp(least, self.most_for(side.size).max(least))
     }
 
@@ -341,7 +343,7 @@ fn scale_limits(own: &OwnBox) -> [f64; 2] {
 
 /// Why a body cannot be changed that way, in words for the user.
 fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> {
-    let (least, most) = SIZE_LIMITS;
+    let least = SIZE_LIMITS.0;
     let after = change.own_box(sizes.own, sizes.position);
     let is_too_short = |mitres: Mitres| Timber::new(&after, mitres.along).shortest() < least;
     if after.mitres.is_some_and(is_too_short) {
@@ -351,11 +353,12 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
         // What they come to is put right as they are asked for.
         Change::Move(_) | Change::Rotate(_) | Change::Mitre(_) | Change::Coat(_) => true,
         Change::Resize { size, length, .. } => {
+            let objection = length_objection(length, size.standing_out(&sizes.own), unit);
             let side = sizes.sides.iter().find(|side| side.size == size);
-            if length >= least && side.is_some_and(|side| length < side.least) {
+            if objection.is_none() && side.is_some_and(|side| length < side.least) {
                 return Some("Another part of the object is in the way.".into());
             }
-            (least..=most).contains(&length)
+            return objection;
         }
         Change::Slope(slope) => return objection(slope.as_resize(&sizes.own), sizes, unit),
         Change::Scale(factor) => {
@@ -372,10 +375,14 @@ fn limits_in_words(unit: LengthUnit) -> String {
     format!("Sizes can be from {least} to {most}.")
 }
 
-/// Why nothing can be made this long, unless it can.
-pub fn length_objection(length: f64, unit: LengthUnit) -> Option<String> {
+/// Why nothing can be made this long with so much standing out at either end, unless it can.
+pub fn length_objection(length: f64, standing_out: [f64; 2], unit: LengthUnit) -> Option<String> {
     let (least, most) = SIZE_LIMITS;
-    (!(least..=most).contains(&length)).then(|| limits_in_words(unit))
+    if !(least..=most).contains(&length) {
+        return Some(limits_in_words(unit));
+    }
+    let taken: f64 = standing_out.iter().sum();
+    (taken > 0.0 && length < taken + least).then(|| taken_up(standing_out, unit))
 }
 
 #[derive(Debug, Default)]
@@ -1342,6 +1349,28 @@ mod tests {
     }
 
     #[test]
+    fn a_side_is_not_pushed_further_than_what_stands_out_at_either_end() {
+        let camera = Camera::close_up();
+        for (ends, standing) in [
+            ([0.0, 12.0], 12.0),
+            ([12.0, 0.0], 12.0),
+            ([5.0, 12.0], 17.0),
+        ] {
+            let mut sizes = block(DVec3::ZERO);
+            for (own, standing) in sizes.own.standing_out.iter_mut().zip(ends) {
+                own.x = standing;
+            }
+            let mut mover = Mover::default();
+            let side = side(Axis::X, End::Max);
+            mover.grab(BODY, side, &sizes, HELD, towards(&camera, HELD));
+            let far = HELD - DVec3::X * 200.0;
+            mover.carry(towards(&camera, far), plain(whole()));
+            let least = standing + SIZE_LIMITS.0;
+            assert_eq!(change(&mover), resize(Axis::X, End::Max, least));
+        }
+    }
+
+    #[test]
     fn the_side_of_a_cylinder_changes_all_of_its_diameter() {
         // Upright it grows both ways, but lying down only up from what it lies on.
         for (about, axis, share) in [
@@ -1493,5 +1522,11 @@ mod tests {
         }
         let reason = refused(resize(14.0), &sizes);
         assert_eq!(reason, "Another part of the object is in the way.");
+        sizes.own.standing_out[1].y = 12.0;
+        let reason = refused(resize(12.0), &sizes);
+        assert_eq!(reason, "The part standing out takes 1.2 cm of that.");
+        sizes.own.standing_out[0].y = 5.0;
+        let reason = refused(resize(14.0), &sizes);
+        assert_eq!(reason, "The parts standing out take 1.7 cm of that.");
     }
 }

@@ -16,6 +16,7 @@ mod raised;
 mod remake;
 mod shape;
 mod spares;
+mod standing;
 mod steps;
 mod tessellator;
 mod timeline;

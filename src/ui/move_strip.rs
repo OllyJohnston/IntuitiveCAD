@@ -233,6 +233,7 @@ pub(super) fn size_box(
         size,
         length,
         can_change,
+        ..
     } = listed;
     let number = ui.add_enabled_ui(can_change, |ui| {
         if starts {

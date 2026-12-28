@@ -136,6 +136,9 @@ pub struct OwnBox {
     pub reach: [DVec3; 2],
     /// How the ends of the body slope, if it is a timber with a mitre.
     pub mitres: Option<Mitres>,
+    /// How far in from the lowest and the highest corner those shapes begin that stand out there. When
+    /// the body changes length, they stay as they are.
+    pub standing_out: [DVec3; 2],
 }
 
 impl OwnBox {
@@ -147,6 +150,7 @@ impl OwnBox {
         let mitres = Mitres::of(mesh, own.frame, own.reach);
         Self {
             mitres: mitres.filter(|mitres| !mitres.is_square()),
+            standing_out: mesh.standing_out,
             ..own
         }
     }
@@ -168,6 +172,7 @@ impl OwnBox {
             frame,
             reach,
             mitres: None,
+            standing_out: [DVec3::ZERO; 2],
         })
     }
 
@@ -177,7 +182,30 @@ impl OwnBox {
             frame: Frame::default(),
             reach: bounds,
             mitres: None,
+            standing_out: [DVec3::ZERO; 2],
         }
+    }
+
+    /// The same box for a body that is all one, whatever was drawn out of it.
+    pub fn all_one(self) -> Self {
+        Self {
+            standing_out: [DVec3::ZERO; 2],
+            ..self
+        }
+    }
+
+    /// How much of the body at one end is only what stands out there.
+    pub fn standing_out_at(&self, axis: Axis, end: End) -> f64 {
+        self.standing_out[end as usize][axis as usize]
+    }
+
+    /// The same at both ends. There has to be something of the body left between them, unless they are
+    /// beside one another.
+    pub fn standing_out_along(&self, axis: Axis) -> [f64; 2] {
+        let [min, max] = self.reach;
+        let ends = End::ALL.map(|end| self.standing_out_at(axis, end));
+        let is_between = ends[0] + ends[1] < (max - min)[axis as usize];
+        if is_between { ends } else { [0.0; 2] }
     }
 
     /// The same box with the side at one end moved, so that it is this long.
@@ -327,6 +355,7 @@ mod tests {
     fn the_box_along_the_axes_just_holds_all_the_corners() {
         let own = OwnBox {
             mitres: None,
+            standing_out: [DVec3::ZERO; 2],
             frame: Frame::default().turned(turn(Axis::X, 30.0) * turn(Axis::Z, 200.0), DVec3::ONE),
             reach: [DVec3::new(-3.0, 0.0, 2.0), DVec3::new(8.0, 5.0, 4.0)],
         };

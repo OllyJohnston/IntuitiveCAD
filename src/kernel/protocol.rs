@@ -66,6 +66,10 @@ pub enum KernelCommand {
         /// The axis that it went most nearly along, which it is called after.
         called: Axis,
         length: f64,
+        /// Whether what was drawn out of the side that moves stays as long as it is. It did not in
+        /// projects from before the nineteenth version of their files.
+        #[serde(default, skip_serializing_if = "Not::not")]
+        keeps_raised: bool,
     },
     /// Makes all of a body this many times as big, keeping the point it is placed by.
     ScaleBody {
@@ -412,6 +416,7 @@ impl Change {
                 size,
                 called,
                 length,
+                keeps_raised: true,
             },
             Self::Scale(factor) => KernelCommand::ScaleBody { body, factor },
             Self::Rotate(rotation) => KernelCommand::RotateBody { body, rotation },
@@ -974,7 +979,7 @@ pub struct PartOf {
     pub id: PartId,
     /// What the user had called it by the time it was merged, if anything.
     pub given: Option<String>,
-    /// From before it was merged.
+    /// From before it was merged, but with what has been drawn out of it since.
     pub sizes: [Option<Listed>; 3],
     pub material: Option<Material>,
     /// In linear light, for one that is made of nothing in particular.

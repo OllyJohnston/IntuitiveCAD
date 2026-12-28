@@ -11,6 +11,8 @@ use super::together;
 use crate::viewport::axes::Axis;
 use crate::viewport::blends::{Border, RoundSide};
 use crate::viewport::box_edges;
+use crate::viewport::floor_contact::FloorContact;
+use crate::viewport::frame::OwnBox;
 use crate::viewport::mesh::{Mesh, OutlineVertex, Sharp, Vertex, bounds_of};
 use crate::viewport::round::Round;
 
@@ -117,6 +119,11 @@ fn mesh_in(shape: &Shape, detail: Tessellation) -> Result<Mesh, Error> {
     let is_level = |[from, to]: &[DVec3; 2]| (from.z - to.z).abs() < STRAIGHT;
     mesh.undersides = undersides.filter(is_level).collect();
     mesh.borders = borders_of(shape);
+    if !shape.names.raised.is_empty()
+        && let Some(contact) = FloorContact::of(&mesh)
+    {
+        mesh.standing_out = shape.standing_out(&OwnBox::of(&mesh, &contact));
+    }
     if let Some(blended) = &shape.blended {
         mesh.sharp = Some(sharp_of(blended)?);
         mesh.blends.clone_from(&blended.all);

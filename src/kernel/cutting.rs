@@ -126,7 +126,7 @@ fn reshaped(cutter: &Rc<Body>, changes: &[Reshape]) -> Outcome<Rc<Body>> {
     let mut cutter = Rc::clone(cutter);
     for Reshape { by, sizes, .. } in changes {
         for &(size, length) in sizes {
-            let own = OwnBox::of(&cutter.mesh, &cutter.contact);
+            let own = OwnBox::of(&cutter.mesh, &cutter.contact).all_one();
             let mut shape = cutter.shape.resize(&own, size, length)?;
             if let Size::Diameter(axis) = size {
                 // There is no floor under it that it would have to stay on.
@@ -808,6 +808,7 @@ mod tests {
             size: crate::viewport::changes::Size::Along(Axis::X, End::Max),
             called: Axis::X,
             length: 150.0,
+            keeps_raised: true,
         };
         let change = |edit: KernelCommand| KernelCommand::ChangePart {
             whole: FIRST,
@@ -866,6 +867,7 @@ mod tests {
             size: Size::Along(Axis::X, End::Max),
             called: Axis::X,
             length: 140.0,
+            keeps_raised: true,
         }));
         // The hole stays as it is. What it is cut from is told by the body itself from then on.
         assert_close(volume(&modeler, FIRST), 140.0 * 100.0 * 18.0 - HOLE);

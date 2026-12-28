@@ -177,6 +177,7 @@ impl Piece {
         let made = &self.made.shape;
         let more = raised.shape.carried(turn, by).looking_like(made);
         let larger = made.combine(&[&more], Boolean::Union);
+        let larger = larger.map(|larger| larger.with_raised(&more));
         match larger.and_then(Body::new) {
             Ok(larger) => self.made = larger,
             Err(reason) => log::warn!(reason; "A piece could not be made larger"),
@@ -406,8 +407,28 @@ impl Assemblies {
             let is_it: Vec<_> = assembly.boards().map(|(at, _)| at).collect();
             let boards = assembly.boards.iter_mut().zip(is_it);
             let boards = boards.filter(|(_, at)| site.board.is_none_or(|board| board == *at));
-            boards.for_each(|(piece, _)| piece.gain(raised));
+            for (piece, at) in boards {
+                piece.gain(raised);
+                // Later ones are copies, which cannot be changed by themselves.
+                let mut parts = assembly.parts.iter_mut();
+                if let Some(part) = parts.find(|part| at.nth == 0 && part.id == at.id) {
+                    part.made = Rc::clone(&piece.made);
+                }
+            }
         }
+    }
+
+    /// How much longer a part of a merged body is than it was when it went into that, for what has
+    /// been drawn out of it since.
+    pub fn gained(&self, whole: BodyId, part: PartId, axis: Axis) -> f64 {
+        let mut parts = self.all.get(&whole).into_iter().flat_map(|own| &own.parts);
+        parts.find(|own| own.id == part).map_or(0.0, |part| {
+            let [made, bare] = [&part.made, &part.bare].map(|body| {
+                let [min, max] = OwnBox::of(&body.mesh, &body.contact).reach;
+                (max - min)[axis as usize]
+            });
+            made - bare
+        })
     }
 
     fn piece(&self, step: StepId, body: BodyId, made: &Option<Rc<Body>>) -> Option<Piece> {

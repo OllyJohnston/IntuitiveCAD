@@ -735,6 +735,7 @@ mod tests {
             size,
             length,
             can_change: true,
+            standing_out: [0.0; 2],
         };
         let along = |axis, length| Some(listed(Size::Along(axis, End::Max), length));
         let sizes = if body == ROD {
@@ -958,6 +959,7 @@ mod tests {
                     size: Size::Along(axis, End::Max),
                     length,
                     can_change: true,
+                    standing_out: [0.0; 2],
                 })
             };
             PartOf {

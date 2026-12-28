@@ -104,6 +104,8 @@ pub struct Listed {
     pub length: f64,
     /// Whether there are flat or round sides to move.
     pub can_change: bool,
+    /// How much of it stands out at either end and stays as it is.
+    pub standing_out: [f64; 2],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +208,7 @@ impl Sizes {
                 size,
                 length: size.within(&self.own),
                 can_change: self.sides.iter().any(|side| side.size == size),
+                standing_out: size.standing_out(&self.own),
             })
         })
     }
@@ -297,8 +300,10 @@ fn side_at(
             .vertices
             .iter()
             .map(|vertex| depth(vertex.position.as_dvec3()));
-        let next = depths.filter(|&depth| depth >= rounding);
-        let least = size.within(own) - next.fold(f64::INFINITY, f64::min);
+        // What stands out goes along with it.
+        let standing = own.standing_out_at(axis, end);
+        let next = depths.filter(|&depth| depth >= standing + rounding);
+        let least = size.within(own) - next.fold(f64::INFINITY, f64::min) + standing;
         (size, middle?, least)
     } else if round.is_empty() {
         let middle = middle.or_else(|| {

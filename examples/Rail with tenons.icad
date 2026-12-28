@@ -1,0 +1,407 @@
+{
+ "format": "IntuitiveCAD project",
+ "version": 19,
+ "sheet": {
+  "size": [
+   2000.0,
+   2000.0
+  ],
+  "unit": "Millimetre",
+  "grid": "FollowsZoom",
+  "keep_proportions": false
+ },
+ "cuts": {
+  "blade": 3.0,
+  "sheets": []
+ },
+ "history": {
+  "steps": [
+   {
+    "id": 0,
+    "command": {
+     "CreateBox": {
+      "body": 0,
+      "min": [
+       -200.0,
+       -11.0,
+       0.0
+      ],
+      "size": [
+       400.0,
+       22.0,
+       90.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 1,
+    "command": {
+     "SetMaterial": {
+      "body": 0,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 2,
+    "command": {
+     "RenameBody": {
+      "body": 0,
+      "name": "Rail"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 3,
+    "command": {
+     "CreateBox": {
+      "body": 1,
+      "min": [
+       -150.0,
+       80.0,
+       0.0
+      ],
+      "size": [
+       300.0,
+       200.0,
+       18.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 4,
+    "command": {
+     "SetMaterial": {
+      "body": 1,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 5,
+    "command": {
+     "RenameBody": {
+      "body": 1,
+      "name": "Shelf with a block"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 6,
+    "command": {
+     "CutWith": {
+      "cutter": 2,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        200.0,
+        0.0,
+        45.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 40.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 7,
+    "command": {
+     "CutWith": {
+      "cutter": 3,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         -1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         -1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -200.0,
+        0.0,
+        45.0
+       ],
+       "figure": {
+        "Rectangle": [
+         10.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 40.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 8,
+    "command": {
+     "CutWith": {
+      "cutter": 4,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        220.0,
+        -5.0,
+        45.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.0
+        }
+       },
+       "pull": {
+        "By": -10.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 9,
+    "command": {
+     "CutWith": {
+      "cutter": 5,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -220.0,
+        -5.0,
+        45.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.0
+        }
+       },
+       "pull": {
+        "By": -10.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 10,
+    "command": {
+     "CutWith": {
+      "cutter": 6,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        0.0,
+        180.0,
+        18.0
+       ],
+       "figure": {
+        "Rectangle": [
+         80.0,
+         50.0
+        ]
+       },
+       "pull": {
+        "By": 30.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   }
+  ],
+  "turns": [
+   {
+    "Edit": 0
+   },
+   {
+    "Edit": 1
+   },
+   {
+    "Edit": 2
+   },
+   {
+    "Edit": 3
+   },
+   {
+    "Edit": 4
+   },
+   {
+    "Edit": 5
+   },
+   {
+    "Edit": 6
+   },
+   {
+    "Edit": 7
+   },
+   {
+    "Edit": 8
+   },
+   {
+    "Edit": 9
+   },
+   {
+    "Edit": 10
+   }
+  ],
+  "here": 11
+ }
+}

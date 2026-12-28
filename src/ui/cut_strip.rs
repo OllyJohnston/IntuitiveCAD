@@ -314,6 +314,7 @@ mod tests {
             size,
             length,
             can_change: true,
+            standing_out: [0.0; 2],
         };
         let across = listed(Size::Diameter(Axis::Z), 20.0);
         [

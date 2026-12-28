@@ -21,11 +21,13 @@ use super::protocol::{
     SpareCommand, SpareNews, StepId, Tried, Updated,
 };
 use super::raised;
-use super::shape::{Outcome, Shape, explain};
+use super::shape::{Outcome, Shape, check_length, explain};
 use super::spares::Spares;
 use super::steps::{Bodies, Body, Drawn, Made, apply, drafts, draw, inputs, try_out, work_out};
 use super::timeline::{Timeline, Trouble};
 use crate::setup::Setup;
+use crate::units::LengthUnit;
+use crate::viewport::changes::{Size, taken_up};
 
 /// Until there is a way to change what was drawn out of something.
 const GONE: &str = "That body is no longer there.";
@@ -360,6 +362,19 @@ impl Modeler {
             let since = self.timeline.turns_since(*cut).into_iter();
             let pivot = |turn| Some((turn, self.assemblies.pivot(turn)?));
             *turns = since.filter_map(pivot).collect();
+        }
+        if let KernelCommand::ResizeBody {
+            size: Size::Along(axis, _),
+            length,
+            ..
+        } = &mut edit
+        {
+            // The size is that of all of it, and what was drawn out of it comes later.
+            let gained = self.assemblies.gained(whole, part, *axis);
+            *length -= gained;
+            if gained > 0.0 && check_length(*length).is_err() {
+                return Err(taken_up([gained, 0.0], LengthUnit::Millimetre));
+            }
         }
         let is_moved_hole = matches!(
             &edit,
@@ -810,6 +825,7 @@ mod tests {
             size,
             called: axis,
             length,
+            keeps_raised: true,
         };
         KernelCommand::ChangePart {
             whole: BLOCK,
@@ -1139,6 +1155,7 @@ mod tests {
             size: Size::Along(Axis::Z, End::Max),
             called: Axis::Z,
             length: 35.0,
+            keeps_raised: true,
         });
         let (_, mesh, _) = updated(resized);
         assert_eq!(highest(&mesh), 35.0);
@@ -1262,6 +1279,7 @@ mod tests {
             size: Size::Along(Axis::Y, End::Min),
             called: Axis::Y,
             length: 60.0,
+            keeps_raised: true,
         };
         let stands = |modeler: &Modeler| {
             let body = &modeler.bodies[&BLOCK];
@@ -1314,6 +1332,7 @@ mod tests {
                 size,
                 called: Axis::Y,
                 length: 100.0,
+                keeps_raised: true,
             },
             KernelCommand::SlopeBody { body: BLOCK, slope },
         ] {
@@ -1353,6 +1372,7 @@ mod tests {
             size: Size::Along(Axis::Z, End::Max),
             called: Axis::Z,
             length,
+            keeps_raised: true,
         }
     }
 
@@ -1736,6 +1756,7 @@ mod tests {
             size: Size::Along(Axis::Z, End::Max),
             called: Axis::Z,
             length: 27.0,
+            keeps_raised: true,
         };
         for command in [
             stretch,
@@ -1788,6 +1809,7 @@ mod tests {
             size: Size::Along(axis, End::Max),
             called: axis,
             length,
+            keeps_raised: true,
         };
         let double = KernelCommand::ScaleBody {
             body: BLOCK,
@@ -2098,6 +2120,7 @@ mod tests {
             size: Size::Along(Axis::X, End::Max),
             called: Axis::X,
             length: 60.0,
+            keeps_raised: true,
         };
         updated(modeler.execute(resize));
         let front = edge_between(&modeler, [DVec3::Z, DVec3::NEG_Y]);

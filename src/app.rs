@@ -82,7 +82,7 @@ use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::blends::{self, Blend, BlendRef, Border, EdgeRef, SharpEdge};
 use crate::viewport::camera::{Camera, millimetres_per_pixel_at_unit_depth};
-use crate::viewport::changes::{Change, End};
+use crate::viewport::changes::{Change, End, Size};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
@@ -103,7 +103,7 @@ use crate::viewport::rings::{self, Rings, reach_of};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sheet::{Pointing, Sheet};
 use crate::viewport::side;
-use crate::viewport::sizes::{Sizes, position_of, round_about};
+use crate::viewport::sizes::{Listed, Sizes, position_of, round_about};
 use crate::viewport::surroundings::{Share, Surroundings, share_on_screen};
 use crate::viewport::targets::{RenderTargets, TargetSize};
 use crate::viewport::timber::{Facing, Timber};
@@ -2984,11 +2984,25 @@ impl Session {
         }
     }
 
+    /// One size of a part of a merged body as it stands.
+    fn listed(&self, whole: BodyId, part: PartId, size: Size) -> Option<Listed> {
+        let mut parts = self.past.merged.get(&whole)?.parts.iter();
+        let part = parts.find(|own| own.id == part)?;
+        part.sizes
+            .into_iter()
+            .flatten()
+            .find(|own| own.size == size)
+    }
+
     /// Gives a part of a merged body the new size that was typed on the list of objects.
     fn change_part(&mut self, whole: BodyId, part: PartId, change: Change) {
         self.prepare_for_list(whole);
         let objection = match change {
-            Change::Resize { length, .. } => length_objection(length, self.setup.sheet.unit),
+            Change::Resize { size, length, .. } => {
+                let listed = self.listed(whole, part, size);
+                let standing_out = listed.map_or([0.0; 2], |listed| listed.standing_out);
+                length_objection(length, standing_out, self.setup.sheet.unit)
+            }
             _ => None,
         };
         if let Some(reason) = objection {

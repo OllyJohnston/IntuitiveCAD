@@ -100,7 +100,7 @@ fn join(host: &Body, raised: &Shape) -> Outcome<Shape> {
     if joined.solid.volume() - host.shape.solid.volume() < LEAST {
         return Err(NOTHING_NEW.into());
     }
-    Ok(joined)
+    Ok(joined.with_raised(raised))
 }
 
 #[cfg(test)]
@@ -114,6 +114,7 @@ mod tests {
     use super::*;
     use crate::setup::Setup;
     use crate::viewport::axes::Axis;
+    use crate::viewport::blends;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::drawing::{Drawing, Figure, Pull};
     use crate::viewport::finish::Material;
@@ -293,6 +294,125 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_rounded_after_a_new_length_is_still_that_one_without_it() {
+        let mut modeler = rail(0.0);
+        let tenon = draw(TOOL, on_end(&modeler, TENON, 30.0), WHOLE, false);
+        let longer = KernelCommand::ResizeBody {
+            body: RAIL,
+            size: Size::Along(Axis::X, End::Max),
+            called: Axis::X,
+            length: 200.0,
+            keeps_raised: true,
+        };
+        do_all(&mut modeler, [tenon, longer]);
+        // Two edges of the shoulder, one of which is where the tenon stands on it.
+        let edges = |modeler: &Modeler, at: f64| {
+            let borders = &modeler.body(RAIL).expect("there").mesh.borders;
+            let foot = DVec3::new(at, 40.0, 14.0);
+            let corner = DVec3::new(at, 40.0, 18.0);
+            [foot, corner].map(|middle| {
+                let is_it = |ends: [DVec3; 2]| ends[0].midpoint(ends[1]).abs_diff_eq(middle, 1e-6);
+                let edge = borders
+                    .iter()
+                    .find(|border| is_it([border.points[0], border.points[1]]));
+                blends::ref_to(borders, edge.expect("there").edge).expect("a name")
+            })
+        };
+        let named = edges(&modeler, 170.0);
+        let step = modeler.past().rows[2].step;
+        let without = KernelCommand::SwitchStep { step, on: false };
+        do_all(&mut modeler, [without]);
+        assert_eq!(edges(&modeler, 120.0), named);
+    }
+
+    #[test]
+    fn a_tenon_stays_as_it_is_when_all_of_what_its_board_was_merged_into_grows() {
+        // As thick as the boards, so that it is level with them.
+        let flush = Figure::Rectangle([40.0, 18.0]);
+        for woods in [[Material::Oak; 2], [Material::Oak, Material::Pine]] {
+            let mut modeler = rail(0.0);
+            let tenon = draw(TOOL, on_end(&modeler, flush, 30.0), WHOLE, false);
+            do_all(&mut modeler, [board(LEG, -DVec3::X * SIZE.x)]);
+            let coats = [RAIL, LEG].into_iter().zip(woods);
+            let coats = coats.map(|(body, material)| {
+                let made = modeler.body(body).expect("there");
+                let own = OwnBox::of(&made.mesh, &made.contact);
+                let coat = Coat::lengthways(material, &own);
+                KernelCommand::SetMaterial { body, coat }
+            });
+            let coats: Vec<_> = coats.collect();
+            let merge = KernelCommand::BooleanOp {
+                body: LEG,
+                tools: vec![RAIL],
+                operation: Boolean::Union,
+            };
+            let longer = KernelCommand::ResizeBody {
+                body: LEG,
+                size: Size::Along(Axis::X, End::Max),
+                called: Axis::X,
+                length: 300.0,
+                keeps_raised: true,
+            };
+            do_all(
+                &mut modeler,
+                coats.into_iter().chain([tenon, merge, longer]),
+            );
+            let own = modeler.body(LEG).expect("there").shape.solid.volume();
+            let expected = 270.0 * 80.0 * 18.0 + 40.0 * 18.0 * 30.0;
+            assert!((own - expected).abs() < 1e-3, "{woods:?} {own}");
+        }
+    }
+
+    #[test]
+    fn a_board_of_a_merged_body_can_change_length_and_its_tenon_stays_as_it_is() {
+        let tenon = 40.0 * 10.0 * 30.0;
+        let merge = || KernelCommand::BooleanOp {
+            body: RAIL,
+            tools: vec![LEG],
+            operation: Boolean::Union,
+        };
+        // Drawn on the rail before that was merged, or on the merged body.
+        for is_first in [true, false] {
+            let mut modeler = rail(0.0);
+            let edit = draw(TOOL, on_end(&modeler, TENON, 30.0), WHOLE, false);
+            do_all(&mut modeler, [board(LEG, -DVec3::X * SIZE.x)]);
+            let edits = if is_first {
+                [edit, merge()]
+            } else {
+                [merge(), edit]
+            };
+            do_all(&mut modeler, edits);
+            let listed = |modeler: &Modeler| {
+                let part = modeler.past().merged[&RAIL].parts[0].clone();
+                let along = part.sizes[0].expect("a length");
+                let standing: f64 = along.standing_out.iter().sum();
+                assert!((standing - 30.0).abs() < 1e-6, "{along:?}");
+                (part.id, along.length)
+            };
+            let (part, length) = listed(&modeler);
+            assert!((length - 150.0).abs() < 1e-6, "{length}");
+            let resize = |length| KernelCommand::ChangePart {
+                whole: RAIL,
+                part,
+                edit: Box::new(KernelCommand::ResizeBody {
+                    body: RAIL,
+                    size: Size::Along(Axis::X, End::Max),
+                    called: Axis::X,
+                    length,
+                    keeps_raised: true,
+                }),
+            };
+            do_all(&mut modeler, [resize(200.0)]);
+            assert!((listed(&modeler).1 - 200.0).abs() < 1e-6);
+            let all = [[200.0, 80.0, 18.0], SIZE.to_array()];
+            assert_eq!(pieces(&modeler, RAIL), all, "{is_first}");
+            assert_volume(&modeler, (170.0 + 120.0) * 80.0 * 18.0 + tenon);
+            let refused = refusal(&mut modeler, resize(30.0));
+            assert_eq!(refused, "The part standing out takes 30 mm of that.");
+        }
+    }
+
+    #[test]
     fn a_board_of_a_merged_body_grows_by_itself_and_so_do_its_copies() {
         let mut modeler = joined();
         let drawing = on_end(&modeler, TENON, 30.0);
@@ -406,6 +526,7 @@ mod tests {
             size: Size::Along(Axis::Z, End::Max),
             called: Axis::X,
             length: 50.0,
+            keeps_raised: true,
         };
         let named = KernelCommand::RenameBody {
             body: TOOL,

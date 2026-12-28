@@ -93,6 +93,8 @@ pub struct Mesh {
     pub frame: Frame,
     /// The box around the exact points as seen in that frame, for a body from the kernel.
     pub own_reach: Option<[DVec3; 2]>,
+    /// The same as in an [`OwnBox`], for a body from the kernel.
+    pub standing_out: [DVec3; 2],
     /// What each face is made of, by its number. Those that are missing are plain.
     pub finishes: BTreeMap<u32, Finish>,
     /// The point it would balance on, for a body from the kernel.
@@ -291,6 +293,7 @@ impl Mesh {
     pub fn put_in(&mut self, own: OwnBox) {
         self.frame = own.frame;
         self.own_reach = Some(own.reach);
+        self.standing_out = own.standing_out;
     }
 
     /// The point that the body would balance on, or if that is not known, the middle of its bounds.

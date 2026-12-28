@@ -17,6 +17,7 @@ use super::sizes::position_of;
 use super::stretch::{Remake, Stretch};
 use super::timber::{Mitre, Reseat, Timber};
 use super::wedge::Slope;
+use crate::units::LengthUnit;
 
 /// Exact lengths that are closer than this many millimetres are the same.
 const TOLERANCE: f64 = 1e-5;
@@ -62,6 +63,14 @@ impl Size {
             (_, Axis::X) => "Width",
             (_, Axis::Y) => "Depth",
             (_, Axis::Z) => "Height",
+        }
+    }
+
+    /// How much of it is only what stands out of the body at either end, which stays as long as it is.
+    pub fn standing_out(self, own: &OwnBox) -> [f64; 2] {
+        match self {
+            Self::Along(axis, _) => own.standing_out_along(axis),
+            Self::Stretched(..) | Self::Diameter(_) => [0.0; 2],
         }
     }
 
@@ -114,6 +123,7 @@ impl Change {
             Self::Scale(factor) => OwnBox {
                 frame: frame.scaled(position, factor),
                 reach: reach.map(|corner| corner * factor),
+                standing_out: own.standing_out.map(|depth| depth * factor),
                 ..own
             },
             Self::Resize { size, length, .. } => match size {
@@ -257,9 +267,10 @@ impl Change {
                 match size {
                     Size::Stretched(axis, end) => Stretch::new(own, axis, end, length).point(point),
                     Size::Along(axis, end) => {
-                        let is_on_side = own.depth(point, axis, end) < own.rounding();
+                        let moving = own.standing_out_at(axis, end) + own.rounding();
+                        let is_moving = own.depth(point, axis, end) < moving;
                         let outwards = own.frame.outwards(axis, end);
-                        point + outwards * if is_on_side { grown } else { 0.0 }
+                        point + outwards * if is_moving { grown } else { 0.0 }
                     }
                     Size::Diameter(axis) => {
                         let grown = grown / 2.0;
@@ -295,6 +306,17 @@ impl Change {
             | Self::Slope(_)
             | Self::Coat(_) => round.radius,
         }
+    }
+}
+
+/// Why a body cannot be made that small, in words for the user, given how much of it stands out at
+/// either end.
+pub fn taken_up(standing_out: [f64; 2], unit: LengthUnit) -> String {
+    let all = unit.describe(standing_out.iter().sum());
+    if standing_out.iter().all(|&standing| standing > 0.0) {
+        format!("The parts standing out take {all} of that.")
+    } else {
+        format!("The part standing out takes {all} of that.")
     }
 }
 

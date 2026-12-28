@@ -10,8 +10,9 @@ use glam::{DMat3, DQuat, DVec3, Vec3};
 use super::blending::Blends;
 use super::distance::smallest_gap;
 use super::protocol::{Boolean, Fit};
+use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
-use crate::viewport::changes::{End, Size, rise};
+use crate::viewport::changes::{End, Size, rise, taken_up};
 use crate::viewport::finish::{Coat, Finish};
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::mirror::{is_reflected, reflection};
@@ -36,7 +37,7 @@ const NOT_TOUCHING: &str = "The objects do not touch face to face.";
 const ALL_GONE: &str = "Nothing would be left of it.";
 const CUT_IN_TWO: &str = "It would fall into separate pieces.";
 const NO_CLEARANCE: &str = "There is no making room all round an object of this shape.";
-const IN_THE_WAY: &str = "Another part of the object is in the way.";
+pub const IN_THE_WAY: &str = "Another part of the object is in the way.";
 
 /// Why an operation could not be done, in words for the user.
 pub type Outcome<T> = Result<T, String>;
@@ -101,7 +102,7 @@ impl Shape {
     /// The same body with parts of others in it, which keep what they are made of.
     fn becomes_with(&self, others: &[&Self], solid: Solid) -> Self {
         let origins = Origins::of(&solid);
-        let names = self.names.carried_to(&solid, &origins);
+        let mut names = self.names.carried_to(&solid, &origins);
         let made_of = |id: &u64| {
             let mut parts = [self].into_iter().chain(others.iter().copied());
             parts.find_map(|part| {
@@ -114,8 +115,13 @@ impl Shape {
             let finish = origins.before(id).iter().find_map(made_of);
             Some((number, finish.unwrap_or_else(|| self.finish())?))
         });
+        let finishes = finishes.collect();
+        let raised = others.iter();
+        let raised = raised.flat_map(|other| names.raised_since(&other.names, &origins));
+        let raised: Vec<_> = raised.collect();
+        names.raised.extend(raised);
         Self {
-            finishes: finishes.collect(),
+            finishes,
             names,
             frame: self.frame,
             blended: None,
@@ -203,7 +209,7 @@ impl Shape {
     }
 
     /// Whether everything beside these flat faces runs the way that they look.
-    fn runs_straight_out(&self, faces: &[&Face], outwards: DVec3) -> bool {
+    pub(super) fn runs_straight_out(&self, faces: &[&Face], outwards: DVec3) -> bool {
         let beside = self.faces_beside_edges();
         let mut edges = faces.iter().flat_map(|face| face.iter_edge());
         edges.all(|edge| {
@@ -267,16 +273,24 @@ impl Shape {
     }
 
     /// Merges the faces and edges that carry straight on into one another.
-    fn seamless(&self) -> Outcome<Self> {
+    pub(super) fn seamless(&self) -> Outcome<Self> {
         Ok(self.becomes(self.solid.clean().map_err(explain)?))
     }
 
     /// Gives a body that just fits inside a box of its own one new size.
     pub fn resize(&self, own: &OwnBox, size: Size, length: f64) -> Outcome<Self> {
         check_length(length)?;
+        let standing_out = size.standing_out(own);
+        let taken: f64 = standing_out.iter().sum();
+        if taken > 0.0 && check_length(length - taken).is_err() {
+            return Err(taken_up(standing_out, LengthUnit::Millimetre));
+        }
         self.on_sharp(|sharp| match size {
             Size::Along(axis, end) if own.mitres.is_some() => {
                 sharp.reseated(own, &own.with_length(axis, end, length))
+            }
+            Size::Along(axis, end) if own.standing_out_at(axis, end) > 0.0 => {
+                sharp.with_end_moved(own, axis, end, length)
             }
             Size::Along(axis, end) => sharp.with_side_moved(own, axis, end, length),
             Size::Stretched(axis, end) => sharp.remade(&Stretch::new(own, axis, end, length)),
@@ -297,7 +311,13 @@ impl Shape {
         self.on_sharp(|sharp| sharp.remade(&reseat))
     }
 
-    fn with_side_moved(&self, own: &OwnBox, axis: Axis, end: End, length: f64) -> Outcome<Self> {
+    pub(super) fn with_side_moved(
+        &self,
+        own: &OwnBox,
+        axis: Axis,
+        end: End,
+        length: f64,
+    ) -> Outcome<Self> {
         let outwards = own.frame.outwards(axis, end);
         let across = |point: DVec3| point[axis as usize];
         let side = across(own.reach[end as usize]);
@@ -653,6 +673,17 @@ pub struct Names {
     next_edge: u32,
     pub faces: HashMap<u64, u32>,
     pub edges: HashMap<u64, u32>,
+    /// What was drawn out of the body since it was made, by the numbers of faces of it.
+    pub raised: Vec<Raised>,
+}
+
+/// A shape that stands out of a body as part of the same piece.
+#[derive(Clone, Copy)]
+pub struct Raised {
+    /// The face that it stands on, for as long as there is anything of that around it.
+    pub on: u32,
+    /// The face at its other end.
+    pub tip: u32,
 }
 
 impl Names {
@@ -670,6 +701,7 @@ impl Names {
         Self {
             faces,
             edges,
+            raised: self.raised.clone(),
             ..*self
         }
     }
@@ -677,6 +709,12 @@ impl Names {
     /// The first number that no face has had yet.
     pub fn next_face(&self) -> u32 {
         self.next_face
+    }
+
+    /// The first numbers that no face and no edge has had yet.
+    #[cfg(test)]
+    pub fn next(&self) -> [u32; 2] {
+        [self.next_face, self.next_edge]
     }
 
     /// Leaves out the numbers of faces before this one, which are taken.
@@ -705,6 +743,7 @@ impl Names {
             }
         }
         names.name_faces(solid, new);
+        names.raised = names.raised_since(self, origins).collect();
         for id in solid.iter_edge().map(Edge::id) {
             let kept = self.edges.get(&id).copied();
             let name = kept.unwrap_or_else(|| {
@@ -714,6 +753,21 @@ impl Names {
             names.edges.insert(id, name);
         }
         names
+    }
+
+    /// What was drawn out of a body that has become this one, or part of it.
+    fn raised_since(&self, before: &Self, origins: &Origins) -> impl Iterator<Item = Raised> {
+        // One that was merged into another face goes by the number of that.
+        let now = |number: u32| {
+            let was = |id: &u64| before.faces.get(id) == Some(&number);
+            let faces = self.faces.iter();
+            let kept = faces.filter(|(id, _)| origins.before(id).iter().any(was));
+            kept.map(|(_, &now)| now).min().unwrap_or(number)
+        };
+        before.raised.iter().map(move |raised| Raised {
+            on: now(raised.on),
+            tip: now(raised.tip),
+        })
     }
 
     /// Gives new faces their numbers in the order of those that they are beside, so that the same
@@ -795,7 +849,7 @@ fn to_paint(color: Vec3) -> Color {
 }
 
 /// Whether two places or lengths are the same, however far from nothing they are.
-fn is_same(a: f64, b: f64) -> bool {
+pub fn is_same(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-5_f64.max(1e-9 * b.abs())
 }
 
