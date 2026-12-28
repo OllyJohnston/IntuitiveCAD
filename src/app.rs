@@ -68,7 +68,7 @@ use crate::ui::move_strip::{Entry, Place, Turning};
 use crate::ui::object_list::{self, Ask, Details, Objects};
 use crate::ui::painter::EguiPainter;
 use crate::ui::point_dots;
-use crate::ui::size_labels::SizeLabels;
+use crate::ui::size_labels::{Measured, SizeLabels};
 use crate::ui::swatches::Swatches;
 use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
@@ -1675,6 +1675,7 @@ impl Session {
         let mid_edit = self.panel.is_editing();
         let was_locked = camera.is_floor_locked();
         self.tools.stay_above_floor = was_locked;
+        self.tools.show_heights = self.setup.show_heights;
         let cursor = (!self.navigator.is_dragging()).then(|| self.navigator.cursor());
         let mut sheet = Sheet {
             workspace: self.setup.sheet,
@@ -1701,9 +1702,13 @@ impl Session {
         let is_carrying = self.navigator.is_carrying();
         let mut cut_from = Vec::new();
         self.support.follow(&self.bodies);
-        let lifted = self.selection.lifted();
-        let quiet = self.support.quiet(&self.bodies, &self.setup.sheet, lifted);
         let pointed_out = cursor.and_then(|cursor| self.body_pointed_at(&ctx, cursor));
+        // Of what has its sizes shown, or else of something too small for those from here.
+        let near = self.focus.or(pointed_out);
+        let told = self
+            .selection
+            .told(near.filter(|_| self.setup.show_heights));
+        let quiet = self.support.quiet(&self.bodies, &self.setup.sheet, told);
         let hovered = cursor
             .filter(|&cursor| ui::is_over_viewport(&ctx, cursor))
             .and_then(|cursor| self.handle_at(cursor));
@@ -1763,6 +1768,7 @@ impl Session {
                 .show(ctx, &mut self.setup.sheet, self.bodies.contacts());
             let unit = self.setup.sheet.unit;
             let bar = toolbar::show(ctx, &mut self.tools, &self.past, &recent, followed, unit);
+            self.setup.show_heights = self.tools.show_heights;
             asked = bar.asked;
             wish = bar.wish;
             clears_recent = bar.clears_recent;
@@ -2230,6 +2236,13 @@ impl Session {
                 is_turning || is_about_edge || is_cutting || is_digging || is_repeating;
             let shows_sizes = self.tools.show_sizes && !is_in_the_way;
             let sized = focus.filter(|_| shows_sizes);
+            // How high it comes to be is what matters most of a shape while that is being pulled out.
+            let drawn = self.digging.as_ref().filter(|_| is_digging);
+            let grown_on = drawn.filter(|work| work.is_pulled_out());
+            let grown_on = grown_on.and_then(|work| self.bodies.index_of(work.body()));
+            let told = told.filter(|_| is_turning || !is_in_the_way);
+            let told = told.and_then(|body| self.bodies.index_of(body));
+            let told = told.or(grown_on);
             let seen = Seen { camera, viewport };
             let carried = self.mover.carried().filter(|_| is_carrying).copied();
             // The pointer may have gone on to where there is no room any more.
@@ -2296,13 +2309,17 @@ impl Session {
             };
             marks.show_in_line(ctx, camera, viewport, &in_line_with);
             space.taken.extend(marks.taken());
-            let mut sizes = sized.map_or_else(SizeLabels::default, |body| {
+            let mut sizes = sized.or(told).map_or_else(SizeLabels::default, |body| {
                 SizeLabels::place(
                     ctx,
                     camera,
                     viewport,
                     self.bodies.meshes(),
-                    body,
+                    Measured {
+                        body,
+                        has_sizes: sized.is_some(),
+                        has_heights: told == Some(body),
+                    },
                     unit,
                     &space,
                 )

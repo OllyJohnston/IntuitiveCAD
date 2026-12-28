@@ -121,22 +121,57 @@ struct Measure {
     is_for_all: bool,
 }
 
+/// A body to measure, by its index, and what to say of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Measured {
+    pub body: usize,
+    pub has_sizes: bool,
+    /// Whether to say how far above the floor its raised parts are.
+    pub has_heights: bool,
+}
+
+#[cfg(test)]
+impl Measured {
+    pub fn all_of(body: usize) -> Self {
+        Self {
+            body,
+            has_sizes: true,
+            has_heights: true,
+        }
+    }
+}
+
 impl SizeLabels {
-    /// Finds room in the space that is left for the sizes of the edges in sight of one body, the one at index
-    /// `measured`. `viewport` is in pixels.
+    /// Finds room in the space that is left for the sizes of the edges in sight of one body. `viewport`
+    /// is in pixels.
     pub fn place(
         ctx: &egui::Context,
         camera: &Camera,
         viewport: DVec2,
         bodies: &[Mesh],
-        measured: usize,
+        measured: Measured,
         unit: LengthUnit,
         space: &Space,
     ) -> Self {
-        let gaps = gaps(camera, viewport, bodies, measured, unit);
-        let [sizes, repeats] = measures(camera, viewport, bodies, measured, unit);
-        let scale = ctx.pixels_per_point();
-        let [outside, inside] = angle_marks(camera, viewport, bodies, measured, scale);
+        let Measured {
+            body,
+            has_sizes,
+            has_heights,
+        } = measured;
+        let gaps = if has_heights {
+            gaps(camera, viewport, bodies, body, unit)
+        } else {
+            Vec::new()
+        };
+        let ([sizes, repeats], [outside, inside]) = if has_sizes {
+            let scale = ctx.pixels_per_point();
+            (
+                measures(camera, viewport, bodies, body, unit),
+                angle_marks(camera, viewport, bodies, body, scale),
+            )
+        } else {
+            Default::default()
+        };
         let fit = |first: &[&Measure], is_brief: bool| {
             let is_first = |measure: &&Measure| first.iter().any(|other| ptr::eq(*other, *measure));
             let later = |measures| <[Measure]>::iter(measures).filter(|one| !is_first(one));
@@ -386,7 +421,9 @@ fn gaps(
             ends,
             faces: [towards_eye; 2],
         };
-        let Some(line) = line_along(camera, viewport, &edge, bodies) else {
+        // One that comes out from behind something would seem to say how high that is.
+        let line = line_along(camera, viewport, &edge, bodies);
+        let Some(line) = line.filter(|line| line.starts_in_sight) else {
             continue;
         };
         let height = ends[0].z;
@@ -573,6 +610,8 @@ pub(super) struct Line {
     pub ends: [Pos2; 2],
     /// Whether each end is really where the edge ends, and not just where the rest is hidden.
     is_whole: [bool; 2],
+    /// Whether nothing hides where it starts, even if that is outside the window.
+    starts_in_sight: bool,
     /// Square to the edge and of unit length, or zero for an edge with the body on both sides.
     pub away: Vec2,
     /// How far away the edge is, in steps of the finest difference that matters.
@@ -633,6 +672,7 @@ pub(super) fn line_along(
     Some(Line {
         ends: [to_pos(from), to_pos(to)],
         is_whole: [span[0] == 0.0, span[1] == 1.0],
+        starts_in_sight: span[0] == in_window[0],
         away: Vec2::new(away.x as f32, away.y as f32),
         distance: (distance / (camera.distance() * FINENESS)).round(),
     })
@@ -844,6 +884,16 @@ mod tests {
         unit: LengthUnit,
         scale: f32,
     ) -> Shown {
+        what_is_said(ctx, camera, (bodies, Measured::all_of(0)), unit, scale)
+    }
+
+    fn what_is_said(
+        ctx: &egui::Context,
+        camera: &Camera,
+        (bodies, measured): (&[Mesh], Measured),
+        unit: LengthUnit,
+        scale: f32,
+    ) -> Shown {
         ctx.set_pixels_per_point(scale);
         let size = VIEWPORT.as_vec2() / scale;
         let mut shown = Shown::default();
@@ -859,7 +909,7 @@ mod tests {
                     camera,
                     VIEWPORT,
                     bodies,
-                    0,
+                    measured,
                     unit,
                     &Space::all_of(room(ctx)),
                 );
@@ -1070,7 +1120,15 @@ mod tests {
             let mut output = ctx.run_pass(input(), |ctx| {
                 let bodies = slice::from_ref(&rod);
                 let unit = LengthUnit::Millimetre;
-                let labels = SizeLabels::place(ctx, &camera, VIEWPORT, bodies, 0, unit, &space);
+                let labels = SizeLabels::place(
+                    ctx,
+                    &camera,
+                    VIEWPORT,
+                    bodies,
+                    Measured::all_of(0),
+                    unit,
+                    &space,
+                );
                 assert_eq!(labels.sizes.len(), 2, "how wide and how long");
                 for label in labels.sizes.iter().map(|size| size.label) {
                     let is_over = |space: &Rect| space.intersects(label);
@@ -1118,8 +1176,15 @@ mod tests {
                             taken,
                         };
                         let bodies = slice::from_ref(&block);
-                        let labels =
-                            SizeLabels::place(ctx, &camera, VIEWPORT, bodies, 0, unit, &space);
+                        let labels = SizeLabels::place(
+                            ctx,
+                            &camera,
+                            VIEWPORT,
+                            bodies,
+                            Measured::all_of(0),
+                            unit,
+                            &space,
+                        );
                         assert!(!labels.sizes.is_empty());
                         let mut sizes = labels.sizes.iter();
                         sizes.any(|size| size.label.intersects(label))
@@ -1178,6 +1243,63 @@ mod tests {
                 assert!(is_a_drop, "from {place}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_line_of_a_height_never_seems_to_start_from_something_lower_down() {
+        // The side of a cupboard with two pegs, above a batten that hides the wall beneath them.
+        let pegs = [-80.0, 80.0].map(|y| [DVec3::new(0.0, y, 700.0), DVec3::new(60.0, y, 700.0)]);
+        let [mut side, other] = pegs.map(|ends| Mesh::rod(ends, 12.0, Vec3::ONE));
+        side.rounds.extend(other.rounds);
+        let (min, max) = (Vec3::new(-18.0, -150.0, 0.0), Vec3::new(0.0, 150.0, 900.0));
+        side.push_box(min, max, Vec3::ONE);
+        let batten = body([Vec3::new(0.0, -120.0, 400.0), Vec3::new(25.0, 120.0, 430.0)]);
+        let bodies = [side, batten];
+        let mut count = 0;
+        for bearing in (-70..=70).step_by(10) {
+            for height in [15.0, 30.0] {
+                let camera = around(DVec3::Z * 450.0, bearing.into(), height, 2200.0);
+                let shown = in_mm(&camera, &bodies);
+                for (_, line) in shown
+                    .lines
+                    .iter()
+                    .filter(|(text, _)| text.contains("floor"))
+                {
+                    let is_top = |[top, _]: [DVec3; 2]| {
+                        let at = camera.pixel_of(top, VIEWPORT).expect("in view").as_vec2();
+                        line[0].distance(Pos2::new(at.x, at.y)) < 1.0
+                    };
+                    let is_whole = drops(&bodies[0]).into_iter().any(is_top);
+                    assert!(is_whole, "from {bearing}°, {height}° up: {line:?}");
+                    count += 1;
+                }
+            }
+        }
+        assert!(count > 20, "only {count} of 30");
+    }
+
+    #[test]
+    fn sizes_and_heights_are_said_each_without_the_other() {
+        let bodies = &test_scene::bodies()[..1];
+        let camera = around(JOINED_MIDDLE, -60.0, 25.0, 130.0);
+        let said = |has_sizes, has_heights| {
+            let measured = Measured {
+                body: 0,
+                has_sizes,
+                has_heights,
+            };
+            let ctx = egui::Context::default();
+            let unit = LengthUnit::Millimetre;
+            let shown = what_is_said(&ctx, &camera, (bodies, measured), unit, 1.0);
+            let words = shown.words().into_iter().map(str::to_owned);
+            words.partition::<Vec<_>, _>(|text| text == GAP_BENEATH)
+        };
+        let (heights, sizes) = said(true, true);
+        assert!(heights.len() == 1 && !sizes.is_empty());
+        assert_eq!(said(false, true), (heights, Vec::new()));
+        let (heights, sizes) = said(true, false);
+        assert!(heights.is_empty() && !sizes.is_empty());
+        assert_eq!(said(false, false), Default::default());
     }
 
     #[test]
@@ -1448,7 +1570,15 @@ mod tests {
             let mut output = ctx.run_pass(input, |ctx| {
                 let space = Space::all_of(room(ctx));
                 let unit = LengthUnit::Millimetre;
-                let shown = SizeLabels::place(ctx, &camera, VIEWPORT, &house, 0, unit, &space);
+                let shown = SizeLabels::place(
+                    ctx,
+                    &camera,
+                    VIEWPORT,
+                    &house,
+                    Measured::all_of(0),
+                    unit,
+                    &space,
+                );
                 let cuts = shown.sizes.iter().filter(|size| size.cut.is_some());
                 let cuts: Vec<_> = cuts.map(|size| size.text.text()).collect();
                 assert_eq!(cuts, ["50 mm\ncut 36.87°, 25 mm side on fence"; 2]);
@@ -1610,8 +1740,15 @@ mod tests {
                     let mut output = ctx.run_pass(input(), |ctx| {
                         let unit = LengthUnit::Millimetre;
                         let bodies = slice::from_ref(&body);
-                        let shown =
-                            SizeLabels::place(ctx, &camera, VIEWPORT, bodies, 0, unit, &space);
+                        let shown = SizeLabels::place(
+                            ctx,
+                            &camera,
+                            VIEWPORT,
+                            bodies,
+                            Measured::all_of(0),
+                            unit,
+                            &space,
+                        );
                         let place = format!(
                             "{bearing}°, {height}° up, {rise} mm high, beside {} handles",
                             space.taken.len()

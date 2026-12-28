@@ -27,9 +27,13 @@ const CYLINDER_KEY: Key = Key::C;
 const LOCK_KEY: Key = Key::L;
 const SNAP_KEY: Key = Key::N;
 const SIZES_KEY: Key = Key::M;
+const HEIGHTS_KEY: Key = Key::F;
 const PADDING: i8 = 6;
 /// Between one button and the next, in points.
 const SPACING: f32 = 4.0;
+/// The same in a window with hardly room for all of the buttons, and how wide that still is.
+const TIGHT_SPACING: f32 = 3.0;
+const NARROW: f32 = 900.0;
 /// The space taken up by the line between two groups of tools.
 const DIVIDER_WIDTH: f32 = 5.0;
 const ROW_ICON_SIZE: f32 = 20.0;
@@ -52,6 +56,8 @@ pub struct Tools {
     pub snap: Snap,
     pub stay_above_floor: bool,
     pub show_sizes: bool,
+    /// Which each project has its own choice of.
+    pub show_heights: bool,
 }
 
 impl Default for Tools {
@@ -66,6 +72,7 @@ impl Default for Tools {
             snap: Snap::default(),
             stay_above_floor: false,
             show_sizes: true,
+            show_heights: true,
         }
     }
 }
@@ -162,6 +169,11 @@ pub fn show(
     if is_pressed(ctx, SIZES_KEY) {
         tools.show_sizes = !tools.show_sizes;
     }
+    if is_pressed(ctx, HEIGHTS_KEY) {
+        tools.show_heights = !tools.show_heights;
+    }
+    let is_narrow = ctx.content_rect().width() < NARROW;
+    let spacing = if is_narrow { TIGHT_SPACING } else { SPACING };
     let corners = CornerRadius {
         nw: 8,
         ne: 8,
@@ -176,7 +188,7 @@ pub fn show(
                 .inner_margin(PADDING)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = SPACING;
+                        ui.spacing_mut().item_spacing.x = spacing;
                         match file_tools(ui, recent) {
                             Some(FileAsk::Wish(asked)) => wish = Some(asked),
                             Some(FileAsk::ClearRecent) => clears_recent = true,
@@ -464,6 +476,16 @@ fn view_tools(ui: &mut Ui, tools: &mut Tools) {
     let is_on = tools.show_sizes;
     if switch(ui, Tool::Sizes, Icon::Dimension, is_on, &hint).clicked() {
         tools.show_sizes = !is_on;
+    }
+    let hint = Hint {
+        name: "Floor heights",
+        key: Some("F"),
+        purpose: "Says how far above the floor the object you are close to is, and any part of it that \
+                  sticks out.",
+    };
+    let is_on = tools.show_heights;
+    if switch(ui, Tool::Heights, Icon::HeightAboveFloor, is_on, &hint).clicked() {
+        tools.show_heights = !is_on;
     }
 }
 
@@ -1099,6 +1121,7 @@ mod tests {
                 Some("Now off."),
             ),
             (Tool::Sizes, "Show sizes", Some("M"), Some("Now on.")),
+            (Tool::Heights, "Floor heights", Some("F"), Some("Now on.")),
         ] {
             let tip = rig.tip(tool);
             let says = |words: &str| tip.iter().any(|shown| shown == words);
@@ -1149,6 +1172,18 @@ mod tests {
             assert!(area.left() > 0.0 && area.height() < 60.0, "{area:?}");
             assert!((area.center().x - size.x / 2.0).abs() < 1.0);
         }
+    }
+
+    #[test]
+    fn heights_are_switched_by_the_button_and_the_key_apart_from_sizes() {
+        let mut rig = Rig::new();
+        assert!(rig.tools.show_heights, "to begin with");
+        rig.tap(Tool::Heights);
+        assert!(!rig.tools.show_heights && rig.tools.show_sizes);
+        rig.press(HEIGHTS_KEY);
+        assert!(rig.tools.show_heights && rig.tools.show_sizes);
+        rig.tap(Tool::Sizes);
+        assert!(rig.tools.show_heights && !rig.tools.show_sizes);
     }
 
     /// Whether sizes are shown after some key presses, starting from when they are.

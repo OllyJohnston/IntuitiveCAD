@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 17;
+const VERSION: u32 = 18;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -39,6 +39,7 @@ struct Contents<'a> {
     original: Option<&'a Path>,
     sheet: &'a Workspace,
     cuts: &'a Cuts,
+    show_heights: bool,
     history: &'a Timeline,
 }
 
@@ -51,6 +52,8 @@ pub struct Copied {
     /// Which files from before the seventh version do not have.
     #[serde(default)]
     cuts: Cuts,
+    /// Nor those from before the eighteenth.
+    show_heights: Option<bool>,
     pub history: Timeline,
 }
 
@@ -59,6 +62,7 @@ impl Copied {
         Setup {
             sheet: self.sheet,
             cuts: self.cuts.clone(),
+            show_heights: self.show_heights.unwrap_or(Setup::default().show_heights),
         }
     }
 }
@@ -82,6 +86,7 @@ pub fn write_copy(
         original: original.filter(|path| path.to_str().is_some()),
         sheet: &setup.sheet,
         cuts: &setup.cuts,
+        show_heights: setup.show_heights,
         history,
     };
     let file = serde_json::to_vec(&contents).map_err(|error| {
@@ -283,6 +288,8 @@ mod tests {
         Setup {
             sheet: SHEET,
             cuts: cuts(),
+            // The other way than without a choice.
+            show_heights: false,
         }
     }
 
@@ -665,7 +672,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 17] = [
+        let versions: [(&[u8], _); 18] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -695,6 +702,7 @@ mod tests {
                 sixteenth_edits(),
             ),
             (include_bytes!("testdata/version_17.icad"), every_edit()),
+            (include_bytes!("testdata/version_18.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();
@@ -709,6 +717,7 @@ mod tests {
                 _ => cuts(),
             };
             assert_eq!(setup.cuts, cuts);
+            assert_eq!(setup.show_heights, index + 1 < 18);
             assert_eq!(read.past(), history_of(edits).past());
         }
     }

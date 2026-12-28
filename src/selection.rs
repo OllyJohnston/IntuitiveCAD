@@ -94,10 +94,20 @@ impl Selection {
     }
 
     /// The body that is being put somewhere else, so that how high it is matters even if it is held up.
-    pub fn lifted(&self) -> Option<BodyId> {
+    fn lifted(&self) -> Option<BodyId> {
         self.edited()
             .filter(|(_, edit)| matches!(edit, Edit::Move | Edit::Rotate | Edit::Size))
             .map(|(body, _)| body)
+    }
+
+    /// The body whose height to tell, given the one that would be told while nothing is being done.
+    /// Anything else in hand has marks of its own, which that would be in the way of.
+    pub fn told(&self, near: Option<BodyId>) -> Option<BodyId> {
+        if self.edited().is_some() {
+            self.lifted()
+        } else {
+            near
+        }
     }
 
     pub fn start_edit(&mut self, body: BodyId, edit: Edit) {
@@ -232,6 +242,25 @@ mod tests {
     }
 
     #[test]
+    fn whatever_is_being_put_elsewhere_has_its_height_told_before_all_else() {
+        let mut selection = Selection::default();
+        let near = Some(BodyId(2));
+        assert_eq!(selection.told(near), near);
+        for edit in [Edit::Move, Edit::Rotate, Edit::Size] {
+            selection.start_edit(BodyId(1), edit);
+            for near in [None, near] {
+                assert_eq!(selection.told(near), Some(BodyId(1)), "{edit:?}");
+            }
+        }
+        for edit in [Edit::Cut, Edit::Hole, Edit::Repeat] {
+            selection.start_edit(BodyId(1), edit);
+            assert_eq!(selection.told(near), None, "{edit:?}");
+        }
+        selection.end_edit();
+        assert_eq!(selection.told(near), near);
+    }
+
+    #[test]
     fn ctrl_click_adds_whole_bodies_and_takes_them_out_again() {
         let third = part(3, Part::Edge(2));
         let mut selection = Selection::default();
@@ -277,24 +306,6 @@ mod tests {
         selection.start_edit(BodyId(1), Edit::Move);
         with_ctrl(&mut selection, &[OTHER]);
         assert_eq!(selection.edited(), None);
-    }
-
-    #[test]
-    fn how_high_a_body_is_matters_only_while_that_can_change() {
-        let mut selection = Selection::default();
-        selection.select_body(BodyId(1));
-        assert_eq!(selection.lifted(), None, "it is only selected");
-        for (edit, matters) in [
-            (Edit::Move, true),
-            (Edit::Rotate, true),
-            (Edit::Size, true),
-            (Edit::Repeat, false),
-            (Edit::Cut, false),
-        ] {
-            selection.start_edit(BodyId(1), edit);
-            let expected = matters.then_some(BodyId(1));
-            assert_eq!(selection.lifted(), expected, "{edit:?}");
-        }
     }
 
     #[test]

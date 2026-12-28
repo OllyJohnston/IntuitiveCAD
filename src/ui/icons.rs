@@ -44,6 +44,8 @@ pub enum Icon {
     Eye,
     /// An arrow between two marks, as on a drawing.
     Dimension,
+    /// An arrow from a block down to a line.
+    HeightAboveFloor,
 }
 
 impl Icon {
@@ -78,6 +80,7 @@ impl Icon {
             }
             Self::Eye => pen.eye(12.0),
             Self::Dimension => pen.dimension(),
+            Self::HeightAboveFloor => pen.height_above(accent.color(Axis::Z, color)),
         }
     }
 }
@@ -354,6 +357,14 @@ impl Pen<'_> {
         self.line(&[(8.5, 9.0), (5.5, 12.0), (8.5, 15.0)], LINE_WIDTH);
         self.line(&[(15.5, 9.0), (18.5, 12.0), (15.5, 15.0)], LINE_WIDTH);
     }
+
+    fn height_above(self, floor: Color32) {
+        let block = [(5.0, 3.5), (19.0, 3.5), (19.0, 8.5), (5.0, 8.5), (5.0, 3.5)];
+        self.line(&block, LINE_WIDTH);
+        self.line(&[(12.0, 8.5), (12.0, 18.0)], LINE_WIDTH);
+        self.line(&[(9.0, 15.0), (12.0, 18.0), (15.0, 15.0)], LINE_WIDTH);
+        self.colored(floor).line(&[(2.5, 20.8), (21.5, 20.8)], 2.4);
+    }
 }
 
 #[cfg(test)]
@@ -362,7 +373,7 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Icon; 21] = [
+    const ALL: [Icon; 22] = [
         Icon::Paper,
         Icon::Folder,
         Icon::Disk,
@@ -384,6 +395,7 @@ mod tests {
         Icon::EyeAboveFloor,
         Icon::Eye,
         Icon::Dimension,
+        Icon::HeightAboveFloor,
     ];
 
     fn shapes(icon: Icon, square: Rect, accent: Accent) -> Vec<Shape> {

@@ -382,7 +382,7 @@ mod tests {
                     &camera,
                     viewport,
                     &bodies,
-                    0,
+                    size_labels::Measured::all_of(0),
                     unit,
                     &floor_tags::Space::all_of(room),
                 );
@@ -399,8 +399,15 @@ mod tests {
                     space,
                 );
                 let space = floor_tags::Space::all_of(room);
-                let of_rod =
-                    size_labels::SizeLabels::place(ctx, &camera, viewport, &rod, 0, unit, &space);
+                let of_rod = size_labels::SizeLabels::place(
+                    ctx,
+                    &camera,
+                    viewport,
+                    &rod,
+                    size_labels::Measured::all_of(0),
+                    unit,
+                    &space,
+                );
                 for sizes in [sizes, of_rod] {
                     sizes.draw_lines(ctx);
                     sizes.draw_labels(ctx);

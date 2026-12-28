@@ -23,18 +23,18 @@ pub struct Support {
 
 impl Support {
     /// Whether each body needs no mark for how it stands: held up, within the sheet and not the one
-    /// that is being `lifted`.
+    /// whose height is to be `told`.
     pub fn quiet<G>(
         &self,
         bodies: &Bodies<G>,
         sheet: &Workspace,
-        lifted: Option<BodyId>,
+        told: Option<BodyId>,
     ) -> Vec<bool> {
         let is_within = |contact: &FloorContact| sheet.overhang(contact.bounds).is_none();
         let shown = bodies.contacts().iter().zip(bodies.looks());
         let shown = self.held_up.iter().zip(shown);
         let is_quiet = shown.map(|(&is_held_up, (contact, (body, _)))| {
-            is_held_up && is_within(contact) && lifted != Some(body)
+            is_held_up && is_within(contact) && told != Some(body)
         });
         is_quiet.collect()
     }
@@ -141,7 +141,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_held_up_is_quiet_unless_it_is_being_lifted_or_over_the_edge() {
+    fn a_body_held_up_is_quiet_unless_its_height_is_told_or_it_is_over_the_edge() {
         let mut bodies = Bodies::default();
         let mut support = Support::default();
         put(&mut bodies, 1, [0.0; 3], [20.0; 3]);
@@ -150,7 +150,7 @@ mod tests {
         put(&mut bodies, 4, [90.0, 90.0, 5.0], [20.0; 3]);
         support.follow(&bodies);
         let sheet = Workspace::default();
-        let quiet = |lifted| support.quiet(&bodies, &sheet, lifted);
+        let quiet = |told| support.quiet(&bodies, &sheet, told);
         assert_eq!(quiet(None), [false, true, false, false]);
         assert_eq!(quiet(Some(BodyId(2))), [false; 4]);
         let marked = without_marks(bodies.contacts(), &quiet(None));

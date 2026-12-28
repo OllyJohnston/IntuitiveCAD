@@ -100,17 +100,23 @@ impl FloorContact {
     }
 }
 
-/// Lines straight down to the floor from the ends of a body's raised undersides, wherever nothing is
-/// in the way. The lowest part of the body has none, as its standing already says where that is.
+/// Lines straight down to the floor from the ends of a body's raised undersides, flat or right round,
+/// wherever nothing is in the way. The lowest part of the body has none, as its standing already says
+/// where that is.
 pub fn drops(body: &Mesh) -> Vec<[DVec3; 2]> {
     let heights = body.triangles().flatten().map(|corner| corner.z);
+    let edges = body.edges.iter().filter(|edge| is_beneath(edge));
+    let rounds = body.rounds.iter().filter(|round| !round.is_hole);
+    let rounds = rounds.filter_map(Round::lowest);
+    let level_rounds = rounds.clone().filter(|[from, to]| is_level(*from, to.z));
+    // Triangles that stand in for a round side can stop just short of how low it goes.
+    let heights = heights.chain(rounds.flatten().map(|end| end.z));
     let lowest = heights.fold(f64::INFINITY, f64::min);
-    body.edges
-        .iter()
-        .filter(|edge| is_beneath(edge))
-        .flat_map(|edge| {
-            let [from, to] = edge.ends;
-            let along = edge.direction() * CLEARANCE;
+    edges
+        .map(|edge| edge.ends)
+        .chain(level_rounds)
+        .flat_map(|[from, to]| {
+            let along = (to - from).normalize() * CLEARANCE;
             [(from, from + along), (to, to - along)]
         })
         .filter(|(end, _)| end.z > TOLERANCE && !is_level(*end, lowest))
@@ -407,6 +413,31 @@ mod tests {
             Vec3::ONE,
         );
         assert!(drops_from(&mesh).is_empty());
+    }
+
+    #[test]
+    fn a_round_peg_drops_from_along_its_lowest_line() {
+        let peg = |lift: f64, rise: f64| {
+            let ends = [
+                DVec3::new(10.0, 0.0, lift),
+                DVec3::new(40.0, 0.0, lift + rise),
+            ];
+            let mut mesh = Mesh::rod(ends, 8.0, Vec3::ONE);
+            let (min, max) = (Vec3::new(-10.0, -20.0, 0.0), Vec3::new(10.0, 20.0, 60.0));
+            mesh.push_box(min, max, Vec3::ONE);
+            drops_from(&mesh)
+        };
+        assert_eq!(peg(30.0, 0.0), [[10.0, 0.0, 22.0], [40.0, 0.0, 22.0]]);
+        assert!(peg(8.0, 0.0).is_empty(), "it rests on the floor too");
+        assert!(peg(30.0, 5.0).is_empty(), "it is not level");
+        // Nor is there anything to tell of a round groove, which can have only air where it is lowest.
+        let mut grooved = block(0.0, 60.0);
+        grooved.rounds.push(Round {
+            ends: [DVec3::new(200.0, 0.0, 30.0), DVec3::new(220.0, 0.0, 30.0)],
+            radius: 8.0,
+            is_hole: true,
+        });
+        assert!(drops_from(&grooved).is_empty());
     }
 
     #[test]

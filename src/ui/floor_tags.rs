@@ -272,7 +272,7 @@ mod tests {
 
     use super::*;
     use crate::ui::owns_pointer;
-    use crate::ui::size_labels::SizeLabels;
+    use crate::ui::size_labels::{Measured, SizeLabels};
     use crate::viewport::camera::StandardView;
     use crate::viewport::test_scene;
 
@@ -442,7 +442,7 @@ mod tests {
                         &camera,
                         VIEWPORT,
                         &bodies,
-                        0,
+                        Measured::all_of(0),
                         unit,
                         &Space::all_of(room),
                     )

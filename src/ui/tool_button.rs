@@ -45,6 +45,7 @@ pub enum Tool {
     Step,
     StayAboveFloor,
     Sizes,
+    Heights,
 }
 
 impl Tool {

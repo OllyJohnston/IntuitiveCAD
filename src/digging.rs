@@ -771,6 +771,11 @@ impl HoleWork {
         matches!(self, Self::Changing(digging) if digging.is_filled_by(body))
     }
 
+    /// Whether it is a shape that stands out, rather than a hole.
+    pub fn is_pulled_out(&self) -> bool {
+        matches!(self, Self::Drawing(drawn) if drawn.is_out())
+    }
+
     /// What to ask of the kernel to have it like this, unless it already is.
     pub fn command(&self) -> Option<KernelCommand> {
         match self {
