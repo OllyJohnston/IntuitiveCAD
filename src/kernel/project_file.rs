@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 19;
+const VERSION: u32 = 20;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -295,6 +295,18 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let odd = DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7);
+        let raised = HoleChange {
+            points: vec![(StepId(17), odd)],
+            lengths: vec![(StepId(3), 0.1 + 0.2)],
+            ..HoleChange::new(StepId(0), BODY, HoleEdit::Reshape(Reshape::default()))
+        };
+        let raised = KernelCommand::ChangeHole(raised);
+        nineteenth_edits().into_iter().chain([raised]).collect()
+    }
+
+    /// Those of the nineteenth version, in which nothing that stands out could be changed.
+    fn nineteenth_edits() -> Vec<KernelCommand> {
         let resize = KernelCommand::ResizeBody {
             body: BODY,
             size: Size::Along(Axis::X, End::Max),
@@ -358,15 +370,12 @@ mod tests {
 
     /// Those of the fifteenth version, in which nothing could be drawn on a side.
     fn fifteenth_edits() -> Vec<KernelCommand> {
-        let repeat = KernelCommand::ChangeHole(HoleChange {
-            cut: StepId(0),
-            cutter: BODY,
-            edit: HoleEdit::Repeat(HoleRow {
-                more: 4,
-                by: DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7),
-            }),
-            turns: Vec::new(),
-        });
+        let row = HoleRow {
+            more: 4,
+            by: DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7),
+        };
+        let repeat = HoleChange::new(StepId(0), BODY, HoleEdit::Repeat(row));
+        let repeat = KernelCommand::ChangeHole(repeat);
         fourteenth_edits().into_iter().chain([repeat]).collect()
     }
 
@@ -414,10 +423,8 @@ mod tests {
         ];
         let changes = edits.map(|edit| {
             KernelCommand::ChangeHole(HoleChange {
-                cut: StepId(0),
-                cutter: BODY,
-                edit,
                 turns: vec![(StepId(17), DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7))],
+                ..HoleChange::new(StepId(0), BODY, edit)
             })
         });
         // The cut comes first in this history, so that the changes are to something in it.
@@ -685,7 +692,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 19] = [
+        let versions: [(&[u8], _); 20] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -722,7 +729,11 @@ mod tests {
                 include_bytes!("testdata/version_18.icad"),
                 eighteenth_edits(),
             ),
-            (include_bytes!("testdata/version_19.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_19.icad"),
+                nineteenth_edits(),
+            ),
+            (include_bytes!("testdata/version_20.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

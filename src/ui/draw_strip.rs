@@ -1,4 +1,5 @@
-//! The strip above the toolbar while a shape is being drawn on a side of a body.
+//! The strip above the toolbar while a shape is being drawn on a side of a body, or one that stands out
+//! is being changed.
 
 use egui::{Button, Color32, Id, Rect, Response, RichText, Ui};
 
@@ -8,6 +9,8 @@ use super::move_strip::{takes_typing, type_in_next};
 use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use super::to_color;
 use crate::digging::Number;
+use crate::shape_maker::SIZE_LIMITS;
+use crate::sketching::changing::Height;
 use crate::sketching::{Behind, Growth, Kind, Manner, Sketching};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
@@ -29,7 +32,9 @@ pub struct Value {
 pub struct Shown {
     /// What it is drawn on.
     pub body: String,
-    /// What else is cut, if anything is.
+    /// How high up it is, if it stands out there already and is only being changed.
+    pub height: Option<Height>,
+    /// What else is cut or changed, if anything is.
     pub also: Option<String>,
     /// Whether that is one of several boards.
     pub is_merged: bool,
@@ -62,6 +67,7 @@ pub struct Entered {
     pub manner: Option<Manner>,
     pub typed: Option<(Number, f64)>,
     pub depth: Option<f64>,
+    pub height: Option<f64>,
     pub is_out: Option<bool>,
     pub is_separate: Option<bool>,
     pub goes_through: bool,
@@ -81,6 +87,9 @@ impl Entered {
         }
         if let Some(depth) = self.depth {
             drawn.set_depth(depth);
+        }
+        if let Some(height) = self.height {
+            drawn.set_height(height);
         }
         if let Some(is_out) = self.is_out {
             drawn.set_out(is_out);
@@ -129,7 +138,14 @@ pub fn show(
             ui.horizontal(|ui| {
                 form.group(ui, distances);
                 ui.add_space(PART_GAP);
-                form.push(ui, enter);
+                match shown.height {
+                    Some(height) => {
+                        form.stand(ui, enter);
+                        ui.add_space(PART_GAP);
+                        form.height(ui, height);
+                    }
+                    None => form.push(ui, enter),
+                }
                 form.finish(ui);
             });
         });
@@ -148,7 +164,10 @@ struct Form<'a> {
 impl Form<'_> {
     fn tell(&mut self, ui: &mut Ui) {
         let shown = self.shown;
-        ui.strong(format!("Draw on {}", shown.body));
+        ui.strong(match shown.height {
+            Some(_) => format!("Change shape on {}", shown.body),
+            None => format!("Draw on {}", shown.body),
+        });
         ui.add_space(PART_GAP);
         if let Some(also) = &shown.also {
             ui.label(also);
@@ -161,7 +180,7 @@ impl Form<'_> {
             Told::Result(words, color) => ui.colored_label(color, words),
             Told::Next(words) => ui.label(RichText::new(words).weak()),
         };
-        if shown.has_shape && shown.is_out {
+        if shown.has_shape && shown.is_out && shown.height.is_none() {
             ui.add_space(PART_GAP);
             self.piece(ui);
         }
@@ -203,13 +222,15 @@ impl Form<'_> {
     fn manner(&mut self, ui: &mut Ui) {
         let manner = self.shown.manner;
         let mut chosen = manner;
-        for (kind, name) in [(Kind::Rectangle, "Rectangle"), (Kind::Circle, "Circle")] {
-            let button = Button::selectable(manner.kind == kind, name);
-            if ui.add(button).clicked() {
-                chosen.kind = kind;
+        if self.shown.height.is_none() {
+            for (kind, name) in [(Kind::Rectangle, "Rectangle"), (Kind::Circle, "Circle")] {
+                let button = Button::selectable(manner.kind == kind, name);
+                if ui.add(button).clicked() {
+                    chosen.kind = kind;
+                }
             }
+            ui.add_space(PART_GAP);
         }
-        ui.add_space(PART_GAP);
         let is_circle = manner.kind == Kind::Circle;
         for (from_middle, name) in [(false, "From corner"), (true, "From middle")] {
             let is_on = is_circle || manner.from_middle == from_middle;
@@ -269,6 +290,37 @@ impl Form<'_> {
 
     fn note(&mut self, response: Response) {
         if self.shown.has_shape {
+            self.numbers.push(&response);
+        }
+        self.boxes.push(response);
+    }
+
+    /// How far it stands out, which is all that there is to say of one that does already.
+    fn stand(&mut self, ui: &mut Ui, enter: &mut bool) {
+        let hint = "How far it stands out of the face. The arrow does that too.";
+        let name = ui.label("Out").on_hover_text(hint);
+        let depth = (self.shown.depth, self.shown.depth_limits);
+        let is_to_type = takes_typing(ui, enter);
+        let (response, typed) = self.number(ui, depth, hint, is_to_type);
+        self.entered.depth = typed;
+        self.note(response.labelled_by(name.id));
+    }
+
+    /// How high up it is, which slides it on the face.
+    fn height(&mut self, ui: &mut Ui, height: Height) {
+        let hint = "From the floor to the lowest point of the shape. Another height slides it along the \
+                    face.";
+        let level = "This face is level, so the shape is just as high wherever it goes on it.";
+        let name = ui.label("Above floor").on_hover_text(hint);
+        let limits = (-SIZE_LIMITS.1, SIZE_LIMITS.1);
+        let number = ui.add_enabled_ui(height.can_change, |ui| {
+            length_box::live(ui, height.above_floor, limits, self.unit)
+        });
+        let (response, typed) = number.inner;
+        let response = response.on_hover_text(hint).on_disabled_hover_text(level);
+        self.entered.height = typed;
+        let response = response.labelled_by(name.id);
+        if height.can_change {
             self.numbers.push(&response);
         }
         self.boxes.push(response);
@@ -439,6 +491,7 @@ mod tests {
         };
         Shown {
             body: "Left side".into(),
+            height: None,
             is_merged: true,
             also: Some("Cuts Middle shelf as well".into()),
             manner: Manner::default(),
@@ -621,6 +674,56 @@ mod tests {
         assert_eq!(rig.entered, [], "as it is already");
         rig.click("Separate piece");
         assert_eq!(rig.entered[0].is_separate, Some(true));
+    }
+
+    #[test]
+    fn one_that_stands_out_already_has_only_its_numbers_to_change() {
+        let height = Height {
+            above_floor: 1234.56,
+            can_change: true,
+        };
+        let shown = Shown {
+            body: "Middle shelf divider".into(),
+            height: Some(height),
+            also: Some("Changes all 10 shapes, in Left side as well".into()),
+            is_out: true,
+            behind: Behind::Untouched,
+            depth: 1234.56,
+            ..shown()
+        };
+        let mut rig = Rig::new(shown.clone());
+        let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
+        assert!(window.contains_rect(rig.space), "{}", rig.space);
+        for words in [
+            "Change shape on Middle shelf divider",
+            "Stands 1234.56 mm out",
+            "Above floor",
+            "Edge to side",
+            "From middle",
+        ] {
+            assert!(rig.screen.shows(words), "{words}");
+        }
+        for words in ["Rectangle", "Circle", "In", "Same piece", "Right through"] {
+            assert!(!rig.screen.shows(words), "{words}");
+        }
+        rig.with(|screen, ui| screen.frame(vec![Event::Text("9".into())], ui));
+        assert_eq!(rig.shown.depth, 9.0);
+        rig.with(|screen, ui| screen.press(Key::Tab, ui));
+        rig.with(|screen, ui| screen.frame(vec![Event::Text("7".into())], ui));
+        assert_eq!(rig.entered.pop().expect("typed").height, Some(7.0));
+
+        // On a level face there is no other height to go to.
+        let level = Height {
+            can_change: false,
+            ..height
+        };
+        let mut rig = Rig::new(Shown {
+            height: Some(level),
+            ..shown
+        });
+        rig.with(|screen, ui| screen.press(Key::Tab, ui));
+        rig.with(|screen, ui| screen.frame(vec![Event::Text("7".into())], ui));
+        assert!(rig.entered.iter().all(|entered| entered.height.is_none()));
     }
 
     #[test]

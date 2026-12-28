@@ -1,0 +1,214 @@
+{
+ "format": "IntuitiveCAD project",
+ "version": 20,
+ "sheet": {
+  "size": [
+   2000.0,
+   2000.0
+  ],
+  "unit": "Millimetre",
+  "grid": "FollowsZoom",
+  "keep_proportions": false
+ },
+ "cuts": {
+  "blade": 3.0,
+  "sheets": []
+ },
+ "history": {
+  "steps": [
+   {
+    "id": 0,
+    "command": {
+     "CreateBox": {
+      "body": 0,
+      "min": [
+       -300.0,
+       -9.0,
+       0.0
+      ],
+      "size": [
+       600.0,
+       18.0,
+       700.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 1,
+    "command": {
+     "SetMaterial": {
+      "body": 0,
+      "coat": {
+       "material": "Pine",
+       "along": "Z",
+       "called": "Z"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 2,
+    "command": {
+     "RenameBody": {
+      "body": 0,
+      "name": "Peg board"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 4,
+    "command": {
+     "ChangeHole": {
+      "cut": 3,
+      "cutter": 1,
+      "edit": {
+       "Repeat": {
+        "more": 4,
+        "by": [
+         110.0,
+         0.0,
+         0.0
+        ]
+       }
+      },
+      "turns": []
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 3,
+    "command": {
+     "CutWith": {
+      "cutter": 1,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -220.0,
+        -9.0,
+        600.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 10.0
+        }
+       },
+       "pull": {
+        "By": 70.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 5,
+    "command": {
+     "CutWith": {
+      "cutter": 2,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -150.0,
+        -9.0,
+        350.0
+       ],
+       "figure": {
+        "Rectangle": [
+         80.0,
+         30.0
+        ]
+       },
+       "pull": {
+        "By": 60.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   }
+  ],
+  "turns": [
+   {
+    "Edit": 0
+   },
+   {
+    "Edit": 1
+   },
+   {
+    "Edit": 2
+   },
+   {
+    "Edit": 3
+   },
+   {
+    "Edit": 4
+   },
+   {
+    "Edit": 5
+   }
+  ],
+  "here": 6
+ }
+}

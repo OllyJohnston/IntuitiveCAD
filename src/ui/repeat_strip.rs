@@ -1,4 +1,4 @@
-//! The strip above the toolbar while a row is being made of a body or a hole.
+//! The strip above the toolbar while a row is being made of a body, a hole or a shape that stands out.
 
 use egui::{Button, Id, Rect, Response, RichText, Sense, Ui, Vec2};
 
@@ -34,13 +34,24 @@ pub enum Of {
     Bodies,
     /// Holes, so many of which are repeated together. Those are measured between their middles.
     Holes(u32),
+    /// The same for shapes that stand out.
+    Shapes(u32),
 }
 
 impl Of {
     fn together(self) -> u32 {
         match self {
             Self::Bodies => 1,
-            Self::Holes(together) => together,
+            Self::Holes(together) | Self::Shapes(together) => together,
+        }
+    }
+
+    /// What one of them is.
+    fn one(self) -> &'static str {
+        match self {
+            Self::Bodies => "object",
+            Self::Holes(_) => "hole",
+            Self::Shapes(_) => "shape",
         }
     }
 }
@@ -130,6 +141,8 @@ fn tell(ui: &mut Ui, shown: &Shown) {
         Of::Bodies => format!("Repeat {}", shown.name),
         Of::Holes(1) => format!("Repeat hole in {}", shown.name),
         Of::Holes(together) => format!("Repeat {together} holes in {}", shown.name),
+        Of::Shapes(1) => format!("Repeat shape on {}", shown.name),
+        Of::Shapes(together) => format!("Repeat {together} shapes on {}", shown.name),
     };
     ui.strong(title);
     ui.add_space(PART_GAP);
@@ -139,9 +152,9 @@ fn tell(ui: &mut Ui, shown: &Shown) {
         ui.add_space(PART_GAP);
     }
     tell_fit(ui, shown.fit);
-    let hint = match shown.of {
-        Of::Bodies | Of::Holes(1) => "Drag the last one",
-        Of::Holes(_) => "Drag the last ones",
+    let hint = match shown.of.together() {
+        1 => "Drag the last one",
+        _ => "Drag the last ones",
     };
     ui.label(RichText::new(hint).weak());
 }
@@ -192,14 +205,15 @@ fn fill_in(
     let mut entered = Entered::default();
     let is_to_type = takes_typing(ui, enter);
     let name = ui.label("Copies");
+    let one = shown.of.one();
     let counter = Counter {
         shown: copies(shown.number),
         fewest: copies(FEWEST),
         most: copies(shown.most),
         why_no_fewer: "There is at least one copy",
-        purpose: match shown.of {
-            Of::Bodies | Of::Holes(1) => "How many more to make, besides the one that is there",
-            Of::Holes(_) => "How many more times to make all of these holes",
+        purpose: match shown.of.together() {
+            1 => "How many more to make, besides the one that is there",
+            _ => "How many more times to make all of these",
         },
         is_to_type,
         is_live: true,
@@ -218,7 +232,7 @@ fn fill_in(
             axis => format!("Go along {}", axis.name()),
         };
         let button = ui.add_enabled(shown.ways.contains(&axis), button);
-        let button = button.on_disabled_hover_text("The hole goes that way itself");
+        let button = button.on_disabled_hover_text(format!("The {one} goes that way itself"));
         if button.on_hover_text(hint).clicked() {
             entered.along = Some(axis);
         }
@@ -228,36 +242,48 @@ fn fill_in(
     entered.turns_round = flip.clicked();
 
     ui.add_space(NUMBER_PART_GAP);
-    let [between, from_end_to_end] = match shown.of {
-        Of::Bodies => [
+    let [between, from_end_to_end] = if shown.of == Of::Bodies {
+        [
             (
                 "Gap",
-                "The space between one and the next. The overall size follows from it.",
+                "The space between one and the next. The overall size follows from it.".to_owned(),
             ),
             (
                 "Overall",
-                "From the outside of the first to the outside of the last. The gap follows from it.",
+                "From the outside of the first to the outside of the last. The gap follows from it."
+                    .to_owned(),
             ),
-        ],
-        Of::Holes(_) => [
+        ]
+    } else {
+        [
             (
                 "Spacing",
-                "From the middle of one hole to the middle of the next. The overall length follows \
-                 from it.",
+                format!(
+                    "From the middle of one {one} to the middle of the next. The overall length \
+                     follows from it."
+                ),
             ),
             (
                 "Overall",
-                "From the middle of the first hole to the middle of the last. The spacing follows \
-                 from it.",
+                format!(
+                    "From the middle of the first {one} to the middle of the last. The spacing \
+                     follows from it."
+                ),
             ),
-        ],
+        ]
     };
     let gap;
-    (gap, entered.gap) = length(ui, between, shown.gap, unit, false);
+    (gap, entered.gap) = length(ui, (between.0, &between.1), shown.gap, unit, false);
     numbers.push(&gap);
     ui.add_space(NUMBER_PART_GAP);
     let overall;
-    (overall, entered.overall) = length(ui, from_end_to_end, shown.overall, unit, false);
+    (overall, entered.overall) = length(
+        ui,
+        (from_end_to_end.0, &from_end_to_end.1),
+        shown.overall,
+        unit,
+        false,
+    );
     numbers.push(&overall);
 
     ui.add_space(NUMBER_PART_GAP);

@@ -3,9 +3,9 @@
 use glam::DVec3;
 
 use super::parts::{Assemblies, BoardOf, HoleMade};
-use super::protocol::{BodyId, CutSite, Hole, HoleSpot};
-use super::shape::{Outcome, explain};
-use super::steps::Body;
+use super::protocol::{Base, BodyId, CutSite, Hole, HoleSpot, Unchangeable};
+use super::shape::{Outcome, Shape, explain};
+use super::steps::{Bodies, Body};
 use super::tessellator::{DETAIL, mesh_of};
 
 /// How far a point of what is drawn can be from the surface that it stands in for, in millimetres.
@@ -13,17 +13,46 @@ const STRAY: f64 = 1.5 * DETAIL.deflection_linear;
 
 const A_COPY: &str = "Change the original";
 const STRETCHED: &str = "Scaled since";
+/// Of something that stands out, where there is nothing left of the side below it.
+const NOTHING_BELOW: &str = "Changed since";
 
-/// The hole at some point of a body, or why that cannot be changed, in a few words for the user. A
-/// body that stayed in the hole that it made stands for that.
-pub fn find(spot: HoleSpot, assemblies: &Assemblies) -> Outcome<Option<Hole>> {
-    let HoleSpot { body, at, look } = spot;
+/// The hole at some point of a body or what stands out of it there, or why that cannot be changed. A body
+/// that stayed in the hole that it made stands for that.
+pub fn find(
+    spot: HoleSpot,
+    bodies: &Bodies,
+    assemblies: &Assemblies,
+) -> Result<Option<Hole>, Unchangeable> {
+    // Of all that was stretched there is no telling what is at that point, but they may all be alike.
+    let holes = assemblies.holes(spot.body);
+    let mut stretched = holes.iter().filter(|hole| hole.is_stretched).peekable();
+    let are_raised = stretched.peek().is_some() && stretched.all(|hole| hole.is_raised);
+    let mut is_raised = are_raised;
+    let found = found_at(spot, bodies, assemblies, &mut is_raised);
+    found.map_err(|reason| Unchangeable { reason, is_raised })
+}
+
+/// The same with only the reason, and whether what was found there stands out.
+fn found_at(
+    HoleSpot { body, at, look }: HoleSpot,
+    bodies: &Bodies,
+    assemblies: &Assemblies,
+    is_raised: &mut bool,
+) -> Outcome<Option<Hole>> {
     let mut is_stretched = false;
     for hole in assemblies.holes(body).iter().rev() {
+        // The surface of what stands out is that of the body, and round a hole it is the other way round.
+        let look = if hole.is_raised { -look } else { look };
         if hole.is_stretched {
             is_stretched = true;
         } else if hole.removed.shape()?.is_met_at(at, look, STRAY) {
-            return about(body, hole, at, assemblies).map(Some);
+            *is_raised = hole.is_raised;
+            let mut found = about(body, hole, at, assemblies)?;
+            if hole.is_raised {
+                let whole = bodies.get(&body).ok_or(NOTHING_BELOW)?;
+                found.base = Some(base_of(whole, hole, assemblies.holes(body))?);
+            }
+            return Ok(Some(found));
         }
     }
     let mut own: Vec<_> = assemblies
@@ -87,6 +116,34 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
         contact: cutter.contact.clone(),
         around: around.collect::<Result<_, _>>().map_err(explain)?,
         board: board.map(|board| board.named),
+        base: None,
+    })
+}
+
+/// A body without what stands out of it here, nor any others that came of the same cut.
+fn base_of(whole: &Body, raised: &HoleMade, all: &[HoleMade]) -> Outcome<Base> {
+    let same = all
+        .iter()
+        .filter(|own| own.cut == raised.cut && own.is_copy == raised.is_copy);
+    let same = same.map(|own| own.removed.shape());
+    let same: Vec<_> = same.collect::<Outcome<_>>()?;
+    let own = raised.removed.shape()?;
+    let mut nearest: Option<(Shape, u32, f64)> = None;
+    // What stands on it comes loose without it, and the rest is what it stands on itself.
+    for left in whole.shape.left_after(&same)? {
+        let left = left.seamless()?;
+        if let Some((side, off)) = left.side_under(&own)
+            && nearest.as_ref().is_none_or(|(.., least)| off < *least)
+        {
+            nearest = Some((left, side, off));
+        }
+    }
+    let (left, side, _) = nearest.ok_or(NOTHING_BELOW)?;
+    let left = Body::new(left)?;
+    Ok(Base {
+        mesh: left.mesh.clone(),
+        contact: left.contact.clone(),
+        side,
     })
 }
 
@@ -195,7 +252,7 @@ mod tests {
         body: BodyId,
         at: [f64; 3],
         look: DVec3,
-    ) -> Result<Option<Box<Hole>>, String> {
+    ) -> Result<Option<Box<Hole>>, Unchangeable> {
         let spot = HoleSpot {
             body,
             at: at.into(),
@@ -204,6 +261,13 @@ mod tests {
         match modeler.execute(KernelCommand::FindHole(spot)) {
             KernelResult::HoleFound(of, found) if of == spot => found,
             other => panic!("{other:?}"),
+        }
+    }
+
+    fn of_hole(reason: &str) -> Unchangeable {
+        Unchangeable {
+            reason: reason.into(),
+            is_raised: false,
         }
     }
 
@@ -218,12 +282,11 @@ mod tests {
                 merge: hole.cut,
                 body: hole.cutter,
             },
-            edit: Box::new(KernelCommand::ChangeHole(HoleChange {
-                cut: hole.cut,
-                cutter: hole.cutter,
+            edit: Box::new(KernelCommand::ChangeHole(HoleChange::new(
+                hole.cut,
+                hole.cutter,
                 edit,
-                turns: Vec::new(),
-            })),
+            ))),
         }
     }
 
@@ -329,6 +392,7 @@ mod tests {
                 around: Vec::new(),
                 board: None,
                 beside: Vec::new(),
+                base: None,
             },
             edit,
         );
@@ -403,7 +467,7 @@ mod tests {
         do_all(&mut modeler, [row, turned]);
         let before = bounds(&modeler, COPY);
         let in_copy = found(&mut modeler, BodyId(8), [40.0, 225.0, 9.0], -DVec3::X);
-        assert_eq!(in_copy.expect_err("only a copy"), A_COPY);
+        assert_eq!(in_copy.expect_err("only a copy"), of_hole(A_COPY));
         let removed = |modeler: &Modeler| modeler.holes_of(COPY)[0].removed.cutter();
         let was = removed(&modeler).solid.center();
         move_hole(&mut modeler, FIRST, DVec3::X * 40.0);
@@ -478,7 +542,7 @@ mod tests {
         assert!(is_there(&modeler));
         let at = was + DVec3::X * 10.0;
         let in_copy = found(&mut modeler, COPY, at.with_z(9.0).to_array(), -DVec3::X);
-        assert_eq!(in_copy.expect_err("only a copy"), A_COPY);
+        assert_eq!(in_copy.expect_err("only a copy"), of_hole(A_COPY));
         move_hole(&mut modeler, FIRST, DVec3::X * 40.0);
         assert_stays(&modeler, COPY, before, "turned");
         // What went to the right goes to the left in the image, which was turned from there.
@@ -581,7 +645,7 @@ mod tests {
         };
         do_all(&mut modeler, [merge, copy, longer]);
         let in_copy = found(&mut modeler, COPY, [40.0, 225.0, 9.0], -DVec3::X);
-        assert_eq!(in_copy.expect_err("not here"), A_COPY);
+        assert_eq!(in_copy.expect_err("not here"), of_hole(A_COPY));
         let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
         // Once it was resized there is no telling its boards apart.
         assert_eq!((on.sites.len(), &*on.others), (2, &[COPY][..]));
@@ -596,7 +660,7 @@ mod tests {
         };
         do_all(&mut modeler, [scaled]);
         let lost = found(&mut modeler, FIRST, [80.0, 50.0, 18.0], -DVec3::X);
-        assert_eq!(lost.expect_err("not any more"), STRETCHED);
+        assert_eq!(lost.expect_err("not any more"), of_hole(STRETCHED));
     }
 
     #[test]

@@ -83,10 +83,21 @@ impl Drilling {
         // As wide a space as there is hole, unless there is no room for that.
         let size = max - min;
         let step = tidy(2.0 * size[along], unit);
+        if size[along] * f64::from(row.number() - 1) > most(along) {
+            // Then not even side by side, so one is as many as there may be room for.
+            row.set_number(repeating::FEWEST);
+        }
         let further = f64::from(row.number() - 1);
         if step * further > most(along) {
-            let least = row.gap_limits().0;
-            row.set_gap(tidy(most(along) / (further + 1.0), unit).max(least));
+            // As much between them as there is beyond the last one.
+            let left = most(along) - size[along] * further;
+            let between = left / (further + 1.0);
+            let between = if between > CLOSE {
+                tidy(between, unit)
+            } else {
+                0.0
+            };
+            row.set_gap(size[along] + between);
         } else {
             row.set_gap(step);
         }

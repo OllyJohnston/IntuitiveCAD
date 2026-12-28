@@ -28,11 +28,13 @@ use super::timeline::{Timeline, Trouble};
 use crate::setup::Setup;
 use crate::units::LengthUnit;
 use crate::viewport::changes::{Size, taken_up};
+use crate::viewport::frame::OwnBox;
 
 /// Until there is a way to change what was drawn out of something.
 const GONE: &str = "That body is no longer there.";
 const MISSED: &str = "The hole would miss the object.";
 const SOME_MISSED: &str = "Some of the holes would miss the object.";
+const LATER_MISSED: &str = "A later cut would miss the object. Change or remove that first.";
 
 /// Finer than a 3D printer can follow.
 const PRINT_DETAIL: Tessellation = Tessellation {
@@ -80,8 +82,19 @@ struct Built {
     troubles: HashMap<StepId, Trouble>,
     /// What is to be different about cuts still to come.
     changes: HashMap<StepId, Vec<HoleEdit>>,
-    /// Where turns still to come go about, by the latest of the edits that say so.
-    held: HashMap<StepId, (StepId, DVec3)>,
+    /// What later steps are to go by, by the latest of the edits that say so.
+    held: HashMap<StepId, (StepId, Held)>,
+}
+
+/// What a step went by before anything was changed ahead of it.
+#[derive(Clone, Copy)]
+enum Held {
+    /// The point that a turn goes about, as seen from the middle of its body.
+    Pivot(DVec3),
+    /// The same, or a point that a mirror stands on, as the body lay when it was made.
+    Point(DVec3),
+    /// How long to have a body, without what stands out of it.
+    Length(f64),
 }
 
 impl Built {
@@ -89,12 +102,51 @@ impl Built {
     fn expect(&mut self, step: StepId, change: &HoleChange) {
         let edits = self.changes.entry(change.cut).or_default();
         edits.push(change.edit.clone());
-        for &(turn, pivot) in &change.turns {
-            let held = self.held.entry(turn).or_insert((step, pivot));
-            if held.0.0 <= step.0 {
-                *held = (step, pivot);
+        let turns = change.turns.iter();
+        let turns = turns.map(|(turn, pivot)| (*turn, Held::Pivot(*pivot)));
+        let points = change.points.iter();
+        let points = points.map(|(later, point)| (*later, Held::Point(*point)));
+        let lengths = change.lengths.iter();
+        let lengths = lengths.map(|(later, length)| (*later, Held::Length(*length)));
+        for (later, held) in turns.chain(points).chain(lengths) {
+            let latest = self.held.entry(later).or_insert((step, held));
+            if latest.0.0 <= step.0 {
+                *latest = (step, held);
             }
         }
+    }
+
+    /// An edit that goes by what it went by before, whatever has been changed ahead of it.
+    fn held_to(&self, step: StepId, command: &KernelCommand) -> KernelCommand {
+        let mut command = command.clone();
+        let held = self.held.get(&step).map(|(_, held)| *held);
+        let body = command.body().and_then(|body| {
+            let made = self.bodies.get(&body)?;
+            draw([(&body, made)]).ok()?;
+            Some((body, made))
+        });
+        let Some((held, (body, before))) = held.zip(body) else {
+            return command;
+        };
+        let middle = before.contact.middle();
+        match (&mut command, held) {
+            (KernelCommand::RotateBody { rotation, .. }, Held::Pivot(pivot)) => {
+                rotation.held = Some(pivot);
+            }
+            (KernelCommand::RotateBody { rotation, .. }, Held::Point(point)) => {
+                rotation.held = Some(self.assemblies.now_at(body, point) - middle);
+            }
+            (KernelCommand::MirrorBody { mirror, .. }, Held::Point(point)) => {
+                let off = self.assemblies.now_at(body, point) - middle;
+                mirror.by = 2.0 * off[mirror.axis as usize];
+            }
+            (KernelCommand::ResizeBody { size, length, .. }, Held::Length(rest)) => {
+                let own = OwnBox::of(&before.mesh, &before.contact);
+                *length = rest + size.standing_out(&own).iter().sum::<f64>();
+            }
+            _ => {}
+        }
+        command
     }
 }
 
@@ -160,7 +212,7 @@ impl Modeler {
                 Ok(KernelResult::BoardsFound(body, boards))
             }
             KernelCommand::FindHole(spot) => {
-                let found = holes::find(spot, &self.assemblies);
+                let found = holes::find(spot, &self.bodies, &self.assemblies);
                 Ok(KernelResult::HoleFound(
                     spot,
                     found.map(|hole| hole.map(Box::new)),
@@ -349,6 +401,22 @@ impl Modeler {
         tried(whole, drafts(made)?)
     }
 
+    /// Has a change to a hole say what later steps went by, for them to leave their bodies where they
+    /// are.
+    fn hold_later(&self, change: &mut HoleChange) {
+        let since = self.timeline.since(change.cut).into_iter();
+        let known = &self.assemblies;
+        if self.timeline.is_raised(change.cut) {
+            let point = |step| Some((step, known.point(step)?));
+            change.points = since.clone().filter_map(point).collect();
+            let length = |step| Some((step, known.length(step)?));
+            change.lengths = since.filter_map(length).collect();
+        } else {
+            let pivot = |step| Some((step, known.pivot(step)?));
+            change.turns = since.filter_map(pivot).collect();
+        }
+    }
+
     /// Works out the whole history with such an edit in it. How that is done says whether all of it is
     /// drawn as well.
     fn with_part_changed(
@@ -358,10 +426,8 @@ impl Modeler {
         mut edit: KernelCommand,
         carry_out: impl FnOnce(&mut Self, &Timeline) -> Built,
     ) -> Outcome<(Timeline, StepId, Built)> {
-        if let KernelCommand::ChangeHole(HoleChange { cut, turns, .. }) = &mut edit {
-            let since = self.timeline.turns_since(*cut).into_iter();
-            let pivot = |turn| Some((turn, self.assemblies.pivot(turn)?));
-            *turns = since.filter_map(pivot).collect();
+        if let KernelCommand::ChangeHole(change) = &mut edit {
+            self.hold_later(change);
         }
         if let KernelCommand::ResizeBody {
             size: Size::Along(axis, _),
@@ -376,6 +442,7 @@ impl Modeler {
                 return Err(taken_up([gained, 0.0], LengthUnit::Millimetre));
             }
         }
+        let is_hole = matches!(edit, KernelCommand::ChangeHole(_));
         let is_moved_hole = matches!(
             &edit,
             KernelCommand::ChangeHole(HoleChange {
@@ -390,13 +457,18 @@ impl Modeler {
         let is_new = |id: &StepId| *id == step || is_in_effect(id);
         let trouble = {
             let mut steps = timeline.wanted().map(|step| step.id).filter(is_new);
-            steps.find_map(|step| built.troubles.get(&step).cloned())
+            steps.find_map(|step| Some((step, built.troubles.get(&step).cloned()?)))
         };
         let refused = match trouble {
-            Some(Trouble::Failed(reason)) if is_moved_hole && cutting::is_miss(&reason) => {
-                Some(MISSED.to_owned())
+            Some((of, Trouble::Failed(reason))) if is_hole && cutting::is_miss(&reason) => {
+                let missed = if of == part.merge {
+                    MISSED
+                } else {
+                    LATER_MISSED
+                };
+                Some(missed.to_owned())
             }
-            Some(trouble) => Some(in_words(trouble)),
+            Some((_, trouble)) => Some(in_words(trouble)),
             None if is_moved_hole && self.is_missed(whole, part.merge) => Some(MISSED.to_owned()),
             None if is_moved_hole && self.has_idle_holes(part.merge) => {
                 Some(SOME_MISSED.to_owned())
@@ -487,11 +559,7 @@ impl Modeler {
                     let cut = changes.iter().fold(cut.clone(), CutOut::changed);
                     &KernelCommand::CutWith(cut)
                 }
-                &KernelCommand::RotateBody { body, mut rotation } => {
-                    rotation.held = built.held.get(&step.id).map(|(_, pivot)| *pivot);
-                    &KernelCommand::RotateBody { body, rotation }
-                }
-                command => command,
+                command => &built.held_to(step.id, command),
             };
             match self.recall(step.id, command, &built) {
                 Ok(made) => {

@@ -29,12 +29,22 @@ pub struct Side {
 impl Side {
     /// The side of a body with this number, if that is flat.
     pub fn new(mesh: &Mesh, contact: &FloorContact, number: u32) -> Option<Self> {
+        Self::along(mesh, contact, number, None)
+    }
+
+    /// The same, with these for its ways if there are any to go by.
+    pub fn along(
+        mesh: &Mesh,
+        contact: &FloorContact,
+        number: u32,
+        ways: Option<[DVec3; 2]>,
+    ) -> Option<Self> {
         let body = Body::new(mesh, contact.bounds);
         let faces = body.flat_faces();
         let face = faces.iter().find(|face| face.number == number)?;
         let out = face.normal;
         let own = OwnBox::of(mesh, contact).frame.directions();
-        let [u, v] = match own.iter().position(|way| way.dot(out).abs() > SAME_WAY) {
+        let of_body = || match own.iter().position(|way| way.dot(out).abs() > SAME_WAY) {
             Some(across) => [own[(across + 1) % 3], own[(across + 2) % 3]],
             None => {
                 // It slopes, or is of a part that was turned before it was merged.
@@ -46,6 +56,7 @@ impl Side {
                 [along, out.cross(along)]
             }
         };
+        let [u, v] = ways.unwrap_or_else(of_body);
         let [u, v] = right_handed(upwards(u), upwards(v), out);
         let flat = Flat {
             normal: out,

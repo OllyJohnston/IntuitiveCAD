@@ -1,7 +1,7 @@
 //! What each merged body was put together from, and how big those parts are. For one that was cut, that
 //! is what there was before.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use glam::{DMat3, DVec3};
@@ -12,14 +12,17 @@ use super::protocol::{
     PartOf, Reshape, StepId,
 };
 use super::shape::{Outcome, Shape};
-use super::steps::{Body, Drawn};
+use super::steps::{Body, Drawn, draw};
 use crate::viewport::axes::Axis;
-use crate::viewport::changes::{Size, rise};
+use crate::viewport::changes::{End, Size, rise};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::Part;
 use crate::viewport::sizes::{Sizes, round_about};
 use crate::viewport::stock::Stock;
+
+/// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
+const CLOSE: f64 = 1e-3;
 
 /// An edit that is in effect, with the bodies that it was worked out from and what came of it.
 pub struct Edit<'a> {
@@ -47,6 +50,36 @@ impl Motion {
         turn: DMat3::IDENTITY,
         by: DVec3::ZERO,
     };
+
+    fn shift(by: DVec3) -> Self {
+        Self { by, ..Self::NONE }
+    }
+
+    /// Where an edit takes a body that was like `before` until then, other than by its shape changing.
+    fn of(command: &KernelCommand, before: &Body) -> Option<Self> {
+        Some(match command {
+            KernelCommand::MoveBody { by, .. } => Self::shift(*by),
+            KernelCommand::SnapToFloor { .. } => Self::shift(before.contact.to_floor()),
+            KernelCommand::RotateBody { rotation, .. } => {
+                rotation.motion(&before.mesh, &before.contact)?.into()
+            }
+            KernelCommand::MirrorBody { mirror, .. } => mirror.motion(&before.contact).into(),
+            &KernelCommand::ResizeBody {
+                size: size @ Size::Diameter(axis),
+                length,
+                ..
+            } => {
+                let own = OwnBox::of(&before.mesh, &before.contact);
+                let grown = (length - size.within(&own)) / 2.0;
+                Self::shift(rise(own.frame.direction(axis), grown))
+            }
+            _ => return None,
+        })
+    }
+
+    fn apply(self, point: DVec3) -> DVec3 {
+        self.turn * point + self.by
+    }
 
     fn then(self, next: Self) -> Self {
         Self {
@@ -128,7 +161,7 @@ impl Removed {
 
 impl Piece {
     fn described(&self) -> PartOf {
-        let Drawn { mesh, contact } = &**self.made;
+        let Drawn { mesh, contact } = self.drawn();
         let sizes = Sizes::of(mesh, contact);
         let coat = Coat::on(mesh, &sizes.own).map(|coat| coat.material);
         PartOf {
@@ -142,7 +175,7 @@ impl Piece {
     }
 
     fn as_board(&self) -> Board {
-        let Drawn { mesh, contact } = &**self.made;
+        let Drawn { mesh, contact } = self.drawn();
         let own = OwnBox::of(mesh, contact);
         let nearest = |grain: DVec3| {
             let lean = |axis: Axis| own.frame.direction(axis).dot(grain).abs();
@@ -171,27 +204,40 @@ impl Piece {
         }
     }
 
-    /// Goes along with something that was drawn out of it, which makes it take a larger piece.
-    fn gain(&mut self, raised: &Rc<Body>) {
-        let Motion { turn, by } = self.motion.back();
+    /// What it looks like as it was made. That is only found out once it is of interest, as it takes far
+    /// longer than all the rest.
+    fn drawn(&self) -> &Drawn {
+        match draw([(&self.id.body, &self.made)]) {
+            Ok(()) => &self.made,
+            Err((_, reason)) => {
+                log::warn!(reason; "A larger piece could not be drawn");
+                &self.bare
+            }
+        }
+    }
+
+    /// Goes along with what was drawn out of it, which makes it take a larger piece.
+    fn gain(&mut self, raised: &[Removed]) {
         let made = &self.made.shape;
-        let more = raised.shape.carried(turn, by).looking_like(made);
-        let larger = made.combine(&[&more], Boolean::Union);
+        let more = raised.iter().map(|raised| {
+            let Motion { turn, by } = raised.motion.then(self.motion.back());
+            let shape = &raised.cutter.shape;
+            shape.carried(turn, by).looking_like(made)
+        });
+        let more: Vec<_> = more.collect();
+        // All at once, as this takes longer the more there is of it already.
+        let larger = made.combine(&more.iter().collect::<Vec<_>>(), Boolean::Union);
         let larger = larger.map(|larger| larger.with_raised(&more));
-        match larger.and_then(Body::new) {
-            Ok(larger) => self.made = larger,
+        match larger {
+            Ok(larger) => self.made = Body::left(larger, HashSet::new()),
             Err(reason) => log::warn!(reason; "A piece could not be made larger"),
         }
-        self.since.push(Since::More(Removed {
-            cutter: Rc::clone(raised),
-            clearance: 0.0,
-            motion: Motion::NONE,
-        }));
+        self.since.extend(raised.iter().cloned().map(Since::More));
     }
 
     /// The box around what it takes to make it, where that is now.
     fn stock(&self) -> Stock {
-        let Drawn { mesh, contact } = &**self.made;
+        let Drawn { mesh, contact } = self.drawn();
         let Motion { turn, by } = self.motion;
         Stock::of(&OwnBox::of(mesh, contact)).carried(turn, by)
     }
@@ -240,7 +286,7 @@ impl Piece {
 
     fn outline(&self) -> Vec<[DVec3; 2]> {
         let Motion { turn, by } = self.motion;
-        let edges = self.made.mesh.pieces_of(Part::Whole);
+        let edges = self.drawn().mesh.pieces_of(Part::Whole);
         edges.map(|ends| ends.map(|end| turn * end + by)).collect()
     }
 }
@@ -270,12 +316,12 @@ struct Assembly {
     boards: Vec<Piece>,
     /// Whether all of it was made another size, so that its parts are no longer as big as they were.
     is_resized: bool,
-    /// What was cut out of it, or out of what it was merged from. Unlike the boards, these are known
+    /// What was cut out of it or stands out of it, or of what it was merged from. Unlike the boards, these are known
     /// for as long as they are where they were in it.
     holes: Vec<HoleMade>,
 }
 
-/// What one cut took out of a body.
+/// What one cut took out of a body, or added to it.
 #[derive(Clone)]
 pub struct HoleMade {
     pub cut: StepId,
@@ -290,6 +336,67 @@ pub struct HoleMade {
     pub is_copy: bool,
     /// Whether the body was stretched since, which leaves the hole another shape.
     pub is_stretched: bool,
+    /// Whether it stands out of the body, so that nothing was cut at all.
+    pub is_raised: bool,
+}
+
+impl HoleMade {
+    /// Goes along with one side of a body moving, or with what stands out there.
+    fn follow_side(&mut self, side: &MovedSide) {
+        let vertices = self.removed.cutter.mesh.vertices.iter();
+        let places = vertices.map(|vertex| vertex.position.as_dvec3());
+        let depths = places.map(|at| side.depth(self.removed.motion.apply(at)));
+        let [least, most] = depths.fold([f64::INFINITY, f64::NEG_INFINITY], |[least, most], at| {
+            [least.min(at), most.max(at)]
+        });
+        if side.kept > 0.0 && most <= side.kept + CLOSE {
+            let by = Motion::shift(side.by);
+            self.removed.motion = self.removed.motion.then(by);
+        } else if self.is_raised && least < CLOSE {
+            self.is_stretched = true;
+        }
+    }
+}
+
+/// A side of a body that moves to give it another length.
+struct MovedSide {
+    own: OwnBox,
+    axis: Axis,
+    end: End,
+    /// How far in from there it all moves as it is.
+    kept: f64,
+    by: DVec3,
+}
+
+impl MovedSide {
+    fn of(command: &KernelCommand, before: &Body) -> Option<Self> {
+        let &KernelCommand::ResizeBody {
+            size: size @ Size::Along(axis, end),
+            length,
+            keeps_raised,
+            ..
+        } = command
+        else {
+            return None;
+        };
+        let own = OwnBox::of(&before.mesh, &before.contact);
+        let kept = if keeps_raised {
+            own.standing_out_at(axis, end)
+        } else {
+            0.0
+        };
+        Some(Self {
+            own,
+            axis,
+            end,
+            kept,
+            by: own.frame.outwards(axis, end) * (length - size.within(&own)),
+        })
+    }
+
+    fn depth(&self, at: DVec3) -> f64 {
+        self.own.depth(at, self.axis, self.end)
+    }
 }
 
 /// Every body that was merged or cut, and what each of those is made up of.
@@ -298,6 +405,12 @@ pub struct Assemblies {
     all: HashMap<BodyId, Assembly>,
     /// Which point each turn went about, as seen from the middle of the bounds.
     pivots: HashMap<StepId, DVec3>,
+    /// Where each body has gone to since it was made.
+    placed: HashMap<BodyId, Motion>,
+    /// The point that each turn went about, or that a mirror stood on, as the body lay when it was made.
+    points: HashMap<StepId, DVec3>,
+    /// How long each change of length left what is between the shapes that stand out.
+    lengths: HashMap<StepId, f64>,
     pub names: Names,
 }
 
@@ -320,23 +433,31 @@ impl Assemblies {
             command,
             from,
         } = *edit;
-        if let (KernelCommand::RotateBody { rotation, .. }, [Some(before)]) = (command, from) {
-            let pivot = rotation.pivot_on(&before.mesh, &before.contact);
-            self.pivots.insert(step, pivot - before.contact.middle());
+        if let Some((body, Some(before))) = command.body().zip(from.first()) {
+            self.note(step, command, (body, before));
         }
         if let Some((of, copies)) = command.copies() {
             let mut bodies = command.numbers().zip(from);
             let made = bodies.find(|(body, _)| *body == of);
-            let made = made.and_then(|(_, made)| made.as_ref());
-            if let Some((original, made)) = self.all.get(&of).zip(made) {
-                let copies = copies.into_iter().map(|(body, placed)| {
-                    let motion = placed.motion(&made.contact).into();
-                    (body, original.copied(motion))
-                });
-                let copies: Vec<_> = copies.collect();
-                self.all.extend(copies);
+            let Some(made) = made.and_then(|(_, made)| made.as_ref()) else {
+                return;
+            };
+            for (body, placed) in copies {
+                let motion = placed.motion(&made.contact).into();
+                self.placed.insert(body, self.placed(of).then(motion));
+                if let Some(original) = self.all.get(&of) {
+                    self.all.insert(body, original.copied(motion));
+                }
             }
             return;
+        }
+        if let Some((body, Some(before))) = command.body().zip(from.first())
+            && let Some(motion) = Motion::of(command, before)
+        {
+            self.placed.insert(body, self.placed(body).then(motion));
+            if let Some(assembly) = self.all.get_mut(&body) {
+                assembly.carry(motion);
+            }
         }
         match command {
             KernelCommand::BooleanOp {
@@ -356,15 +477,11 @@ impl Assemblies {
                 let Ok(cutter) = cutting::cutter_of(cut, was) else {
                     return;
                 };
-                if cut.is_raised() {
-                    self.raise(cut, &cutter);
-                    return;
-                }
                 let places = cut.places().into_iter();
                 let removed = places.map(|by| Removed {
                     cutter: Rc::clone(&cutter),
                     clearance: cut.clearance.unwrap_or_default(),
-                    motion: Motion { by, ..Motion::NONE },
+                    motion: Motion::shift(by),
                 });
                 let removed: Vec<_> = removed.collect();
                 for (body, made) in command.numbers().zip(from).skip(1) {
@@ -374,7 +491,7 @@ impl Assemblies {
                         boards: whole.into_iter().collect(),
                         ..Assembly::default()
                     });
-                    assembly.lose(&removed, (step, cut), body);
+                    assembly.take_up(&removed, (step, cut), body);
                 }
                 if cut.clearance.is_none() {
                     self.all.remove(&cut.cutter);
@@ -398,24 +515,38 @@ impl Assemblies {
         }
     }
 
-    /// Takes note of something that was drawn out of a body.
-    fn raise(&mut self, cut: &CutOut, raised: &Rc<Body>) {
-        let Some(site) = cut.from.first() else {
-            return;
-        };
-        if let Some(assembly) = self.all.get_mut(&site.body) {
-            let is_it: Vec<_> = assembly.boards().map(|(at, _)| at).collect();
-            let boards = assembly.boards.iter_mut().zip(is_it);
-            let boards = boards.filter(|(_, at)| site.board.is_none_or(|board| board == *at));
-            for (piece, at) in boards {
-                piece.gain(raised);
-                // Later ones are copies, which cannot be changed by themselves.
-                let mut parts = assembly.parts.iter_mut();
-                if let Some(part) = parts.find(|part| at.nth == 0 && part.id == at.id) {
-                    part.made = Rc::clone(&piece.made);
-                }
+    /// Takes note of what an edit goes by that has to do with how large its body is, for when that is
+    /// changed before it.
+    fn note(&mut self, step: StepId, command: &KernelCommand, (body, before): (BodyId, &Body)) {
+        let at_first = |point| self.placed(body).back().apply(point);
+        match command {
+            KernelCommand::RotateBody { rotation, .. } => {
+                let pivot = rotation.pivot_on(&before.mesh, &before.contact);
+                self.points.insert(step, at_first(pivot));
+                self.pivots.insert(step, pivot - before.contact.middle());
             }
+            KernelCommand::MirrorBody { mirror, .. } => {
+                let mut on = before.contact.middle();
+                on[mirror.axis as usize] = mirror.at(&before.contact);
+                self.points.insert(step, at_first(on));
+            }
+            KernelCommand::ResizeBody {
+                size,
+                length,
+                keeps_raised: true,
+                ..
+            } => {
+                let own = OwnBox::of(&before.mesh, &before.contact);
+                let standing: f64 = size.standing_out(&own).iter().sum();
+                self.lengths.insert(step, length - standing);
+            }
+            _ => {}
         }
+    }
+
+    /// Where a body has gone to since it was made.
+    fn placed(&self, body: BodyId) -> Motion {
+        self.placed.get(&body).copied().unwrap_or(Motion::NONE)
     }
 
     /// How much longer a part of a merged body is than it was when it went into that, for what has
@@ -423,8 +554,8 @@ impl Assemblies {
     pub fn gained(&self, whole: BodyId, part: PartId, axis: Axis) -> f64 {
         let mut parts = self.all.get(&whole).into_iter().flat_map(|own| &own.parts);
         parts.find(|own| own.id == part).map_or(0.0, |part| {
-            let [made, bare] = [&part.made, &part.bare].map(|body| {
-                let [min, max] = OwnBox::of(&body.mesh, &body.contact).reach;
+            let [made, bare] = [part.drawn(), &part.bare].map(|drawn| {
+                let [min, max] = OwnBox::of(&drawn.mesh, &drawn.contact).reach;
                 (max - min)[axis as usize]
             });
             made - bare
@@ -509,7 +640,22 @@ impl Assemblies {
         self.pivots.get(&turn).copied()
     }
 
-    /// What was cut out of a body, latest last.
+    /// The point that a turn went about, or that a mirror stood on, as its body lay when it was made.
+    pub fn point(&self, step: StepId) -> Option<DVec3> {
+        self.points.get(&step).copied()
+    }
+
+    /// Where such a point is by now.
+    pub fn now_at(&self, body: BodyId, point: DVec3) -> DVec3 {
+        self.placed(body).apply(point)
+    }
+
+    /// How long a change of length left a body, without what stands out of it.
+    pub fn length(&self, step: StepId) -> Option<f64> {
+        self.lengths.get(&step).copied()
+    }
+
+    /// What was cut out of a body or stands out of it, latest last.
     pub fn holes(&self, body: BodyId) -> &[HoleMade] {
         self.all.get(&body).map_or(&[], |own| &own.holes)
     }
@@ -572,8 +718,9 @@ impl Assembly {
         copy
     }
 
-    /// Takes note of what a cut took out of those of the boards of a `body` that it was about.
-    fn lose(&mut self, removed: &[Removed], (step, cut): (StepId, &CutOut), body: BodyId) {
+    /// Takes note of what a cut took out of those of the boards of a `body` that it was about, or added
+    /// to them.
+    fn take_up(&mut self, removed: &[Removed], (step, cut): (StepId, &CutOut), body: BodyId) {
         let sites = cut.from.iter().copied();
         let sites: Vec<_> = sites.filter(|site| site.body == body).collect();
         let is_any = |at| {
@@ -581,10 +728,19 @@ impl Assembly {
                 .iter()
                 .any(|site| site.board.is_none_or(|board| board == at))
         };
-        let is_cut: Vec<_> = self.boards().map(|(at, _)| is_any(at)).collect();
-        let boards = self.boards.iter_mut().zip(is_cut);
-        for (piece, _) in boards.filter(|(_, is_cut)| *is_cut) {
-            piece.since.extend(removed.iter().cloned().map(Since::Less));
+        let is_it: Vec<_> = self.boards().map(|(at, _)| (at, is_any(at))).collect();
+        let boards = self.boards.iter_mut().zip(is_it);
+        for (piece, (at, _)) in boards.filter(|(_, (_, is_it))| *is_it) {
+            if !cut.is_raised() {
+                piece.since.extend(removed.iter().cloned().map(Since::Less));
+                continue;
+            }
+            piece.gain(removed);
+            // Later ones are copies, which cannot be changed by themselves.
+            let mut parts = self.parts.iter_mut();
+            if let Some(part) = parts.find(|part| at.nth == 0 && part.id == at.id) {
+                part.made = Rc::clone(&piece.made);
+            }
         }
         let holes = removed.iter().enumerate();
         self.holes.extend(holes.map(|(nth, removed)| HoleMade {
@@ -596,14 +752,12 @@ impl Assembly {
             is_first: nth == 0,
             is_copy: false,
             is_stretched: false,
+            is_raised: cut.is_raised(),
         }));
     }
 
     fn shift(&mut self, by: DVec3) {
-        self.carry(Motion {
-            turn: DMat3::IDENTITY,
-            by,
-        });
+        self.carry(Motion::shift(by));
     }
 
     fn carry(&mut self, next: Motion) {
@@ -621,19 +775,10 @@ impl Assembly {
         }
     }
 
-    /// Goes along with an edit of the merged body, which was like `before` until then.
+    /// Goes along with an edit of the merged body, which was like `before` until then, other than by
+    /// going wherever that goes.
     fn follow(&mut self, command: &KernelCommand, before: &Body) {
         match command {
-            KernelCommand::MoveBody { by, .. } => self.shift(*by),
-            KernelCommand::SnapToFloor { .. } => self.shift(before.contact.to_floor()),
-            KernelCommand::RotateBody { rotation, .. } => {
-                if let Some(motion) = rotation.motion(&before.mesh, &before.contact) {
-                    self.carry(motion.into());
-                }
-            }
-            KernelCommand::MirrorBody { mirror, .. } => {
-                self.carry(mirror.motion(&before.contact).into());
-            }
             KernelCommand::SetMaterial { coat, .. } => {
                 let own = OwnBox::of(&before.mesh, &before.contact);
                 let grain = own.frame.direction(coat.along);
@@ -642,16 +787,15 @@ impl Assembly {
                     piece.coat = Some((coat.material, grain));
                 }
             }
-            KernelCommand::ResizeBody { size, length, .. } => {
+            KernelCommand::ResizeBody { size, .. } => {
                 self.is_resized = true;
-                match size {
-                    Size::Along(..) => {}
-                    Size::Stretched(..) => self.stretch(),
-                    Size::Diameter(axis) => {
-                        let own = OwnBox::of(&before.mesh, &before.contact);
-                        let grown = (length - size.within(&own)) / 2.0;
-                        self.shift(rise(own.frame.direction(*axis), grown));
-                    }
+                if matches!(size, Size::Stretched(..)) {
+                    self.stretch();
+                }
+                if let Some(side) = MovedSide::of(command, before) {
+                    self.holes
+                        .iter_mut()
+                        .for_each(|hole| hole.follow_side(&side));
                 }
             }
             KernelCommand::MitreEnd { .. } => self.is_resized = true,

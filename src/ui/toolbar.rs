@@ -759,6 +759,7 @@ mod tests {
             command,
             name: "box 1".into(),
             others: Vec::new(),
+            is_raised: false,
             state,
         };
         let body = BodyId(6);

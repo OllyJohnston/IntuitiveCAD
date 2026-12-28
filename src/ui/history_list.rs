@@ -404,10 +404,18 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         }
         KernelCommand::ChangeHole(change) => {
             let of = listed(&row.others);
+            let what = if row.is_raised {
+                format!("shape on {of}")
+            } else {
+                format!("hole in {of}")
+            };
             match &change.edit {
-                HoleEdit::Remove(_) => [format!("Remove hole in {of}"), format!("cut by {name}")],
+                HoleEdit::Remove(_) if row.is_raised => {
+                    [format!("Remove shape from {of}"), name.to_owned()]
+                }
+                HoleEdit::Remove(_) => [format!("Remove {what}"), format!("cut by {name}")],
                 HoleEdit::Repeat(HoleRow { more, by }) => {
-                    [format!("Repeat hole in {of}"), makes_more(*more, *by, unit)]
+                    [format!("Repeat {what}"), makes_more(*more, *by, unit)]
                 }
                 HoleEdit::Reshape(reshape) => {
                     let moved = distances(reshape.by, unit);
@@ -424,7 +432,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                         .map(|room| format!("{} clearance", unit.describe(room)));
                     let moved = (!moved.is_empty()).then_some(moved);
                     let all: Vec<_> = moved.into_iter().chain(sizes).chain(room).collect();
-                    [format!("Change hole in {of}"), all.join(", ")]
+                    [format!("Change {what}"), all.join(", ")]
                 }
             }
         }
@@ -488,11 +496,11 @@ pub(super) fn capitalised(words: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernel::protocol::HoleChange;
     use egui::{Key, Pos2, Shape, pos2, vec2};
     use glam::{DVec3, Vec3};
 
     use super::*;
+    use crate::kernel::protocol::{HoleChange, Reshape};
     use crate::ui::test_support::Screen;
     use crate::viewport::blends::{Blend, BlendRef};
     use crate::viewport::changes::{End, Size};
@@ -512,6 +520,7 @@ mod tests {
             command,
             name: "box 1".into(),
             others: Vec::new(),
+            is_raised: false,
             state,
         }
     }
@@ -795,15 +804,11 @@ mod tests {
             row.others = tools.iter().copied().map(str::to_owned).collect();
             describe(&row, UNIT).join(" | ")
         };
-        let repeated = KernelCommand::ChangeHole(HoleChange {
-            cut: StepId(0),
-            cutter: BodyId(6),
-            edit: HoleEdit::Repeat(HoleRow {
-                more: 4,
-                by: DVec3::Z * 32.0,
-            }),
-            turns: Vec::new(),
+        let more = HoleEdit::Repeat(HoleRow {
+            more: 4,
+            by: DVec3::Z * 32.0,
         });
+        let repeated = KernelCommand::ChangeHole(HoleChange::new(StepId(0), BodyId(6), more));
         let mut repeated = row(0, repeated, RowState::InEffect);
         repeated.others = vec!["box 2".into()];
         assert_eq!(
@@ -811,6 +816,28 @@ mod tests {
             [
                 "Repeat hole in box 2",
                 "makes 4 more, each height +32 mm further"
+            ]
+        );
+        let raised = |edit| {
+            let command = KernelCommand::ChangeHole(HoleChange::new(StepId(0), BodyId(6), edit));
+            let mut row = row(0, command, RowState::InEffect);
+            (row.others, row.is_raised) = (vec!["Rail".into()], true);
+            describe(&row, UNIT)[0].clone()
+        };
+        let edits = [
+            HoleEdit::Repeat(HoleRow {
+                more: 4,
+                by: DVec3::Z,
+            }),
+            HoleEdit::Remove(Vec::new()),
+            HoleEdit::Reshape(Reshape::default()),
+        ];
+        assert_eq!(
+            edits.map(raised),
+            [
+                "Repeat shape on Rail",
+                "Remove shape from Rail",
+                "Change shape on Rail"
             ]
         );
         let merged = |tools: &[&str]| combined(Boolean::Union, tools);

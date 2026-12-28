@@ -9,6 +9,7 @@ use glam::DVec3;
 use self::row::Drilling;
 use crate::kernel::protocol::{
     BodyId, Hole, HoleChange, HoleEdit, HoleSpot, KernelCommand, KernelResult, PartId, Reshape,
+    Unchangeable,
 };
 use crate::shape_maker::SIZE_LIMITS;
 use crate::sketching::Sketching;
@@ -21,6 +22,7 @@ use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::measure::Measure;
 use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::{Part, Ray};
+use crate::viewport::side::Side;
 use crate::viewport::sizes::{Sizes, round_about};
 
 /// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
@@ -34,7 +36,7 @@ const SAME_WAY: f64 = 1.0 - 1e-9;
 #[derive(Debug, Default)]
 pub struct Finder {
     spot: Option<HoleSpot>,
-    found: Option<Result<Option<Box<Hole>>, String>>,
+    found: Option<Result<Option<Box<Hole>>, Unchangeable>>,
 }
 
 impl Finder {
@@ -63,7 +65,7 @@ impl Finder {
     }
 
     /// The hole, or why there is none to change.
-    pub fn found(&self) -> Result<Option<&Hole>, &str> {
+    pub fn found(&self) -> Result<Option<&Hole>, &Unchangeable> {
         match &self.found {
             Some(Ok(hole)) => Ok(hole.as_deref()),
             Some(Err(reason)) => Err(reason),
@@ -75,12 +77,7 @@ impl Finder {
 /// Asks for a change to the cut that a hole came of.
 pub fn asked_of(hole: &Hole, edit: HoleEdit) -> KernelCommand {
     let (cut, cutter) = (hole.cut, hole.cutter);
-    let change = HoleChange {
-        cut,
-        cutter,
-        edit,
-        turns: Vec::new(),
-    };
+    let change = HoleChange::new(cut, cutter, edit);
     KernelCommand::ChangePart {
         whole: hole.body,
         part: PartId {
@@ -89,6 +86,17 @@ pub fn asked_of(hole: &Hole, edit: HoleEdit) -> KernelCommand {
         },
         edit: Box::new(KernelCommand::ChangeHole(change)),
     }
+}
+
+/// The side that something stands on, by the ways that it goes itself if it is not round, or none for a
+/// hole.
+pub fn side_below(shape: &Hole) -> Option<Side> {
+    let base = shape.base.as_ref()?;
+    let own = OwnBox::of(&shape.mesh, &shape.contact);
+    let is_round = round_about(&shape.mesh, &shape.contact, &own).is_some();
+    let ways = [Axis::X, Axis::Y].map(|axis| own.frame.direction(axis));
+    let ways = (!is_round).then_some(ways);
+    Side::along(&base.mesh, &base.contact, base.side, ways)
 }
 
 /// How a hole ends, one way across it.
@@ -137,7 +145,7 @@ pub struct Outline {
 
 impl Outline {
     /// The same at each of these, which are how far that is from here.
-    fn at_each(&self, places: impl Iterator<Item = DVec3> + Clone) -> Self {
+    pub fn at_each(&self, places: impl Iterator<Item = DVec3> + Clone) -> Self {
         let at_each = |lines: &[[DVec3; 2]]| {
             let places = places.clone();
             let lines =
@@ -176,6 +184,8 @@ pub struct Digging {
     was: [DVec3; 2],
     now: [DVec3; 2],
     clearance: f64,
+    /// Whether it stands out, rather than being a hole.
+    is_raised: bool,
     /// The edges of the cutter, with 0 to 1 for as far as it reaches.
     edges: Vec<[DVec3; 2]>,
     held: Option<Held>,
@@ -187,7 +197,12 @@ impl Digging {
         let sizes = Sizes::of(&hole.mesh, &hole.contact);
         let cutter = sizes.own;
         let round = round_about(&hole.mesh, &hole.contact, &cutter);
-        let (host_frame, reach) = box_around(&hole.around, mesh, contact);
+        let below = side_below(&hole);
+        let is_raised = below.is_some();
+        let (host_frame, reach) = below.as_ref().map_or_else(
+            || box_around(&hole.around, mesh, contact),
+            |side| (Frame::along(side.ways()), room_below(side)),
+        );
         let aligned = lined_up(host_frame, cutter.frame, round);
         let (frame, host) = match aligned {
             Some(_) => (host_frame, Some(reach)),
@@ -208,6 +223,14 @@ impl Digging {
         let clearance = hole.clearance.unwrap_or_default();
         let room = [now[0] - clearance, now[1] + clearance];
         let ways = [0, 1, 2].map(|way| {
+            if is_raised {
+                // Out of the side, and wherever it goes on that.
+                return if way == 2 {
+                    Way::Into(End::Max)
+                } else {
+                    Way::Between
+                };
+            }
             let is_open = End::ALL.map(|end| match host {
                 Some(host) => outside(room, end, way) + CLOSE >= outside(host, end, way),
                 None => !has_wall(mesh, frame, room, (way, end)),
@@ -248,9 +271,15 @@ impl Digging {
             was: now,
             now,
             clearance,
+            is_raised,
             edges,
             held: None,
         }
+    }
+
+    /// Whether it stands out, rather than being a hole.
+    pub fn is_raised(&self) -> bool {
+        self.is_raised
     }
 
     pub fn body(&self) -> BodyId {
@@ -580,8 +609,21 @@ impl Digging {
 
     /// How far along the ray it can be taken hold of, if it can be there.
     pub fn grip_under(&self, ray: Ray) -> Option<f64> {
+        if self.is_raised {
+            return self.meets(ray);
+        }
         let (_, at) = self.under(ray)?;
         Some((self.around.0.to_world(at) - ray.origin).dot(ray.direction))
+    }
+
+    /// How far along the ray the box around it begins, if that is met.
+    fn meets(&self, ray: Ray) -> Option<f64> {
+        let from = self.frame.to_own(ray.origin);
+        let along = self.frame.to_own(ray.at(1.0)) - from;
+        let [one, other] = self.now.map(|end| (end - from) / along);
+        let enters = one.min(other).max_element();
+        let leaves = one.max(other).min_element();
+        (enters <= leaves && enters > 0.0).then_some(enters)
     }
 
     /// Takes hold of it where the ray meets the side that it opens at, or else at a point `on` what
@@ -673,6 +715,18 @@ impl Digging {
                 End::Max => share[way] > 0.5,
             })
         };
+        if self.is_raised {
+            let is_foot = |ends: &[DVec3; 2]| ends.iter().all(|share| share.z < 0.5);
+            let edges = self.edges.iter().zip(self.shape_edges());
+            let (foot, inside): (Vec<_>, Vec<_>) = edges.partition(|(ends, _)| is_foot(ends));
+            let [foot, inside] =
+                [foot, inside].map(|edges| edges.into_iter().map(|(_, ends)| ends).collect());
+            return Outline {
+                foot,
+                inside,
+                ..Outline::default()
+            };
+        }
         let edges = self.edges.iter().zip(self.shape_edges());
         let (opening, inside): (Vec<_>, Vec<_>) =
             edges.partition(|(shares, _)| shares.iter().all(is_near));
@@ -688,7 +742,7 @@ impl Digging {
     /// The same as `edges`, by where they are.
     fn shape_edges(&self) -> impl Iterator<Item = [DVec3; 2]> {
         let [mut min, mut max] = self.room();
-        if let Some(host) = self.host {
+        if let Some(host) = self.host.filter(|_| !self.is_raised) {
             min = min.max(host[0]);
             max = max.min(host[1]);
         }
@@ -773,7 +827,11 @@ impl HoleWork {
 
     /// Whether it is a shape that stands out, rather than a hole.
     pub fn is_pulled_out(&self) -> bool {
-        matches!(self, Self::Drawing(drawn) if drawn.is_out())
+        match self {
+            Self::Changing(_) => false,
+            Self::Repeating(drilling) => drilling.digging().is_raised(),
+            Self::Drawing(drawn) => drawn.is_out(),
+        }
     }
 
     /// What to ask of the kernel to have it like this, unless it already is.
@@ -902,6 +960,13 @@ fn box_around(board: &[Mesh], mesh: &Mesh, contact: &FloorContact) -> (Frame, [D
     }
 }
 
+/// What there is just behind a side, by its ways.
+fn room_below(side: &Side) -> [DVec3; 2] {
+    let level = side.place(side.middle(), 0.0).dot(side.out());
+    let [min, max] = side.reach;
+    [min.extend(level - 1.0), max.extend(level)]
+}
+
 /// Which axis of a cutter goes each way of what it cut, and whether it is the other way round, if they
 /// lie square to each other. Turning a round one about itself does not show.
 fn lined_up(host: Frame, cutter: Frame, round: Option<Axis>) -> Option<[(Axis, bool); 3]> {
@@ -983,6 +1048,7 @@ mod tests {
             around: Vec::new(),
             board: None,
             beside: Vec::new(),
+            base: None,
         }
     }
 

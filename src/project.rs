@@ -469,6 +469,7 @@ mod tests {
                 command: KernelCommand::SnapToFloor { body: BodyId(0) },
                 name: String::new(),
                 others: Vec::new(),
+                is_raised: false,
                 state: RowState::InEffect,
             });
         }

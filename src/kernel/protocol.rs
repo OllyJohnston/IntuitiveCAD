@@ -318,6 +318,27 @@ pub struct HoleChange {
     /// Where the later turns of whatever was cut go about, as seen from the middle of its bounds.
     /// Holes tell in how a body balances, so that these would otherwise not leave it where it was.
     pub turns: Vec<(StepId, DVec3)>,
+    /// What stands out tells in how large a body is, and so in where its middle is. For that, this is a
+    /// point that later turns go about or that later mirrors stand on, as the body lay at the start.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub points: Vec<(StepId, DVec3)>,
+    /// How long later changes of its length left what is between the shapes that stand out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lengths: Vec<(StepId, f64)>,
+}
+
+impl HoleChange {
+    /// Takes no account of any edits after the cut, which only the kernel knows.
+    pub fn new(cut: StepId, cutter: BodyId, edit: HoleEdit) -> Self {
+        Self {
+            cut,
+            cutter,
+            edit,
+            turns: Vec::new(),
+            points: Vec::new(),
+            lengths: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -712,7 +733,7 @@ pub enum KernelResult {
     CutChecked(Box<CutChecked>),
     BoardsFound(BodyId, Boards),
     /// The hole that was looked for, if there is one, or why it cannot be changed.
-    HoleFound(HoleSpot, Result<Option<Box<Hole>>, String>),
+    HoleFound(HoleSpot, Result<Option<Box<Hole>>, Unchangeable>),
     ExportComplete {
         path: PathBuf,
     },
@@ -872,6 +893,25 @@ pub struct Hole {
     pub contact: FloorContact,
     /// What there is of that board.
     pub around: Vec<Mesh>,
+    /// What it stands on, if it is a shape that stands out rather than a hole.
+    pub base: Option<Base>,
+}
+
+/// Why a hole or something that stands out cannot be changed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unchangeable {
+    /// In a few words for the user.
+    pub reason: String,
+    pub is_raised: bool,
+}
+
+/// A body without some shape that stands out of it, nor any that were repeated from that.
+#[derive(Clone, Debug)]
+pub struct Base {
+    pub mesh: Mesh,
+    pub contact: FloorContact,
+    /// The number of the side that the shape stands on.
+    pub side: u32,
 }
 
 /// A body as it would be.
@@ -998,6 +1038,8 @@ pub struct Row {
     /// What to call the others that it uses up or copies. For one that was renamed, its automatic
     /// name.
     pub others: Vec<String>,
+    /// Whether it changes something that stands out, rather than a hole.
+    pub is_raised: bool,
     pub state: RowState,
 }
 

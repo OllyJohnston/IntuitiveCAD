@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use super::protocol::{
-    BodyId, HoleChange, HoleEdit, KernelCommand, Names, Past, Row, RowState, StepId, Turn,
+    BodyId, CutOut, HoleChange, HoleEdit, KernelCommand, Names, Past, Row, RowState, StepId, Turn,
 };
 
 /// Why an edit that should be in effect is not.
@@ -167,15 +167,17 @@ impl Timeline {
         self.wanted().filter(|step| step.trouble.is_none())
     }
 
-    /// The turns since a cut of anything that came of what it was made in.
-    pub fn turns_since(&self, cut: StepId) -> Vec<StepId> {
-        let mut turns = Vec::new();
+    /// The later edits of anything that came of what a cut was made in, which may go by how large that is
+    /// or by how it balances.
+    pub fn since(&self, cut: StepId) -> Vec<StepId> {
+        let mut since = Vec::new();
         let mut touched = HashSet::new();
         let later = self.in_effect().skip_while(|step| step.id != cut);
         for Step { id, command, .. } in later {
             if let Some((of, copies)) = command.copies() {
                 if touched.contains(&of) {
                     touched.extend(copies.into_iter().map(|(body, _)| body));
+                    since.push(*id);
                 }
                 continue;
             }
@@ -183,7 +185,13 @@ impl Timeline {
                 KernelCommand::CutWith(own) if *id == cut || touched.contains(&own.cutter) => {
                     touched.extend(own.from.iter().map(|site| site.body));
                 }
-                KernelCommand::RotateBody { body, .. } if touched.contains(body) => turns.push(*id),
+                KernelCommand::RotateBody { body, .. }
+                | KernelCommand::MirrorBody { body, .. }
+                | KernelCommand::ResizeBody { body, .. }
+                    if touched.contains(body) =>
+                {
+                    since.push(*id);
+                }
                 KernelCommand::BooleanOp { body, .. }
                     if command.numbers().any(|used| touched.contains(&used)) =>
                 {
@@ -192,15 +200,25 @@ impl Timeline {
                 _ => {}
             }
         }
-        turns
+        since
     }
 
     /// Whether what a cut was made with was only drawn, so that there never was a body of that.
     pub fn is_drawn(&self, cut: StepId) -> bool {
-        let cut = self.steps.iter().find(|step| step.id == cut);
-        cut.is_some_and(
-            |step| matches!(&step.command, KernelCommand::CutWith(cut) if cut.drawn.is_some()),
-        )
+        self.cut_made_by(cut).is_some_and(|cut| cut.drawn.is_some())
+    }
+
+    /// Whether a cut has something stand out instead of taking anything out.
+    pub fn is_raised(&self, cut: StepId) -> bool {
+        self.cut_made_by(cut).is_some_and(CutOut::is_raised)
+    }
+
+    fn cut_made_by(&self, step: StepId) -> Option<&CutOut> {
+        let step = self.steps.iter().find(|own| own.id == step)?;
+        match &step.command {
+            KernelCommand::CutWith(cut) => Some(cut),
+            _ => None,
+        }
     }
 
     pub fn has(&self, step: StepId) -> bool {
@@ -240,11 +258,16 @@ impl Timeline {
                     let called = body.map(|body| name(&names, body)).unwrap_or_default();
                     (called, others.map(|body| name(&names, body)).collect())
                 };
+            let is_raised = matches!(
+                &step.command,
+                KernelCommand::ChangeHole(change) if self.is_raised(change.cut)
+            );
             Row {
                 step: step.id,
                 command: step.command.clone(),
                 name: called,
                 others,
+                is_raised,
                 state: step.state(),
             }
         });
@@ -630,12 +653,8 @@ mod tests {
             rows: Vec::new(),
         }));
         let change = |cut| {
-            KernelCommand::ChangeHole(HoleChange {
-                cut,
-                cutter: BodyId(1),
-                edit: HoleEdit::Remove(Vec::new()),
-                turns: Vec::new(),
-            })
+            let edit = HoleEdit::Remove(Vec::new());
+            KernelCommand::ChangeHole(HoleChange::new(cut, BodyId(1), edit))
         };
         let first = timeline.insert(change(cut), Some(cut));
         let second = timeline.insert(change(cut), Some(cut));

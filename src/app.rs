@@ -1865,7 +1865,9 @@ impl Session {
                         let (space, entered) = draw_strip::show(ctx, bar, &shown, unit, enter);
                         strip = space;
                         entered.draw(drawn);
-                        self.manner = drawn.manner();
+                        if drawn.changed().is_none() {
+                            self.manner = drawn.manner();
+                        }
                         faced = entered.looks_straight.then(|| drawn.facing());
                         is_edit_done = entered.is_done;
                         if entered.is_cancelled {
@@ -2068,13 +2070,17 @@ impl Session {
                 };
                 let hole = self.finder.found();
                 let within = hole.map(|hole| {
-                    hole.map(|hole| (hole_in(hole, &self.past.names), 1 + hole.row.len()))
+                    hole.map(|hole| {
+                        let name = hole_in(hole, &self.past.names);
+                        (name, 1 + hole.row.len(), hole.base.is_some())
+                    })
                 });
                 let hollow = match &within {
                     _ if self.finder.is_unsure() => Hollow::Unsure,
-                    Err(reason) => Hollow::Fixed(reason),
+                    Err(fixed) => Hollow::Fixed(fixed),
                     Ok(None) => Hollow::NoHole,
-                    Ok(Some((name, together))) => Hollow::In(name, *together),
+                    Ok(Some((name, together, true))) => Hollow::On(name, *together),
+                    Ok(Some((name, together, false))) => Hollow::In(name, *together),
                 };
                 chosen = chosen.or(self.menu.show(ctx, target, overlap, hollow, unit));
             }
@@ -2881,9 +2887,14 @@ impl Session {
         }
     }
 
-    /// Starts moving a hole, or giving it another size.
+    /// Starts moving a hole or a shape that stands out, or giving it another size.
     fn start_digging(&mut self, hole: Hole) {
-        if let Some(index) = self.bodies.index_of(hole.body) {
+        if hole.base.is_some() {
+            match Sketching::change(hole, self.manner.from_middle) {
+                Some(drawn) => self.start_on_hole(HoleWork::Drawing(drawn.into())),
+                None => log::warn!("The side that a shape stands on could not be found"),
+            }
+        } else if let Some(index) = self.bodies.index_of(hole.body) {
             let (mesh, contact) = self.bodies.standing_as_made(index);
             let digging = Digging::start(hole, mesh, contact);
             self.start_on_hole(HoleWork::Changing(digging.into()));
@@ -3780,6 +3791,19 @@ fn changes_too(hole: &Hole, names: &Names) -> Option<String> {
     (!others.is_empty()).then(|| ui::listed(&others))
 }
 
+/// The same in words, given what there are several of if more than one belongs together.
+fn changes_with(hole: &Hole, names: &Names, several: &str) -> Option<String> {
+    let together = 1 + hole.row.len();
+    match (together, changes_too(hole, names)) {
+        (1, None) => None,
+        (1, Some(others)) => Some(format!("Changes {others} as well")),
+        (_, None) => Some(format!("Changes all {together} {several}")),
+        (_, Some(others)) => Some(format!(
+            "Changes all {together} {several}, in {others} as well"
+        )),
+    }
+}
+
 /// What the strip says of a hole being changed.
 fn dug_out(
     digging: &Digging,
@@ -3787,14 +3811,7 @@ fn dug_out(
     (refused, can_keep): (Option<&str>, bool),
 ) -> hole_strip::Shown {
     let hole = digging.hole();
-    let together = 1 + hole.row.len();
-    let others = changes_too(hole, names);
-    let others = match (together, others) {
-        (1, None) => None,
-        (1, Some(others)) => Some(format!("Changes {others} as well")),
-        (_, None) => Some(format!("Changes all {together} holes")),
-        (_, Some(others)) => Some(format!("Changes all {together} holes, in {others} as well")),
-    };
+    let others = changes_with(hole, names, "holes");
     // It has to fit, so another size of the hole is one of that too.
     let how = if digging.is_resized() {
         "changes size"
@@ -3837,6 +3854,9 @@ fn drawn_in(
     let others: Vec<_> = named.collect();
     let is_merged = on.is_some();
     let also = (!others.is_empty()).then(|| format!("Cuts {} as well", ui::listed(&others)));
+    let changed = drawn.changed();
+    let also = also.or_else(|| changes_with(changed?, names, "shapes"));
+    let on = on.or_else(|| Some(hole_in(changed?, names)));
     let values = drawn.numbers().into_iter();
     let values = values.map(|number| draw_strip::Value {
         number,
@@ -3845,6 +3865,7 @@ fn drawn_in(
     });
     let wood = |material| Material::WOODS.contains(&material);
     draw_strip::Shown {
+        height: drawn.height().filter(|_| changed.is_some()),
         body: on.unwrap_or_else(|| titled(names, drawn.body())),
         also,
         is_merged,
@@ -3862,7 +3883,8 @@ fn drawn_in(
         can_go_through: drawn.can_go_through(),
         has_arrow: false,
         refused: refused.map(str::to_owned),
-        can_keep: can_keep && drawn.command().is_some(),
+        // One that is there already can stay as it is.
+        can_keep: can_keep && (changed.is_some() || drawn.command().is_some()),
     }
 }
 
@@ -3923,11 +3945,16 @@ fn drilled_on(
 ) -> repeat_strip::Shown {
     let (hole, row) = (drilling.digging().hole(), drilling.row());
     let others = changes_too(hole, names).map(|others| format!("Changes {others} as well"));
+    let together = u32::try_from(drilling.together()).unwrap_or(u32::MAX);
     let stays = hole.clearance.map(|_| titled(names, hole.cutter));
     let stays = stays.map(|stays| format!("{stays} stays in the first"));
     let also: Vec<_> = others.into_iter().chain(stays).collect();
     repeat_strip::Shown {
-        of: repeat_strip::Of::Holes(u32::try_from(drilling.together()).unwrap_or(u32::MAX)),
+        of: if drilling.digging().is_raised() {
+            repeat_strip::Of::Shapes(together)
+        } else {
+            repeat_strip::Of::Holes(together)
+        },
         name: hole_in(hole, names),
         also: (!also.is_empty()).then(|| also.join(", and ")),
         along: drilling.along(),

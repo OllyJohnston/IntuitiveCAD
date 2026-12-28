@@ -13,6 +13,7 @@ use crate::viewport::finish::Coat;
 use crate::viewport::frame::OwnBox;
 
 const NOT_ON_IT: &str = "No part of the shape is on the face, so nothing would hold it.";
+const NOT_ALL_ON_IT: &str = "Some of them would not be on the face.";
 const NOTHING_NEW: &str = "There is already as much of the object where the shape would be.";
 const PART_GONE: &str = "The part that it is drawn on is no longer there.";
 /// Less than this many cubic millimetres is nothing but rounding.
@@ -20,12 +21,16 @@ const LEAST: f64 = 1e-3;
 
 /// Joins what was drawn to the body that it is on, or makes a body of it.
 pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
+    if cut.from.is_empty() {
+        // It was taken off again.
+        return Ok(vec![(cut.cutter, None)]);
+    }
     let (host, Raised { shape, joined }) = raise(cut, bodies, assemblies)?;
-    let body = |shape| Some(Body::left(shape, HashSet::new()));
     Ok(if cut.adds_body() {
-        vec![(cut.cutter, body(shape))]
+        vec![(cut.cutter, Some(Body::left(shape, HashSet::new())))]
     } else {
-        vec![(host, body(joined)), (cut.cutter, None)]
+        let all = (0..cut.places().len()).collect();
+        vec![(host, Some(Body::left(joined, all))), (cut.cutter, None)]
     })
 }
 
@@ -39,7 +44,7 @@ pub fn shown(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
 struct Raised {
     /// What was drawn, looking like what it is on.
     shape: Shape,
-    /// Both of them together.
+    /// What it is on together with that, and all that was repeated from it.
     joined: Shape,
 }
 
@@ -51,17 +56,31 @@ fn raise(
     let site = cut.from.first().ok_or(Trouble::Resting)?;
     let host = bodies.get(&site.body).ok_or(Trouble::Resting)?;
     let raised = cutter_of(cut, |body| bodies.get(&body))?;
-    let looks = looks_on(host, *site, &raised.shape, assemblies).map_err(Trouble::Failed)?;
-    let shape = if cut.adds_body() {
-        separate(&raised.shape, &looks)
-    } else {
-        Ok(raised.shape.looking_like(&looks))
-    };
-    let raised = shape.and_then(|shape| {
-        let joined = join(host, &shape)?;
-        Ok(Raised { shape, joined })
-    });
+    let raised = join_all(cut, (host, *site), &raised.shape, assemblies);
     Ok((site.body, raised.map_err(Trouble::Failed)?))
+}
+
+fn join_all(
+    cut: &CutOut,
+    (host, site): (&Body, CutSite),
+    drawn: &Shape,
+    assemblies: &Assemblies,
+) -> Outcome<Raised> {
+    let on = shapes_at(host, site, assemblies)?;
+    let looks = holding(&on, drawn)?.ok_or(NOT_ON_IT)?;
+    let shape = if cut.adds_body() {
+        separate(drawn, looks)?
+    } else {
+        drawn.looking_like(looks)
+    };
+    let places = cut.places().into_iter();
+    let shapes = places.map(|place| shape.duplicate(place));
+    let shapes: Vec<_> = shapes.collect::<Outcome<_>>()?;
+    for repeated in &shapes[1..] {
+        holding(&on, repeated)?.ok_or(NOT_ALL_ON_IT)?;
+    }
+    let joined = join(host, &shapes)?;
+    Ok(Raised { shape, joined })
 }
 
 /// A piece of its own, of the same as what it is on. Any grain goes along its longest side, as nobody
@@ -78,30 +97,37 @@ fn separate(raised: &Shape, on: &Shape) -> Outcome<Shape> {
     }
 }
 
-/// Something that looks like what the shape is drawn on, if it touches that.
-fn looks_on(host: &Body, site: CutSite, raised: &Shape, assemblies: &Assemblies) -> Outcome<Shape> {
-    let on = match site.board {
-        None => vec![host.shape.same()],
-        Some(at) => {
-            let mut boards = assemblies.boards(site.body)?.into_iter();
-            boards.find(|board| board.at == at).ok_or(PART_GONE)?.shapes
-        }
+/// All that there is of what a shape is drawn on.
+fn shapes_at(host: &Body, site: CutSite, assemblies: &Assemblies) -> Outcome<Vec<Shape>> {
+    let Some(at) = site.board else {
+        return Ok(vec![host.shape.same()]);
     };
-    for shape in on {
-        if Shape::fit(&[&shape, raised])? == Fit::Touching {
-            return Ok(shape);
-        }
-    }
-    Err(NOT_ON_IT.into())
+    let mut boards = assemblies.boards(site.body)?.into_iter();
+    let board = boards.find(|board| board.at == at);
+    Ok(board.ok_or(PART_GONE)?.shapes)
 }
 
-fn join(host: &Body, raised: &Shape) -> Outcome<Shape> {
-    let joined = host.shape.combine(&[raised], Boolean::Union)?;
+/// The first of these that a shape touches.
+fn holding<'a>(on: &'a [Shape], raised: &Shape) -> Outcome<Option<&'a Shape>> {
+    for shape in on {
+        if Shape::fit(&[shape, raised])? == Fit::Touching {
+            return Ok(Some(shape));
+        }
+    }
+    Ok(None)
+}
+
+fn join(host: &Body, raised: &[Shape]) -> Outcome<Shape> {
+    let all: Vec<_> = raised.iter().collect();
+    let joined = host.shape.combine(&all, Boolean::Union)?;
     if joined.solid.volume() - host.shape.solid.volume() < LEAST {
         return Err(NOTHING_NEW.into());
     }
     Ok(joined.with_raised(raised))
 }
+
+#[cfg(test)]
+mod changed;
 
 #[cfg(test)]
 mod tests {
@@ -121,16 +147,16 @@ mod tests {
     use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
 
-    const RAIL: BodyId = BodyId(0);
-    const LEG: BodyId = BodyId(1);
-    const TOOL: BodyId = BodyId(7);
-    const NEXT: BodyId = BodyId(8);
-    const COPY: BodyId = BodyId(9);
-    const SIZE: DVec3 = DVec3::new(120.0, 80.0, 18.0);
-    const VOLUME: f64 = 120.0 * 80.0 * 18.0;
-    const TENON: Figure = Figure::Rectangle([40.0, 10.0]);
+    pub const RAIL: BodyId = BodyId(0);
+    pub const LEG: BodyId = BodyId(1);
+    pub const TOOL: BodyId = BodyId(7);
+    pub const NEXT: BodyId = BodyId(8);
+    pub const COPY: BodyId = BodyId(9);
+    pub const SIZE: DVec3 = DVec3::new(120.0, 80.0, 18.0);
+    pub const VOLUME: f64 = 120.0 * 80.0 * 18.0;
+    pub const TENON: Figure = Figure::Rectangle([40.0, 10.0]);
 
-    fn board(body: BodyId, min: DVec3) -> KernelCommand {
+    pub fn board(body: BodyId, min: DVec3) -> KernelCommand {
         KernelCommand::CreateBox {
             body,
             min,
@@ -139,7 +165,7 @@ mod tests {
         }
     }
 
-    fn do_all(modeler: &mut Modeler, edits: impl IntoIterator<Item = KernelCommand>) {
+    pub fn do_all(modeler: &mut Modeler, edits: impl IntoIterator<Item = KernelCommand>) {
         for edit in edits {
             let done = modeler.execute(edit);
             let is_done = matches!(
@@ -157,7 +183,7 @@ mod tests {
     }
 
     /// A rail that may have been turned.
-    fn rail(degrees: f64) -> Modeler {
+    pub fn rail(degrees: f64) -> Modeler {
         let mut modeler = Modeler::default();
         let made = [board(RAIL, DVec3::ZERO)].into_iter();
         do_all(&mut modeler, made.chain(turn(degrees)));
@@ -165,7 +191,7 @@ mod tests {
     }
 
     /// The rail merged with another board, beyond its lower end along X.
-    fn joined() -> Modeler {
+    pub fn joined() -> Modeler {
         let mut modeler = rail(0.0);
         let merge = KernelCommand::BooleanOp {
             body: RAIL,
@@ -177,7 +203,7 @@ mod tests {
     }
 
     /// On the side of the rail that looks along its own X, from there its Y goes across.
-    fn on_end(modeler: &Modeler, figure: Figure, out: f64) -> Drawing {
+    pub fn on_end(modeler: &Modeler, figure: Figure, out: f64) -> Drawing {
         let own = modeler.body(RAIL).expect("there").shape.own_box();
         let [x, y, z] = own.frame.directions();
         let [min, max] = own.reach;
@@ -190,7 +216,7 @@ mod tests {
         }
     }
 
-    fn on_top(at: [f64; 3], figure: Figure, pull: f64) -> Drawing {
+    pub fn on_top(at: [f64; 3], figure: Figure, pull: f64) -> Drawing {
         Drawing {
             ways: DVec3::AXES,
             middle: at.into(),
@@ -199,7 +225,12 @@ mod tests {
         }
     }
 
-    fn draw(cutter: BodyId, drawing: Drawing, site: CutSite, is_separate: bool) -> KernelCommand {
+    pub fn draw(
+        cutter: BodyId,
+        drawing: Drawing,
+        site: CutSite,
+        is_separate: bool,
+    ) -> KernelCommand {
         KernelCommand::CutWith(CutOut {
             cutter,
             from: vec![site],
@@ -211,17 +242,17 @@ mod tests {
         })
     }
 
-    const WHOLE: CutSite = CutSite {
+    pub const WHOLE: CutSite = CutSite {
         body: RAIL,
         board: None,
     };
 
-    fn volume(modeler: &Modeler) -> f64 {
+    pub fn volume(modeler: &Modeler) -> f64 {
         let body = modeler.body(RAIL).expect("there");
         body.shape.solid.volume()
     }
 
-    fn assert_volume(modeler: &Modeler, expected: f64) {
+    pub fn assert_volume(modeler: &Modeler, expected: f64) {
         let volume = volume(modeler);
         assert!(
             (volume - expected).abs() < 1e-3,
@@ -229,7 +260,7 @@ mod tests {
         );
     }
 
-    fn found(modeler: &mut Modeler, body: BodyId) -> Boards {
+    pub fn found(modeler: &mut Modeler, body: BodyId) -> Boards {
         match modeler.execute(KernelCommand::FindBoards { body }) {
             KernelResult::BoardsFound(_, boards) => boards,
             other => panic!("{other:?}"),
@@ -241,7 +272,7 @@ mod tests {
     }
 
     /// How large each piece is that a body takes, as the cut list has it.
-    fn pieces(modeler: &Modeler, body: BodyId) -> Vec<[f64; 3]> {
+    pub fn pieces(modeler: &Modeler, body: BodyId) -> Vec<[f64; 3]> {
         let past = modeler.past();
         match past.merged.get(&body).filter(|own| !own.is_resized) {
             Some(own) => own.boards.iter().map(|board| rounded(board.size)).collect(),
@@ -253,7 +284,7 @@ mod tests {
         }
     }
 
-    fn refusal(modeler: &mut Modeler, edit: KernelCommand) -> String {
+    pub fn refusal(modeler: &mut Modeler, edit: KernelCommand) -> String {
         match modeler.execute(edit) {
             KernelResult::KernelError { message, .. } => message,
             KernelResult::PartRefused { reason, .. } => reason,

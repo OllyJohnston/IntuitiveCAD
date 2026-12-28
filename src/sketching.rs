@@ -1,10 +1,14 @@
 //! Drawing a shape on a flat side of a body and pushing it in or pulling it out, from asking for that
 //! until it is kept or given up.
 
+pub mod changing;
+
 use std::f64::consts::TAU;
+use std::iter;
 
 use glam::{DVec2, DVec3};
 
+use self::changing::Original;
 use crate::digging::{Number, Outline};
 use crate::kernel::protocol::{Boards, BodyId, CutOut, CutSite, KernelCommand, Plank};
 use crate::shape_maker::SIZE_LIMITS;
@@ -169,6 +173,8 @@ pub struct Sketching {
     reach: f64,
     /// What there is behind the shape, at several places on it.
     layers: Vec<Layers>,
+    /// What there was before, unless this is a new shape.
+    original: Option<Original>,
 }
 
 impl Sketching {
@@ -204,6 +210,7 @@ impl Sketching {
             is_swapped: false,
             reach: 0.0,
             layers: Vec::new(),
+            original: None,
         }
     }
 
@@ -623,7 +630,8 @@ impl Sketching {
             let corner = self.corner_at(shape, at).map(Hold::Corner);
             corner.or_else(|| self.is_in(shape, at).then_some(Hold::Shape(at)))
         });
-        (hold.is_some() || self.side.has(at)).then_some(Met {
+        let is_new = self.original.is_none() && self.side.has(at);
+        (hold.is_some() || is_new).then_some(Met {
             hold,
             at,
             up: 0.0,
@@ -862,6 +870,11 @@ impl Sketching {
     /// Has it go this far out, or in if that is less than nothing.
     fn pull_to(&mut self, out: f64, snap: Snap, unit: LengthUnit) {
         let by = snap.round(out, unit);
+        if self.original.is_some() {
+            // It would no longer be the same thing if it went in.
+            self.set_depth(by.clamp(SIZE_LIMITS.0, SIZE_LIMITS.1));
+            return;
+        }
         if by != 0.0 && (by > 0.0) != self.is_out() {
             self.turn(by > 0.0);
         }
@@ -984,6 +997,9 @@ impl Sketching {
 
     /// What to ask of the kernel to have it cut or added, as soon as there is anything of it.
     pub fn command(&self) -> Option<KernelCommand> {
+        if let Some(original) = &self.original {
+            return self.asked_of(original);
+        }
         if self.chosen.is_empty() {
             return None;
         }
@@ -1056,8 +1072,16 @@ impl Sketching {
         left.map(|ends| ends.map(at)).collect()
     }
 
-    /// The edges of the shape, and of all that it goes into or that stands out.
+    /// The edges of the shape, and of all that it goes into or that stands out, along with any others
+    /// that change with it.
     pub fn outline(&self, eye: DVec3) -> Outline {
+        let row = self.changed().map_or(&[][..], |hole| &hole.row);
+        let row = row.iter().copied();
+        self.shape_outline(eye)
+            .at_each(iter::once(DVec3::ZERO).chain(row))
+    }
+
+    fn shape_outline(&self, eye: DVec3) -> Outline {
         let Some(shape) = self.state.shape else {
             return Outline::default();
         };

@@ -44,50 +44,78 @@ impl Remake for EndMoved {
 }
 
 impl Shape {
-    /// The same body, taking note that this is what was drawn out of it last.
-    pub fn with_raised(mut self, raised: &Self) -> Self {
-        let out = raised.frame.direction(Axis::Z);
-        let end = |way: DVec3| {
-            let mut faces = raised.solid.iter_face();
-            let end = faces.find(|face| looks(face, way))?;
-            self.nearest_level(end.center(), out)
-        };
-        // Where it covers all of a side, there is nothing to tell it from the rest of the body.
-        if let (Some(on), Some(tip)) = (end(-out), end(out)) {
-            self.names.raised.push(Raised { on, tip });
-        }
+    /// The same body, taking note that these are what was drawn out of it last.
+    pub fn with_raised(mut self, raised: &[Self]) -> Self {
+        let sides = self.sides();
+        let raised = raised.iter().filter_map(|raised| {
+            let out = raised.frame.direction(Axis::Z);
+            let end = |way| Some(nearest_level(&sides, raised.end(way)?, out)?.0);
+            // Where it covers all of a side, there is nothing to tell it from the rest of the body.
+            let (on, tip) = (end(-out)?, end(out)?);
+            Some(Raised { on, tip })
+        });
+        let raised: Vec<_> = raised.collect();
+        self.names.raised.extend(raised);
         self
     }
 
-    /// The face nearest to a point that is level with that, and looks this way.
-    fn nearest_level(&self, at: DVec3, out: DVec3) -> Option<u32> {
-        let level = self.solid.iter_face().filter(|face| looks(face, out));
-        let level = level.map(|face| (face, face.project(at).0 - at));
-        let level = level.filter(|(_, off)| is_same(off.dot(out), 0.0));
-        let nearest = level.min_by(|(_, a), (_, b)| a.length().total_cmp(&b.length()));
-        nearest.map(|(face, _)| self.names.faces[&face.id()])
+    /// The side that something in this shape stands on, by the ways that it goes, and how far it is
+    /// beside that.
+    pub fn side_under(&self, raised: &Self) -> Option<(u32, f64)> {
+        let out = raised.frame.direction(Axis::Z);
+        nearest_level(&self.sides(), raised.end(-out)?, out)
+    }
+
+    /// The middle of the first side that looks this way.
+    fn end(&self, way: DVec3) -> Option<DVec3> {
+        let mut faces = self.solid.iter_face();
+        faces.find(|face| looks(face, way)).map(Face::center)
+    }
+
+    /// All that is flat.
+    fn sides(&self) -> Vec<Flat<'_>> {
+        let faces = self.solid.iter_face();
+        let sides = faces.filter_map(|face| {
+            Some(Flat {
+                face,
+                number: self.names.faces[&face.id()],
+                middle: face.center(),
+                look: look_of(face)?,
+            })
+        });
+        sides.collect()
     }
 
     /// How far in from each end of a body in this box of its own the shapes begin that stand out there.
     pub fn standing_out(&self, own: &OwnBox) -> [DVec3; 2] {
+        if self.names.raised.is_empty() {
+            return [DVec3::ZERO; 2];
+        }
+        let sides = self.sides();
+        let numbered: HashMap<_, _> = sides.iter().map(|side| (side.number, side)).collect();
+        let raised = self.names.raised.iter().filter_map(|raised| {
+            let on = numbered.get(&raised.on)?;
+            Some((*on, numbered.get(&raised.tip).copied()))
+        });
+        let raised: Vec<_> = raised.collect();
         End::ALL.map(|end| {
-            let along = |axis| self.standing_out_at(own, axis, end);
+            let along = |axis| self.standing_out_at(own, (axis, end), &raised);
             DVec3::from(Axis::ALL.map(along))
         })
     }
 
-    fn standing_out_at(&self, own: &OwnBox, axis: Axis, end: End) -> f64 {
+    /// The same at only one end, given what every one of those shapes stands on and where it ends.
+    fn standing_out_at(
+        &self,
+        own: &OwnBox,
+        (axis, end): (Axis, End),
+        raised: &[(&Flat<'_>, Option<&Flat<'_>>)],
+    ) -> f64 {
         let outwards = own.frame.outwards(axis, end);
-        let depth = |face: &Face| own.depth(face.center(), axis, end);
-        let numbered = |number: u32| {
-            let mut faces = self.solid.iter_face();
-            faces.find(|face| self.names.faces[&face.id()] == number)
-        };
-        let raised = self.names.raised.iter().filter_map(|raised| {
-            let on = numbered(raised.on).filter(|face| looks(face, outwards))?;
-            // One that has lost its end reaches as far as there is anything.
-            Some([depth(on), numbered(raised.tip).map_or(0.0, depth)])
-        });
+        let depth = |side: &Flat| own.depth(side.middle, axis, end);
+        let raised = raised.iter().filter(|(on, _)| on.looks(outwards));
+        // One that has lost its end reaches as far as there is anything.
+        let raised = raised.map(|(on, tip)| [depth(on), tip.map_or(0.0, depth)]);
         let mut raised: Vec<_> = raised.collect();
         raised.sort_by(|[a, _], [b, _]| a.total_cmp(b));
         // One can stand on another, but one lower down on a step of the body is not at its end.
@@ -98,6 +126,7 @@ impl Shape {
         if furthest == 0.0 {
             return 0.0;
         }
+        let depth = |face: &Face| own.depth(face.center(), axis, end);
         let looks_out = |face: &&Face| looks(face, outwards) && is_same(depth(face), furthest);
         let shoulder: Vec<_> = self.solid.iter_face().filter(looks_out).collect();
         if self.runs_straight_out(&shoulder, outwards) {
@@ -247,13 +276,42 @@ fn is_edge(edge: &Edge, was: &Edge, moved: &EndMoved) -> bool {
     is_same([start, end]) || is_same([end, start])
 }
 
+/// A flat face.
+struct Flat<'a> {
+    face: &'a Face,
+    number: u32,
+    middle: DVec3,
+    look: DVec3,
+}
+
+impl Flat<'_> {
+    fn looks(&self, way: DVec3) -> bool {
+        is_towards(self.look, way)
+    }
+}
+
+/// The one nearest to a point that is level with that, and looks this way, and how far off it is.
+fn nearest_level(sides: &[Flat<'_>], at: DVec3, out: DVec3) -> Option<(u32, f64)> {
+    let level = sides.iter().filter(|side| {
+        let is_level = is_same((side.middle - at).dot(out), 0.0);
+        is_level && side.looks(out)
+    });
+    let level = level.map(|side| (side.number, side.face.project(at).0.distance(at)));
+    level.min_by(|(_, a), (_, b)| a.total_cmp(b))
+}
+
+/// Which way a face looks, if it is flat.
+fn look_of(face: &Face) -> Option<DVec3> {
+    let surface = face.surface()?;
+    (surface.kind == SurfaceKind::Plane).then(|| face.project(face.center()).1)
+}
+
 fn looks(face: &Face, way: DVec3) -> bool {
-    let is_flat = |face: &Face| {
-        let surface = face.surface();
-        surface.is_some_and(|surface| surface.kind == SurfaceKind::Plane)
-    };
-    let normal = || face.project(face.center()).1;
-    is_flat(face) && normal().dot(way) > 0.0 && is_along(normal(), way)
+    look_of(face).is_some_and(|look| is_towards(look, way))
+}
+
+fn is_towards(look: DVec3, way: DVec3) -> bool {
+    look.dot(way) > 0.0 && is_along(look, way)
 }
 
 /// All the room that there is within so far of the end of a box, and some more around that.
