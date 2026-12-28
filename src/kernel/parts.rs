@@ -338,6 +338,8 @@ pub struct HoleMade {
     pub is_stretched: bool,
     /// Whether it stands out of the body, so that nothing was cut at all.
     pub is_raised: bool,
+    /// The same as in a [`Hole`](super::protocol::Hole).
+    pub is_slot: bool,
 }
 
 impl HoleMade {
@@ -352,7 +354,7 @@ impl HoleMade {
         if side.kept > 0.0 && most <= side.kept + CLOSE {
             let by = Motion::shift(side.by);
             self.removed.motion = self.removed.motion.then(by);
-        } else if self.is_raised && least < CLOSE {
+        } else if self.is_raised && least < CLOSE || least + CLOSE < side.kept {
             self.is_stretched = true;
         }
     }
@@ -369,7 +371,8 @@ struct MovedSide {
 }
 
 impl MovedSide {
-    fn of(command: &KernelCommand, before: &Body) -> Option<Self> {
+    /// All that goes somewhere else in a body that gets another length.
+    fn all_of(command: &KernelCommand, before: &Body) -> Vec<Self> {
         let &KernelCommand::ResizeBody {
             size: size @ Size::Along(axis, end),
             length,
@@ -377,21 +380,30 @@ impl MovedSide {
             ..
         } = command
         else {
-            return None;
+            return Vec::new();
         };
         let own = OwnBox::of(&before.mesh, &before.contact);
-        let kept = if keeps_raised {
-            own.standing_out_at(axis, end)
-        } else {
-            0.0
-        };
-        Some(Self {
+        let grown = length - size.within(&own);
+        let moved = |axis, end, kept, by| Self {
             own,
             axis,
             end,
             kept,
-            by: own.frame.outwards(axis, end) * (length - size.within(&own)),
-        })
+            by: own.frame.outwards(axis, end) * by,
+        };
+        if let Some(round) = own.round_ends.filter(|round| round.across == axis) {
+            // What is in the middle of a round end stays there, and all the rest halfway across.
+            let half = grown / 2.0;
+            let ends = End::ALL.map(|end| moved(round.along, end, round.kept_at(end), -half));
+            let all = moved(axis, end, f64::INFINITY, half);
+            return ends.into_iter().chain([all]).collect();
+        }
+        let kept = if keeps_raised {
+            own.kept_at(axis, end)
+        } else {
+            0.0
+        };
+        vec![moved(axis, end, kept, grown)]
     }
 
     fn depth(&self, at: DVec3) -> f64 {
@@ -753,6 +765,7 @@ impl Assembly {
             is_copy: false,
             is_stretched: false,
             is_raised: cut.is_raised(),
+            is_slot: cut.is_slot(),
         }));
     }
 
@@ -792,7 +805,7 @@ impl Assembly {
                 if matches!(size, Size::Stretched(..)) {
                     self.stretch();
                 }
-                if let Some(side) = MovedSide::of(command, before) {
+                for side in MovedSide::all_of(command, before) {
                     self.holes
                         .iter_mut()
                         .for_each(|hole| hole.follow_side(&side));

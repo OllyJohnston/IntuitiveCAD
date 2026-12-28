@@ -180,9 +180,9 @@ impl Shape {
         end: End,
         length: f64,
     ) -> Outcome<Self> {
-        let kept = own.standing_out_at(axis, end);
+        let kept = own.kept_at(axis, end);
         let rest = length - kept;
-        check_length(rest)?;
+        check_length(rest).map_err(|_| IN_THE_WAY)?;
         let own = own.all_one();
         let room = end_of(&own, axis, end, kept)?;
         let standing = self.shared_with(&room)?;

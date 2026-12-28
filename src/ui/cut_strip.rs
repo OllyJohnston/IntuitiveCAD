@@ -252,7 +252,7 @@ mod tests {
     use crate::ui::test_support::Screen;
     use crate::ui::toolbar::{self, Tools};
     use crate::viewport::axes::{Axis, WorkPlane};
-    use crate::viewport::changes::{End, Size};
+    use crate::viewport::changes::{End, Kept, Size};
 
     struct Rig {
         screen: Screen,
@@ -314,7 +314,7 @@ mod tests {
             size,
             length,
             can_change: true,
-            standing_out: [0.0; 2],
+            kept: Kept::default(),
         };
         let across = listed(Size::Diameter(Axis::Z), 20.0);
         [

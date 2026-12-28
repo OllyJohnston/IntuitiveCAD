@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::slice;
 
-use glam::DVec3;
+use glam::{DMat3, DVec3, Vec3};
 
 use super::drawn;
 use super::parts::Assemblies;
@@ -93,7 +93,7 @@ pub fn cutter_of<'a>(
             tool.map_err(Trouble::Failed)?
         }
     };
-    reshaped(&cutter, &cut.reshaped).map_err(Trouble::Failed)
+    reshaped(&cutter, &cut.reshaped, cut.is_slot()).map_err(Trouble::Failed)
 }
 
 /// All that is to be cut away by a cutter that is as it has to be, wherever there is anything. None of
@@ -122,24 +122,48 @@ pub fn has_idle_holes(
 }
 
 /// What a cutter is like by the time it cuts, which is the very same if nothing is to change.
-fn reshaped(cutter: &Rc<Body>, changes: &[Reshape]) -> Outcome<Rc<Body>> {
+fn reshaped(cutter: &Rc<Body>, changes: &[Reshape], is_slot: bool) -> Outcome<Rc<Body>> {
     let mut cutter = Rc::clone(cutter);
     for Reshape { by, sizes, .. } in changes {
-        for &(size, length) in sizes {
-            let own = OwnBox::of(&cutter.mesh, &cutter.contact).all_one();
-            let mut shape = cutter.shape.resize(&own, size, length)?;
-            if let Size::Diameter(axis) = size {
-                // There is no floor under it that it would have to stay on.
-                let grown = (length - size.within(&own)) / 2.0;
-                shape = shape.moved_by(-rise(own.frame.direction(axis), grown))?;
+        if is_slot && !sizes.is_empty() {
+            cutter = Body::new(slot_of(&cutter, sizes)?)?;
+        } else {
+            for &(size, length) in sizes {
+                cutter = Body::new(resized(&cutter, size, length)?)?;
             }
-            cutter = Body::new(shape)?;
         }
         if *by != DVec3::ZERO {
             cutter = Body::new(cutter.shape.moved_by(*by)?)?;
         }
     }
     Ok(cutter)
+}
+
+fn resized(cutter: &Body, size: Size, length: f64) -> Outcome<Shape> {
+    let own = OwnBox::of(&cutter.mesh, &cutter.contact).all_one();
+    let shape = cutter.shape.resize(&own, size, length)?;
+    match size {
+        Size::Diameter(axis) => {
+            // There is no floor under it that it would have to stay on.
+            let grown = (length - size.within(&own)) / 2.0;
+            shape.moved_by(-rise(own.frame.direction(axis), grown))
+        }
+        Size::Along(..) | Size::Stretched(..) => Ok(shape),
+    }
+}
+
+/// A slot of other sizes, which is made anew as it can become a circle or have been one, and go the other
+/// way across.
+fn slot_of(cutter: &Body, sizes: &[(Size, f64)]) -> Outcome<Shape> {
+    let own = OwnBox::of(&cutter.mesh, &cutter.contact);
+    let now = sizes.iter().fold(own, |own, (size, length)| match *size {
+        Size::Along(axis, end) | Size::Stretched(axis, end) => own.with_length(axis, end, *length),
+        Size::Diameter(_) => own,
+    });
+    let [x, y, z] = now.frame.directions();
+    let turn = DMat3::from_cols(x, y, z);
+    let slot = Shape::slot(now.reach, Vec3::ONE)?;
+    Ok(slot.carried(turn, now.frame.to_world(DVec3::ZERO)))
 }
 
 /// The places to cut, by the body that they are in, in the same order.

@@ -19,6 +19,7 @@ use crate::viewport::box_edges::Edge;
 use crate::viewport::camera::Camera;
 use crate::viewport::cuts::Cut;
 use crate::viewport::floor_contact::{Standing, drops};
+use crate::viewport::measured;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::is_in_sight;
 
@@ -565,9 +566,10 @@ fn sides_of(camera: &Camera, body: &Mesh, unit: LengthUnit) -> Vec<Side> {
         let widths = round.widths(camera).into_iter();
         widths.map(move |edge| across(edge, count))
     });
-    let edges = body.edges.iter().enumerate().map(|(index, edge)| {
+    let edges = measured::edges(body, camera).into_iter().enumerate();
+    let edges = edges.map(|(index, edge)| {
         let cut = cuts.iter().find(|cut| cut.slope == index);
-        straight(*edge, cut.copied())
+        straight(edge, cut.copied())
     });
     let lengths = lengths.map(|edge| straight(edge, None));
     edges.chain(lengths).chain(widths).collect()

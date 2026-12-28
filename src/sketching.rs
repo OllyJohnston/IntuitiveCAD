@@ -3,7 +3,6 @@
 
 pub mod changing;
 
-use std::f64::consts::TAU;
 use std::iter;
 
 use glam::{DVec2, DVec3};
@@ -22,6 +21,7 @@ use crate::viewport::measure::Measure;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::Ray;
 use crate::viewport::side::Side;
+use crate::viewport::slot::{Slot, enters_box};
 use crate::viewport::stock::Stock;
 
 /// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
@@ -41,13 +41,15 @@ pub enum Kind {
     #[default]
     Rectangle,
     Circle,
+    /// A rectangle that is round at both ends of its longer way.
+    Slot,
 }
 
 /// How to draw, which is the same the next time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Manner {
     pub kind: Kind,
-    /// Whether a rectangle starts from its middle rather than from a corner.
+    /// Whether anything but a circle starts from its middle rather than from a corner.
     pub from_middle: bool,
 }
 
@@ -78,6 +80,14 @@ pub enum Growth {
 
 /// A corner of the box around a shape, or for a circle anywhere on it.
 type Corner = [End; 2];
+
+/// All of them, in order round it.
+const CORNERS: [Corner; 4] = [
+    [End::Min, End::Min],
+    [End::Max, End::Min],
+    [End::Max, End::Max],
+    [End::Min, End::Max],
+];
 
 /// What the pointer is on.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -428,7 +438,7 @@ impl Sketching {
         let mut called = self.side.called;
         called.sort_by_key(|axis| *axis as usize);
         let sizes = match self.manner.kind {
-            Kind::Rectangle => called.map(Number::Size).to_vec(),
+            Kind::Rectangle | Kind::Slot => called.map(Number::Size).to_vec(),
             Kind::Circle => vec![Number::Diameter],
         };
         let distances = called.map(Number::Distance);
@@ -673,32 +683,24 @@ impl Sketching {
         if self.is_in([min, max], from) {
             return Some(0.0);
         }
-        let along = to - from;
-        let (enter, leave) = match self.manner.kind {
-            Kind::Rectangle => {
-                let [one, other] = [(min - from) / along, (max - from) / along];
-                let (enter, leave) = (one.min(other), one.max(other));
-                (enter.max_element(), leave.min_element())
-            }
-            Kind::Circle => {
-                let off = from - min.midpoint(max);
-                let radius = (max - min).x / 2.0;
-                let (a, b) = (along.length_squared(), off.dot(along));
-                let root = (b * b - a * (off.length_squared() - radius * radius)).sqrt();
-                ((-b - root) / a, (-b + root) / a)
-            }
+        let (middle, slot) = rounded([min, max]);
+        let enter = match self.manner.kind {
+            Kind::Rectangle => enters_box([min, max], [from, to]),
+            Kind::Circle | Kind::Slot => slot.enters([from - middle, to - middle]),
         };
-        (enter <= leave && (0.0..=1.0).contains(&enter)).then_some(enter)
+        enter.filter(|enter| (0.0..=1.0).contains(enter))
     }
 
     fn is_in(&self, [min, max]: [DVec2; 2], at: DVec2) -> bool {
+        let (middle, slot) = rounded([min, max]);
         match self.manner.kind {
             Kind::Rectangle => at.cmpge(min).all() && at.cmple(max).all(),
-            Kind::Circle => at.distance(min.midpoint(max)) <= (max - min).x / 2.0,
+            Kind::Circle | Kind::Slot => slot.off(at - middle) <= 0.0,
         }
     }
 
-    /// The corner that a place is on, or for a circle the nearest if that is on its line.
+    /// The corner of the box around it that a place is on, or for a circle the nearest if that is on its
+    /// line.
     fn corner_at(&self, [min, max]: [DVec2; 2], at: DVec2) -> Option<Corner> {
         let middle = min.midpoint(max);
         let end = |way: usize| {
@@ -710,7 +712,7 @@ impl Sketching {
         };
         let corner = [end(0), end(1)];
         let off = match self.manner.kind {
-            Kind::Rectangle => at.distance(place_of(corner, [min, max])),
+            Kind::Rectangle | Kind::Slot => at.distance(place_of(corner, [min, max])),
             Kind::Circle => (at.distance(middle) - (max - min).x / 2.0).abs(),
         };
         // Of one that is very small there has to be something left to move it by.
@@ -973,6 +975,27 @@ impl Sketching {
         }
     }
 
+    /// What the shape looks like from straight ahead.
+    fn figure(&self) -> Option<Figure> {
+        let [min, max] = self.state.shape?;
+        let size = max - min;
+        Some(match self.manner.kind {
+            Kind::Rectangle => Figure::Rectangle(size.to_array()),
+            Kind::Circle => Figure::Circle {
+                radius: size.x / 2.0,
+            },
+            Kind::Slot => Figure::Slot(size.to_array()),
+        })
+    }
+
+    /// The slot that it is, if it is one.
+    pub fn slot(&self) -> Option<Slot> {
+        match self.figure()? {
+            Figure::Slot(size) => Some(Slot::of(size.into())),
+            Figure::Rectangle(_) | Figure::Circle { .. } => None,
+        }
+    }
+
     /// The shape as it is to be cut or added, once it goes anywhere at all.
     fn drawing(&self) -> Option<Drawing> {
         let [min, max] = self.state.shape?;
@@ -985,12 +1008,7 @@ impl Sketching {
         Some(Drawing {
             ways: self.side.ways(),
             middle: self.side.place(min.midpoint(max), 0.0),
-            figure: match self.manner.kind {
-                Kind::Rectangle => Figure::Rectangle((max - min).to_array()),
-                Kind::Circle => Figure::Circle {
-                    radius: (max - min).x / 2.0,
-                },
-            },
+            figure: self.figure()?,
             pull,
         })
     }
@@ -1050,13 +1068,14 @@ impl Sketching {
     fn beside_shape(&self, across: usize, line: [DVec2; 2]) -> Vec<[DVec2; 2]> {
         let along = 1 - across;
         let covered = self.state.shape.and_then(|[min, max]| {
-            let (middle, half) = (min.midpoint(max), (max - min) / 2.0);
-            let off = (line[0][across] - middle[across]).abs() / half[across];
+            let (middle, slot) = rounded([min, max]);
+            let half = (max - min) / 2.0;
+            let off = line[0][across] - middle[across];
             let reach = match self.manner.kind {
-                Kind::Rectangle => 1.0,
-                Kind::Circle => (1.0 - off * off).max(0.0).sqrt(),
+                Kind::Rectangle => (off.abs() < half[across]).then_some(half[along]),
+                Kind::Circle | Kind::Slot => slot.half_at(along, off),
             };
-            (off < 1.0).then_some([-1.0, 1.0].map(|end| middle[along] + end * half[along] * reach))
+            reach.map(|reach| [-reach, reach].map(|end| middle[along] + end))
         });
         let Some([from, to]) = covered else {
             return vec![line];
@@ -1077,32 +1096,43 @@ impl Sketching {
     pub fn outline(&self, eye: DVec3) -> Outline {
         let row = self.changed().map_or(&[][..], |hole| &hole.row);
         let row = row.iter().copied();
-        self.shape_outline(eye)
-            .at_each(iter::once(DVec3::ZERO).chain(row))
+        let outline = self.shape_outline(eye);
+        Outline {
+            around: self.box_around(),
+            ..outline.at_each(iter::once(DVec3::ZERO).chain(row))
+        }
+    }
+
+    /// The box with the corners that a slot is taken hold of by, which it does not have itself.
+    fn box_around(&self) -> Vec<[DVec3; 2]> {
+        let shape = self.state.shape.filter(|_| self.manner.kind == Kind::Slot);
+        let corners = shape.map(|shape| CORNERS.map(|corner| place_of(corner, shape)));
+        let level = if self.is_out() { self.depth() } else { 0.0 };
+        corners.map_or(Vec::new(), |corners| self.closed(&corners, level))
+    }
+
+    /// Lines from each of these places to the next and back to the first, this far out from the side.
+    fn closed(&self, places: &[DVec2], out: f64) -> Vec<[DVec3; 2]> {
+        let from = places.iter().map(|at| self.side.place(*at, out));
+        let to = from.clone().cycle().skip(1);
+        from.zip(to).map(|(from, to)| [from, to]).collect()
     }
 
     fn shape_outline(&self, eye: DVec3) -> Outline {
         let Some(shape) = self.state.shape else {
             return Outline::default();
         };
-        let corners = match self.manner.kind {
-            Kind::Rectangle => {
-                let corners = [
-                    [End::Min, End::Min],
-                    [End::Max, End::Min],
-                    [End::Max, End::Max],
-                    [End::Min, End::Max],
-                ];
-                corners.map(|corner| place_of(corner, shape)).to_vec()
-            }
-            Kind::Circle => ring(ROUND, shape),
+        let (middle, slot) = rounded(shape);
+        let corners = CORNERS.map(|corner| place_of(corner, shape));
+        let placed =
+            |places: Vec<DVec2>| -> Vec<_> { places.into_iter().map(|at| at + middle).collect() };
+        // All round it, and where there are lines down from there.
+        let (ring, down) = match self.manner.kind {
+            Kind::Rectangle => (corners.to_vec(), corners.to_vec()),
+            Kind::Circle => (placed(slot.ring(ROUND)), Vec::new()),
+            Kind::Slot => (placed(slot.ring(ROUND)), placed(slot.corners().to_vec())),
         };
-        let round = |out: f64| -> Vec<[DVec3; 2]> {
-            let from = corners.iter().map(|at| self.side.place(*at, out));
-            let to = from.clone().cycle().skip(1);
-            from.zip(to).map(|(from, to)| [from, to]).collect()
-        };
-        let near = round(0.0);
+        let near = self.closed(&ring, 0.0);
         let pull = self.out();
         if pull == 0.0 {
             let (foot, opening) = if self.is_out() {
@@ -1116,11 +1146,10 @@ impl Sketching {
                 ..Outline::default()
             };
         }
-        let far = round(pull);
-        let down = match self.manner.kind {
-            Kind::Rectangle => near.iter().zip(&far).map(|(a, b)| [a[0], b[0]]).collect(),
-            Kind::Circle => Vec::new(),
-        };
+        let far = self.closed(&ring, pull);
+        let down = down.iter();
+        let down = down.map(|at| [0.0, pull].map(|out| self.side.place(*at, out)));
+        let down: Vec<_> = down.collect();
         if self.is_out() {
             return Outline {
                 foot: near,
@@ -1167,7 +1196,7 @@ impl Sketching {
         });
         let sized = match self.manner.kind {
             _ if !self.is_sizing() => 0..0,
-            Kind::Rectangle => 0..2,
+            Kind::Rectangle | Kind::Slot => 0..2,
             Kind::Circle => 0..1,
         };
         let sizes = sized.map(|way| {
@@ -1195,12 +1224,9 @@ fn place_of(corner: Corner, ends: [DVec2; 2]) -> DVec2 {
     DVec2::new(ends[corner[0] as usize].x, ends[corner[1] as usize].y)
 }
 
-/// So many places evenly round the circle in a box.
-fn ring(count: usize, [min, max]: [DVec2; 2]) -> Vec<DVec2> {
-    let radius = (max - min).x / 2.0;
-    let turns = (0..count).map(|nth| nth as f64 / count as f64 * TAU);
-    let places = turns.map(|turn| min.midpoint(max) + DVec2::from_angle(turn) * radius);
-    places.collect()
+/// The middle of a box, and the slot in it, which is a circle if the box is square.
+fn rounded([min, max]: [DVec2; 2]) -> (DVec2, Slot) {
+    (min.midpoint(max), Slot::of(max - min))
 }
 
 /// Where a line is inside of a body, from its start on.
@@ -1413,6 +1439,45 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_is_drawn_like_a_rectangle_and_is_a_circle_while_that_is_square() {
+        let snap = Snap::default();
+        let mut drawn = on_top(Kind::Slot, false);
+        drag(&mut drawn, [20.0, 30.0], [100.0, 50.0], snap);
+        assert_eq!(values(&drawn), [80.0, 20.0, 20.0, 30.0]);
+        assert_eq!(drawn.slot().map(Slot::between), Some(60.0));
+        drawn.set_depth(12.0);
+        let figure = |drawn: &Sketching| drawn.drawing().expect("deep enough").figure;
+        assert_eq!(figure(&drawn), Figure::Slot([80.0, 20.0]));
+        // It is moved by any of it, and gets another size by the corners of the box around.
+        let touched = |drawn: &Sketching, x, y| drawn.touched(down_at(x, y));
+        drawn.look(1.0, false);
+        assert_eq!(touched(&drawn, 22.5, 40.0), Some(Touch::Shape));
+        assert_eq!(touched(&drawn, 22.5, 47.5), Some(Touch::Blank));
+        let corner = touched(&drawn, 20.5, 49.5);
+        assert!(matches!(corner, Some(Touch::Corner(..))), "{corner:?}");
+        let outline = drawn.outline(DVec3::Z * 900.0);
+        assert_eq!((outline.opening.len(), outline.around.len()), (74, 4));
+        assert_eq!(outline.inside.len(), 74 + 4);
+
+        drag(&mut drawn, [100.0, 50.0], [40.0, 50.0], snap);
+        let slot = drawn.slot().expect("still one");
+        assert!(slot.is_circle() && slot.radius() == 10.0);
+        assert_eq!(figure(&drawn), Figure::Slot([20.0, 20.0]));
+        assert_eq!(drawn.numbers().len(), 4, "to be made longer again");
+        drawn.set(Number::Size(Axis::Y), 50.0);
+        let slot = drawn.slot().expect("still one");
+        assert_eq!((slot.between(), slot.radius()), (30.0, 10.0));
+        assert_eq!(box_of(&drawn), [[20.0, 30.0], [40.0, 80.0]]);
+
+        // What was a circle can become one too.
+        let mut drawn = on_top(Kind::Circle, false);
+        drag(&mut drawn, [50.0, 50.0], [70.0, 50.0], snap);
+        assert!(drawn.slot().is_none() && drawn.outline(DVec3::Z).around.is_empty());
+        drawn.set_kind(Kind::Slot);
+        assert_eq!(drawn.slot().map(Slot::is_circle), Some(true));
+    }
+
+    #[test]
     fn what_is_dragged_can_be_put_back_as_it_was() {
         let snap = Snap::default();
         let mut drawn = on_top(Kind::Rectangle, false);
@@ -1512,7 +1577,7 @@ mod tests {
 
     #[test]
     fn what_stands_out_is_taken_hold_of_where_it_is_seen() {
-        for kind in [Kind::Rectangle, Kind::Circle] {
+        for kind in [Kind::Rectangle, Kind::Circle, Kind::Slot] {
             let mut drawn = on_top(kind, true);
             drag(&mut drawn, [40.0, 30.0], [60.0, 50.0], FREE);
             drawn.set_out(true);
@@ -1545,7 +1610,7 @@ mod tests {
             // Its furthest edge, as seen on top.
             let edge = DVec3::new(40.0 + half.expect("a shape"), 30.0, 48.0);
             let corner = match kind {
-                Kind::Rectangle => edge + DVec3::Y * 20.0,
+                Kind::Rectangle | Kind::Slot => edge + DVec3::Y * 20.0,
                 Kind::Circle => edge,
             };
             assert!(
@@ -1780,5 +1845,11 @@ mod tests {
         assert_eq!(touched(80.0, 50.0), Some(Touch::Shape));
         assert_eq!(touched(10.0, 50.0), Some(Touch::Blank));
         assert!(matches!(touched(106.0, 50.0), Some(Touch::Corner(..))));
+        // Longer, but round at the end where that line crosses it.
+        drawn.set_kind(Kind::Slot);
+        drawn.set(Number::Size(Axis::X), 80.0);
+        drawn.set(Number::Distance(Axis::X), 78.0);
+        let lines = drawn.paper(100.0);
+        assert_eq!(lines.iter().map(covered).sum::<f64>(), 100.0 - 48.0);
     }
 }

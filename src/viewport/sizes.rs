@@ -5,11 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use glam::{DVec3, Vec3};
 
 use super::axes::Axis;
-use super::changes::{Change, End, Size, slope};
+use super::changes::{Change, End, Kept, Size, slope};
 use super::floor_contact::FloorContact;
 use super::frame::{Frame, OwnBox};
 use super::mesh::{Mesh, Vertex};
 use super::round::Round;
+use super::slot::RoundEnds;
 use super::timber::Timber;
 use super::wedge::{NOT_A_WEDGE, Steepness, Wedge};
 
@@ -104,8 +105,7 @@ pub struct Listed {
     pub length: f64,
     /// Whether there are flat or round sides to move.
     pub can_change: bool,
-    /// How much of it stands out at either end and stays as it is.
-    pub standing_out: [f64; 2],
+    pub kept: Kept,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -208,7 +208,7 @@ impl Sizes {
                 size,
                 length: size.within(&self.own),
                 can_change: self.sides.iter().any(|side| side.size == size),
-                standing_out: size.standing_out(&self.own),
+                kept: size.kept(&self.own),
             })
         })
     }
@@ -294,17 +294,23 @@ fn side_at(
         is_part_of_it || along.abs() < LEVEL
     });
     let is_straight = middle.is_some() && goes_straight;
-    let (size, middle, least) = if is_straight {
+    // A round end moves as it is, and pulling out a side between two of them makes those wider.
+    let is_round = |ends: &RoundEnds| [ends.along, ends.across].contains(&axis);
+    let on_round = own.round_ends.filter(is_round).map(|_| {
+        let half = own.size(axis) / 2.0;
+        own.middle() + outwards * half
+    });
+    let (size, middle, least) = if let Some(middle) = on_round.or(middle.filter(|_| is_straight)) {
         let size = Size::Along(axis, end);
         let depths = mesh
             .vertices
             .iter()
             .map(|vertex| depth(vertex.position.as_dvec3()));
         // What stands out goes along with it.
-        let standing = own.standing_out_at(axis, end);
+        let standing = own.kept_at(axis, end);
         let next = depths.filter(|&depth| depth >= standing + rounding);
         let least = size.within(own) - next.fold(f64::INFINITY, f64::min) + standing;
-        (size, middle?, least)
+        (size, middle, least)
     } else if round.is_empty() {
         let middle = middle.or_else(|| {
             let pieces = mesh.pieces().map(|(_, ends)| ends);

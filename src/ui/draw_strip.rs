@@ -14,6 +14,7 @@ use crate::sketching::changing::Height;
 use crate::sketching::{Behind, Growth, Kind, Manner, Sketching};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
+use crate::viewport::slot::Slot;
 
 fn strip_id() -> Id {
     Id::unique("draw strip")
@@ -40,6 +41,8 @@ pub struct Shown {
     pub is_merged: bool,
     pub manner: Manner,
     pub has_shape: bool,
+    /// The slot that it is, if it is one.
+    pub slot: Option<Slot>,
     /// The ways that it is in the middle.
     pub centred: Vec<Axis>,
     pub behind: Behind,
@@ -135,6 +138,9 @@ pub fn show(
                 let look = look.on_hover_text("Turn the view square to this face.");
                 form.entered.looks_straight = look.clicked();
             });
+            if let Some(slot) = shown.slot {
+                ui.label(RichText::new(ends_of(slot, unit)).weak());
+            }
             ui.horizontal(|ui| {
                 form.group(ui, distances);
                 ui.add_space(PART_GAP);
@@ -223,9 +229,17 @@ impl Form<'_> {
         let manner = self.shown.manner;
         let mut chosen = manner;
         if self.shown.height.is_none() {
-            for (kind, name) in [(Kind::Rectangle, "Rectangle"), (Kind::Circle, "Circle")] {
+            for (kind, name, hint) in [
+                (Kind::Rectangle, "Rectangle", "With square corners."),
+                (Kind::Circle, "Circle", "For a hole or a peg."),
+                (
+                    Kind::Slot,
+                    "Slot",
+                    "Round at both ends of its longer side, as a router bit leaves it.",
+                ),
+            ] {
                 let button = Button::selectable(manner.kind == kind, name);
-                if ui.add(button).clicked() {
+                if ui.add(button).on_hover_text(hint).clicked() {
                     chosen.kind = kind;
                 }
             }
@@ -422,6 +436,10 @@ fn told(shown: &Shown, unit: LengthUnit) -> Told {
                 kind: Kind::Circle, ..
             } => "Drag on the face, from the middle of the circle outwards",
             Manner {
+                kind: Kind::Slot,
+                from_middle: true,
+            } => "Drag on the face, from the middle of the slot outwards",
+            Manner {
                 from_middle: true, ..
             } => "Drag on the face, from the middle of the rectangle outwards",
             _ => "Drag on the face, from one corner to the other",
@@ -451,6 +469,15 @@ fn told(shown: &Shown, unit: LengthUnit) -> Told {
     }
 }
 
+/// How far apart the middles of the round ends of a slot are, which is what to mark on the wood.
+pub fn ends_of(slot: Slot, unit: LengthUnit) -> String {
+    if slot.is_circle() {
+        return "Same length and width, so this is a circle".into();
+    }
+    let apart = unit.describe(slot.between());
+    format!("Ends {apart} apart, middle to middle")
+}
+
 /// What becomes of the size of what it is drawn on.
 fn becomes(growth: Growth, unit: LengthUnit) -> String {
     match growth {
@@ -477,6 +504,7 @@ fn centred(ways: &[Axis], is_short: bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use egui::{Event, Key, pos2};
+    use glam::DVec2;
 
     use super::*;
     use crate::ui::SMALLEST_WINDOW;
@@ -496,6 +524,7 @@ mod tests {
             also: Some("Cuts Middle shelf as well".into()),
             manner: Manner::default(),
             has_shape: true,
+            slot: None,
             centred: vec![Axis::Y, Axis::Z],
             behind: Behind::Leaves(6.0),
             is_wood: true,
@@ -606,6 +635,28 @@ mod tests {
                 assert!(window.contains_rect(space), "{growth:?}, {depth}: {space}");
             }
         }
+        // A slot has one more line, below those that are as wide as they get.
+        let slot = Slot::of(DVec2::new(1234.56, 12.34));
+        let slotted = |shown: Shown| Shown {
+            slot: Some(slot),
+            manner: Manner {
+                kind: Kind::Slot,
+                from_middle: true,
+            },
+            ..shown
+        };
+        let long = Some(Growth::Sizes([1234.56; 3]));
+        for shown in [
+            shown(),
+            Shown {
+                growth: long,
+                ..out
+            },
+        ] {
+            let slot = Rig::new(slotted(shown));
+            assert!(window.contains_rect(slot.space), "{}", slot.space);
+            assert!(slot.screen.shows("Ends 1222.22 mm apart, middle to middle"));
+        }
         for words in [
             "Draw on Left side",
             "Centred on the face",
@@ -635,6 +686,10 @@ mod tests {
         rig.click("From middle");
         assert!(!rig.shown.manner.from_middle, "it is greyed out");
         assert!(rig.screen.shows("Edge to middle"));
+        rig.click("Slot");
+        assert_eq!(rig.shown.manner.kind, Kind::Slot);
+        rig.click("From middle");
+        assert!(rig.shown.manner.from_middle, "a slot does have corners");
         rig.click("Look straight at it");
         rig.click("Right through");
         let last = rig.entered.split_off(rig.entered.len() - 2);

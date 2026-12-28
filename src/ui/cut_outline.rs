@@ -12,6 +12,8 @@ use crate::viewport::guides::OVERHANG_COLOR;
 
 /// What is further in than the opening of a hole, or further out than the foot of what stands out.
 const INSIDE_COLOR: Color32 = Color32::from_rgb(70, 190, 255);
+/// The box around something with round ends, which is not there itself.
+const AROUND_COLOR: Color32 = Color32::from_rgba_premultiplied(90, 90, 90, 90);
 const WIDTH: f32 = 1.25;
 const DASH: f32 = 5.0;
 const GAP: f32 = 3.5;
@@ -19,6 +21,7 @@ const GAP: f32 = 3.5;
 /// Shows holes, with where they open in another colour than what is further in. Where something stands
 /// out it is green instead, as it is wherever two things meet.
 pub fn show_holes(ctx: &egui::Context, camera: &Camera, viewport: DVec2, holes: &Outline) {
+    show_in(ctx, camera, viewport, &holes.around, AROUND_COLOR);
     show_in(ctx, camera, viewport, &holes.inside, INSIDE_COLOR);
     show_in(ctx, camera, viewport, &holes.foot, green());
     show(ctx, camera, viewport, &holes.opening);

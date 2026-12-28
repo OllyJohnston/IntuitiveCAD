@@ -2,12 +2,14 @@
 
 use egui::{Button, Id, Rect, Response, RichText, Sense, Ui, Vec2};
 
+use super::draw_strip::ends_of;
 use super::join_marks::green;
 use super::length_box;
 use super::move_strip::{name_of, takes_typing, type_in_next};
 use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use crate::digging::Number;
 use crate::units::LengthUnit;
+use crate::viewport::slot::Slot;
 
 const DOT: f32 = 8.0;
 /// About as much room as a number with its axis takes up, the title of some of them, and the buttons
@@ -36,6 +38,8 @@ pub struct Shown {
     /// What else changes with it, if anything does.
     pub also: Option<String>,
     pub is_round: bool,
+    /// The slot that it is, if it is one.
+    pub slot: Option<Slot>,
     pub is_through: bool,
     pub is_slanted: bool,
     pub values: Vec<Value>,
@@ -77,6 +81,9 @@ pub fn show(
         let (distances, others) = shown.values.split_at(distances);
         ui.vertical(|ui| {
             ui.horizontal(|ui| tell(ui, shown));
+            if let Some(slot) = shown.slot {
+                ui.label(RichText::new(ends_of(slot, unit)).weak());
+            }
             if room_for(&shown.values, shown.is_round) < width {
                 ui.horizontal(|ui| {
                     form.show(ui, &shown.values);
@@ -214,6 +221,7 @@ fn title_of(number: Number, is_round: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use egui::{Event, Key, pos2};
+    use glam::DVec2;
 
     use super::*;
     use crate::ui::SMALLEST_WINDOW;
@@ -231,6 +239,7 @@ mod tests {
             body: "Top".into(),
             also: Some("Changes Bottom as well".into()),
             is_round: false,
+            slot: Some(Slot::of(DVec2::new(20.0, 40.0))),
             is_through: false,
             is_slanted: false,
             values: vec![
@@ -275,5 +284,6 @@ mod tests {
         assert_eq!(kept, 1);
         let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
         assert!(window.contains_rect(space), "{space}");
+        assert!(screen.shows("Ends 20 mm apart, middle to middle"));
     }
 }

@@ -4,7 +4,7 @@ pub mod row;
 
 use std::iter;
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 
 use self::row::Drilling;
 use crate::kernel::protocol::{
@@ -23,10 +23,13 @@ use crate::viewport::measure::Measure;
 use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::{Part, Ray};
 use crate::viewport::side::Side;
-use crate::viewport::sizes::{Sizes, round_about};
+use crate::viewport::sizes::Sizes;
+use crate::viewport::slot::Slot;
 
 /// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
 const CLOSE: f64 = 1e-3;
+/// Into about how many straight lines to draw the round ends of a slot.
+const ROUND: usize = 72;
 /// Less than anybody would type, but more than what is lost by working things out.
 const NOTHING: f64 = 1e-7;
 /// The cosine of the widest angle between two directions that still count as one.
@@ -93,7 +96,7 @@ pub fn asked_of(hole: &Hole, edit: HoleEdit) -> KernelCommand {
 pub fn side_below(shape: &Hole) -> Option<Side> {
     let base = shape.base.as_ref()?;
     let own = OwnBox::of(&shape.mesh, &shape.contact);
-    let is_round = round_about(&shape.mesh, &shape.contact, &own).is_some();
+    let is_round = shape.round_about(&own).is_some();
     let ways = [Axis::X, Axis::Y].map(|axis| own.frame.direction(axis));
     let ways = (!is_round).then_some(ways);
     Side::along(&base.mesh, &base.contact, base.side, ways)
@@ -141,6 +144,8 @@ pub struct Outline {
     pub inside: Vec<[DVec3; 2]>,
     /// Round where something that stands out begins.
     pub foot: Vec<[DVec3; 2]>,
+    /// The box with the corners to take hold of, if what is being drawn has none itself.
+    pub around: Vec<[DVec3; 2]>,
 }
 
 impl Outline {
@@ -156,6 +161,7 @@ impl Outline {
             opening: at_each(&self.opening),
             inside: at_each(&self.inside),
             foot: at_each(&self.foot),
+            around: at_each(&self.around),
         }
     }
 }
@@ -196,7 +202,7 @@ impl Digging {
     pub fn start(hole: Hole, mesh: &Mesh, contact: &FloorContact) -> Self {
         let sizes = Sizes::of(&hole.mesh, &hole.contact);
         let cutter = sizes.own;
-        let round = round_about(&hole.mesh, &hole.contact, &cutter);
+        let round = hole.round_about(&cutter);
         let below = side_below(&hole);
         let is_raised = below.is_some();
         let (host_frame, reach) = below.as_ref().map_or_else(
@@ -217,7 +223,8 @@ impl Digging {
         let can_move = own.map(|(axis, is_reversed)| {
             End::ALL.map(|end| {
                 let size = Size::Along(axis, turned_if(end, is_reversed));
-                sizes.sides.iter().any(|side| side.size == size)
+                // A slot is made anew for any other size, even if it is a circle by now.
+                hole.is_slot || sizes.sides.iter().any(|side| side.size == size)
             })
         });
         let clearance = hole.clearance.unwrap_or_default();
@@ -233,6 +240,8 @@ impl Digging {
             }
             let is_open = End::ALL.map(|end| match host {
                 Some(host) => outside(room, end, way) + CLOSE >= outside(host, end, way),
+                // It goes in one way and comes out that way only.
+                None if hole.is_slot && own[way].0 != Axis::Z => false,
                 None => !has_wall(mesh, frame, room, (way, end)),
             });
             match is_open {
@@ -303,6 +312,20 @@ impl Digging {
 
     pub fn is_round(&self) -> bool {
         self.about.is_some()
+    }
+
+    /// The slot that it is, if it is one.
+    pub fn slot(&self) -> Option<Slot> {
+        self.slot_across().map(|(_, slot)| slot)
+    }
+
+    /// The same, after the two ways that it lies across.
+    fn slot_across(&self) -> Option<([usize; 2], Slot)> {
+        let into = self.own.iter().position(|(own, _)| *own == Axis::Z);
+        let into = into.filter(|_| self.hole.is_slot)?;
+        let across = [(into + 1) % 3, (into + 2) % 3];
+        let size = self.now[1] - self.now[0];
+        Some((across, Slot::of(across.map(|way| size[way]).into())))
     }
 
     /// Whether it goes in at one side and out at the opposite one.
@@ -717,7 +740,7 @@ impl Digging {
         };
         if self.is_raised {
             let is_foot = |ends: &[DVec3; 2]| ends.iter().all(|share| share.z < 0.5);
-            let edges = self.edges.iter().zip(self.shape_edges());
+            let edges = self.shape_edges();
             let (foot, inside): (Vec<_>, Vec<_>) = edges.partition(|(ends, _)| is_foot(ends));
             let [foot, inside] =
                 [foot, inside].map(|edges| edges.into_iter().map(|(_, ends)| ends).collect());
@@ -727,7 +750,7 @@ impl Digging {
                 ..Outline::default()
             };
         }
-        let edges = self.edges.iter().zip(self.shape_edges());
+        let edges = self.shape_edges();
         let (opening, inside): (Vec<_>, Vec<_>) =
             edges.partition(|(shares, _)| shares.iter().all(is_near));
         let [opening, inside] =
@@ -739,15 +762,40 @@ impl Digging {
         }
     }
 
-    /// The same as `edges`, by where they are.
-    fn shape_edges(&self) -> impl Iterator<Item = [DVec3; 2]> {
-        let [mut min, mut max] = self.room();
-        if let Some(host) = self.host.filter(|_| !self.is_raised) {
-            min = min.max(host[0]);
-            max = max.min(host[1]);
-        }
-        let place = move |share: DVec3| self.frame.to_world(min + share * (max - min));
-        self.edges.iter().map(move |ends| ends.map(place))
+    /// The edges as shares of how far it reaches, and by where they are.
+    fn shape_edges(&self) -> impl Iterator<Item = ([DVec3; 2], [DVec3; 2])> {
+        let [min, max] = self.room();
+        let host = self.host.filter(|_| !self.is_raised);
+        let place = move |share: DVec3| {
+            let at = min + share * (max - min);
+            let at = host.map_or(at, |[low, high]| at.max(low).min(high));
+            self.frame.to_world(at)
+        };
+        let edges = self.slot_edges().unwrap_or_else(|| self.edges.clone());
+        edges.into_iter().map(move |ends| (ends, ends.map(place)))
+    }
+
+    /// Those of a slot, which stays round at its ends whatever its size.
+    fn slot_edges(&self) -> Option<Vec<[DVec3; 2]>> {
+        let (across, slot) = self.slot_across()?;
+        let size = DVec2::from(across.map(|way| (self.now[1] - self.now[0])[way]));
+        let place = |at: DVec2, end: f64| {
+            let mut share = DVec3::splat(end);
+            for (way, along) in across.into_iter().zip((at / size + 0.5).to_array()) {
+                share[way] = along;
+            }
+            share
+        };
+        let ring = slot.ring(ROUND);
+        let rims = [0.0, 1.0].into_iter().flat_map(|end| {
+            let next = ring.iter().cycle().skip(1);
+            let lines = ring.iter().zip(next);
+            lines.map(move |(from, to)| [place(*from, end), place(*to, end)])
+        });
+        let down = slot
+            .corners()
+            .map(|at| [0.0, 1.0].map(|end| place(at, end)));
+        Some(rims.chain(down).collect())
     }
 
     /// Which end of the hole itself is the one that a viewer looks into, by the way that it goes.
@@ -1049,6 +1097,7 @@ mod tests {
             board: None,
             beside: Vec::new(),
             base: None,
+            is_slot: false,
         }
     }
 
@@ -1259,6 +1308,51 @@ mod tests {
         assert_eq!(count(&outline), [4, 8]);
         assert_eq!(heights(&outline.opening), [18.0; 2]);
         assert_eq!(heights(&outline.inside), [12.0, 18.0]);
+    }
+
+    #[test]
+    fn a_slot_is_shown_round_at_its_ends_at_every_size_and_only_where_there_is_wood() {
+        let min = DVec3::new(20.0, 20.0, 10.0);
+        let mut slot = hole(cuboid(min, DVec3::new(50.0, 20.0, 40.0)), None);
+        slot.is_slot = true;
+        let mut slot = in_board(slot);
+        for [x, y] in [[50.0, 20.0], [20.0, 20.0], [20.0, 45.0]] {
+            slot.set(Number::Size(Axis::X), x);
+            slot.set(Number::Size(Axis::Y), y);
+            let shape = slot.slot().expect("still one");
+            assert_eq!(shape, Slot::of(DVec2::new(x, y)));
+            assert!(!slot.numbers().contains(&Number::Diameter));
+            let Outline {
+                opening, inside, ..
+            } = slot.outline(EYE);
+            assert_eq!(inside.len(), opening.len() + 4, "with four lines down");
+            assert_eq!(heights(&opening), [18.0, 18.0]);
+            let middle = DVec2::new(20.0 + x / 2.0, 20.0 + y / 2.0);
+            let ends = opening.iter().chain(&inside).flatten();
+            for end in ends {
+                let off = shape.off(end.truncate() - middle);
+                assert!(off.abs() < 1e-4, "{x} × {y}: {end}");
+            }
+        }
+        // Half of it over the edge.
+        slot.set(Number::Size(Axis::Y), 20.0);
+        slot.set(Number::Distance(Axis::X), -10.0);
+        let opening = slot.outline(EYE).opening;
+        let ends = opening.iter().flatten();
+        let [left, right] = ends.fold([f64::MAX, f64::MIN], |[left, right], end| {
+            [left.min(end.x), right.max(end.x)]
+        });
+        assert!(
+            (left, (right - 10.0).abs() < 1e-4) == (0.0, true),
+            "{right}"
+        );
+        let is_on_edge = |ends: &&[DVec3; 2]| ends.iter().all(|end| end.x == 0.0);
+        let along = opening.iter().filter(is_on_edge);
+        let along: f64 = along.map(|[from, to]| from.distance(*to)).sum();
+        assert!(
+            (along - 20.0).abs() < 1e-4,
+            "all of it is open there: {along}"
+        );
     }
 
     fn repeated(digging: Digging) -> Drilling {

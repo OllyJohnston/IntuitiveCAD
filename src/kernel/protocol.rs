@@ -16,10 +16,11 @@ use crate::viewport::changes::{Change, Size};
 use crate::viewport::drawing::{Drawing, Figure, Pull};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
+use crate::viewport::frame::OwnBox;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::mirror::Mirror;
 use crate::viewport::rotation::Rotation;
-use crate::viewport::sizes::Listed;
+use crate::viewport::sizes::{self, Listed};
 use crate::viewport::stock::Stock;
 use crate::viewport::timber::Mitre;
 use crate::viewport::wedge::Slope;
@@ -268,6 +269,12 @@ impl CutOut {
     pub fn is_raised(&self) -> bool {
         let drawn = self.drawn.as_deref();
         drawn.is_some_and(|drawing| matches!(drawing.pull, Pull::By(by) if by > 0.0))
+    }
+
+    /// Whether what it cuts with was drawn as a slot, which it is even while that is a circle.
+    pub fn is_slot(&self) -> bool {
+        let drawn = self.drawn.as_deref();
+        drawn.is_some_and(|drawing| matches!(drawing.figure, Figure::Slot(_)))
     }
 
     /// Whether this leaves what it is on as it was, and makes another body of what was drawn.
@@ -891,10 +898,23 @@ pub struct Hole {
     /// The cutter as it would lie in the hole now, without any clearance.
     pub mesh: Mesh,
     pub contact: FloorContact,
+    /// Whether it was drawn as a slot, which it is even while it is a circle.
+    pub is_slot: bool,
     /// What there is of that board.
     pub around: Vec<Mesh>,
     /// What it stands on, if it is a shape that stands out rather than a hole.
     pub base: Option<Base>,
+}
+
+impl Hole {
+    /// Which axis of its box it is round about, unless it was drawn as a slot, which can get straight
+    /// sides again.
+    pub fn round_about(&self, own: &OwnBox) -> Option<Axis> {
+        if self.is_slot {
+            return None;
+        }
+        sizes::round_about(&self.mesh, &self.contact, own)
+    }
 }
 
 /// Why a hole or something that stands out cannot be changed.

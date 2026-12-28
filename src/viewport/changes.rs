@@ -14,6 +14,7 @@ use super::mesh::Mesh;
 use super::rotation::Rotation;
 use super::round::Round;
 use super::sizes::position_of;
+use super::slot::RoundEnds;
 use super::stretch::{Remake, Stretch};
 use super::timber::{Mitre, Reseat, Timber};
 use super::wedge::Slope;
@@ -74,6 +75,24 @@ impl Size {
         }
     }
 
+    /// What there is to keep to for it to be another length.
+    pub fn kept(self, own: &OwnBox) -> Kept {
+        let Self::Along(axis, _) = self else {
+            return Kept::default();
+        };
+        let round = own.round_ends;
+        let round_along = round.filter(|round| round.along == axis);
+        Kept {
+            ends: round_along.map_or(self.standing_out(own), |round| {
+                [own.size(round.across) / 2.0; 2]
+            }),
+            are_round: round_along.is_some(),
+            below: round
+                .filter(|round| round.across == axis)
+                .map(|round| own.size(round.along)),
+        }
+    }
+
     /// How big it is, for a body that just fits inside this box of its own.
     pub fn within(self, own: &OwnBox) -> f64 {
         let [min, max] = own.reach;
@@ -83,6 +102,46 @@ impl Size {
             Self::Diameter(Axis::Y | Axis::Z) => Axis::X,
         };
         (max - min)[axis as usize]
+    }
+}
+
+/// What a size of a body has to leave as it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Kept {
+    /// How much of it at either end stays as long as that is.
+    pub ends: [f64; 2],
+    /// Whether that is because the body is round there, rather than for what stands out of it.
+    pub are_round: bool,
+    /// What it has to be less than for the ends of the body to stay round, if they are.
+    pub below: Option<f64>,
+}
+
+impl Kept {
+    /// How much it takes up.
+    pub fn taken(self) -> f64 {
+        self.ends.iter().sum()
+    }
+
+    /// Why a body cannot be made this long, in words for the user, if there has to be this much left
+    /// beside what is kept.
+    pub fn objection(self, length: f64, least: f64, unit: LengthUnit) -> Option<String> {
+        let taken = self.taken();
+        let is_too_long = |below: &f64| length > below - least;
+        if let Some(below) = self.below.filter(is_too_long) {
+            return Some(format!(
+                "It has to be narrower than its length of {} for its ends to stay round.",
+                unit.describe(below)
+            ));
+        }
+        let is_too_short = taken > 0.0 && length < taken + least;
+        is_too_short.then(|| {
+            if self.are_round {
+                let taken = unit.describe(taken);
+                format!("It has to be longer than its width of {taken} for its ends to stay round.")
+            } else {
+                taken_up(self.ends, unit)
+            }
+        })
     }
 }
 
@@ -121,6 +180,10 @@ impl Change {
                 ..own
             },
             Self::Scale(factor) => OwnBox {
+                round_ends: own.round_ends.map(|round| RoundEnds {
+                    kept: round.kept.map(|kept| kept * factor),
+                    ..round
+                }),
                 frame: frame.scaled(position, factor),
                 reach: reach.map(|corner| corner * factor),
                 standing_out: own.standing_out.map(|depth| depth * factor),
@@ -152,18 +215,25 @@ impl Change {
         }
     }
 
+    /// Whether only the kernel can tell what becomes of a body.
+    pub fn takes_kernel(self, mesh: &Mesh) -> bool {
+        // Both of its round ends get wider as well.
+        let is_across = |round: RoundEnds| matches!(self, Self::Resize { size: Size::Along(axis, _), .. } if axis == round.across);
+        mesh.sharp.is_some() && self.is_uneven() || mesh.round_ends.is_some_and(is_across)
+    }
+
     /// The same body after the change, unless nothing is left of it or only the kernel can tell.
     pub fn apply(self, mesh: &Mesh, contact: &FloorContact) -> Option<(Mesh, FloorContact)> {
         if let Self::Rotate(rotation) = self {
             return rotation.apply(mesh, contact);
         }
+        if self.takes_kernel(mesh) {
+            return None;
+        }
         let position = position_of(mesh, contact);
         let Some(sharp) = &mesh.sharp else {
             return self.apply_about(position, mesh, contact);
         };
-        if self.is_uneven() {
-            return None;
-        }
         let (mut changed, contact) = self.apply_about(position, mesh, contact)?;
         let sharp = self.apply_about(position, &sharp.mesh, &sharp.contact)?;
         changed.sharp = Some(Arc::new(sharp.into()));
@@ -267,7 +337,7 @@ impl Change {
                 match size {
                     Size::Stretched(axis, end) => Stretch::new(own, axis, end, length).point(point),
                     Size::Along(axis, end) => {
-                        let moving = own.standing_out_at(axis, end) + own.rounding();
+                        let moving = own.kept_at(axis, end) + own.rounding();
                         let is_moving = own.depth(point, axis, end) < moving;
                         let outwards = own.frame.outwards(axis, end);
                         point + outwards * if is_moving { grown } else { 0.0 }

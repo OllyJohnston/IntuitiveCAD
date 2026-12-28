@@ -721,7 +721,7 @@ mod tests {
     use crate::kernel::protocol::StepId;
     use crate::ui::strip;
     use crate::ui::test_support::{Screen, button};
-    use crate::viewport::changes::End;
+    use crate::viewport::changes::{End, Kept};
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const ROOM: Rect = Rect::from_min_max(pos2(100.0, 12.0), pos2(340.0, 400.0));
@@ -735,7 +735,7 @@ mod tests {
             size,
             length,
             can_change: true,
-            standing_out: [0.0; 2],
+            kept: Kept::default(),
         };
         let along = |axis, length| Some(listed(Size::Along(axis, End::Max), length));
         let sizes = if body == ROD {
@@ -959,7 +959,7 @@ mod tests {
                     size: Size::Along(axis, End::Max),
                     length,
                     can_change: true,
-                    standing_out: [0.0; 2],
+                    kept: Kept::default(),
                 })
             };
             PartOf {

@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 20;
+const VERSION: u32 = 21;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -295,6 +295,13 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let slot = [(Figure::Slot([0.1 + 0.2, 40.0]), Pull::By(-1.0 / 3.0), false)];
+        let slot = drawn_edits(BodyId(14), &slot);
+        twentieth_edits().into_iter().chain(slot).collect()
+    }
+
+    /// Those of the twentieth version, in which nothing could be drawn that is round at its ends.
+    fn twentieth_edits() -> Vec<KernelCommand> {
         let odd = DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7);
         let raised = HoleChange {
             points: vec![(StepId(17), odd)],
@@ -692,7 +699,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 20] = [
+        let versions: [(&[u8], _); 21] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -733,7 +740,11 @@ mod tests {
                 include_bytes!("testdata/version_19.icad"),
                 nineteenth_edits(),
             ),
-            (include_bytes!("testdata/version_20.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_20.icad"),
+                twentieth_edits(),
+            ),
+            (include_bytes!("testdata/version_21.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

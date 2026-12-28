@@ -1,0 +1,584 @@
+{
+ "format": "IntuitiveCAD project",
+ "version": 21,
+ "sheet": {
+  "size": [
+   2000.0,
+   2000.0
+  ],
+  "unit": "Millimetre",
+  "grid": "FollowsZoom",
+  "keep_proportions": false
+ },
+ "cuts": {
+  "blade": 3.0,
+  "sheets": []
+ },
+ "history": {
+  "steps": [
+   {
+    "id": 0,
+    "command": {
+     "CreateBox": {
+      "body": 0,
+      "min": [
+       -350.0,
+       -200.0,
+       0.0
+      ],
+      "size": [
+       700.0,
+       400.0,
+       18.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 1,
+    "command": {
+     "SetMaterial": {
+      "body": 0,
+      "coat": {
+       "material": "Beech",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 2,
+    "command": {
+     "RenameBody": {
+      "body": 0,
+      "name": "Router table"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 3,
+    "command": {
+     "CreateBox": {
+      "body": 1,
+      "min": [
+       -300.0,
+       40.0,
+       18.0
+      ],
+      "size": [
+       600.0,
+       120.0,
+       18.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 4,
+    "command": {
+     "SetMaterial": {
+      "body": 1,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 5,
+    "command": {
+     "RenameBody": {
+      "body": 1,
+      "name": "Fence base"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 6,
+    "command": {
+     "CreateBox": {
+      "body": 2,
+      "min": [
+       -300.0,
+       22.0,
+       18.0
+      ],
+      "size": [
+       600.0,
+       18.0,
+       90.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 7,
+    "command": {
+     "SetMaterial": {
+      "body": 2,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 8,
+    "command": {
+     "RenameBody": {
+      "body": 2,
+      "name": "Fence"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 9,
+    "command": {
+     "CutWith": {
+      "cutter": 3,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        -200.0,
+        100.0,
+        36.0
+       ],
+       "figure": {
+        "Slot": [
+         8.0,
+         80.0
+        ]
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 10,
+    "command": {
+     "CutWith": {
+      "cutter": 4,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        200.0,
+        100.0,
+        36.0
+       ],
+       "figure": {
+        "Slot": [
+         8.0,
+         80.0
+        ]
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 11,
+    "command": {
+     "CutWith": {
+      "cutter": 5,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        -290.0,
+        -90.0,
+        18.0
+       ],
+       "figure": {
+        "Slot": [
+         30.0,
+         110.0
+        ]
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 12,
+    "command": {
+     "CutWith": {
+      "cutter": 6,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        100.0,
+        -150.0,
+        18.0
+       ],
+       "figure": {
+        "Slot": [
+         240.0,
+         22.0
+        ]
+       },
+       "pull": {
+        "By": -8.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 13,
+    "command": {
+     "CutWith": {
+      "cutter": 7,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        300.0,
+        -150.0,
+        18.0
+       ],
+       "figure": {
+        "Slot": [
+         40.0,
+         40.0
+        ]
+       },
+       "pull": {
+        "By": -8.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 14,
+    "command": {
+     "CutWith": {
+      "cutter": 8,
+      "from": [
+       {
+        "body": 2,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        300.0,
+        31.0,
+        63.0
+       ],
+       "figure": {
+        "Slot": [
+         8.0,
+         60.0
+        ]
+       },
+       "pull": {
+        "By": 25.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 15,
+    "command": {
+     "CutWith": {
+      "cutter": 9,
+      "from": [
+       {
+        "body": 2,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         0.0,
+         -1.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        -150.0,
+        22.0,
+        63.0
+       ],
+       "figure": {
+        "Slot": [
+         100.0,
+         36.0
+        ]
+       },
+       "pull": {
+        "By": 12.0
+       }
+      },
+      "is_separate": true
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 16,
+    "command": {
+     "RenameBody": {
+      "body": 9,
+      "name": "Sliding stop"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   }
+  ],
+  "turns": [
+   {
+    "Edit": 0
+   },
+   {
+    "Edit": 1
+   },
+   {
+    "Edit": 2
+   },
+   {
+    "Edit": 3
+   },
+   {
+    "Edit": 4
+   },
+   {
+    "Edit": 5
+   },
+   {
+    "Edit": 6
+   },
+   {
+    "Edit": 7
+   },
+   {
+    "Edit": 8
+   },
+   {
+    "Edit": 9
+   },
+   {
+    "Edit": 10
+   },
+   {
+    "Edit": 11
+   },
+   {
+    "Edit": 12
+   },
+   {
+    "Edit": 13
+   },
+   {
+    "Edit": 14
+   },
+   {
+    "Edit": 15
+   },
+   {
+    "Edit": 16
+   }
+  ],
+  "here": 17
+ }
+}

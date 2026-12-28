@@ -1,11 +1,13 @@
 //! Tests of changing, repeating and removing what stands out of a body.
 
-use glam::DVec3;
+use std::f64::consts::PI;
+
+use glam::{DVec2, DVec3};
 
 use super::super::modeler::Modeler;
 use super::super::protocol::{
-    BodyId, Boolean, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand, KernelResult, Reshape,
-    Unchangeable,
+    BodyId, Boolean, CutSite, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand, KernelResult,
+    Reshape, Unchangeable,
 };
 use super::tests::{
     COPY, LEG, NEXT, RAIL, SIZE, TENON, TOOL, VOLUME, WHOLE, assert_volume, board, do_all, draw,
@@ -339,6 +341,84 @@ fn whatever_was_done_to_the_board_since_stays_as_it_was() {
         do_all(&mut modeler, undone);
         assert_eq!(all(&modeler), before, "{what}");
     }
+}
+
+#[test]
+fn a_slot_that_stands_out_becomes_a_circle_and_a_slot_again_and_is_repeated_and_removed() {
+    let mut modeler = rail(0.0);
+    let slot = on_top([20.0, 20.0, 18.0], Figure::Slot([20.0, 8.0]), 5.0);
+    do_all(&mut modeler, [draw(TOOL, slot, WHOLE, false)]);
+    let area = |[one, other]: [f64; 2]| {
+        let wide = one.min(other);
+        (one - other).abs() * wide + PI * wide * wide / 4.0
+    };
+    let look = |modeler: &mut Modeler| {
+        let (at, up) = tip_of(modeler, RAIL);
+        shape(modeler, RAIL, at.to_array(), up)
+    };
+    for [x, y] in [[8.0, 8.0], [8.0, 26.0], [10.0, 10.0], [24.0, 10.0]] {
+        let found = look(&mut modeler);
+        assert!(found.is_slot, "{x} x {y}");
+        let edit = asked_of(&found, sized(&[(Axis::X, x), (Axis::Y, y)]));
+        do_all(&mut modeler, [edit]);
+        assert_volume(&modeler, VOLUME + area([x, y]) * 5.0);
+    }
+    let found = look(&mut modeler);
+    let row = HoleEdit::Repeat(HoleRow {
+        more: 2,
+        by: DVec3::Y * 15.0,
+    });
+    do_all(&mut modeler, [asked_of(&found, row)]);
+    assert_volume(&modeler, VOLUME + 3.0 * area([24.0, 10.0]) * 5.0);
+    let found = look(&mut modeler);
+    let all = asked_of(&found, sized(&[(Axis::Y, 12.0)]));
+    do_all(&mut modeler, [all]);
+    assert_volume(&modeler, VOLUME + 3.0 * area([24.0, 12.0]) * 5.0);
+    do_all(&mut modeler, [removed(&found)]);
+    assert_volume(&modeler, VOLUME);
+}
+
+#[test]
+fn holes_in_a_separate_slot_are_still_found_once_that_is_wider_and_longer() {
+    let mut modeler = rail(0.0);
+    let link = on_top([60.0, 40.0, 18.0], Figure::Slot([80.0, 30.0]), 12.0);
+    do_all(&mut modeler, [draw(TOOL, link, WHOLE, true)]);
+    let on_link = CutSite {
+        body: TOOL,
+        board: None,
+    };
+    let round = Figure::Circle { radius: 4.0 };
+    // In the middle of one round end, and halfway between both.
+    let holes = [(BodyId(20), 85.0), (BodyId(21), 60.0)];
+    for (cutter, x) in holes {
+        let drill = on_top([x, 40.0, 30.0], round, -12.0);
+        do_all(&mut modeler, [draw(cutter, drill, on_link, false)]);
+    }
+    let size = |axis, length| KernelCommand::ResizeBody {
+        body: TOOL,
+        size: Size::Along(axis, End::Max),
+        called: axis,
+        length,
+        keeps_raised: true,
+    };
+    do_all(&mut modeler, [size(Axis::Y, 40.0), size(Axis::X, 100.0)]);
+    // The far end is 20 mm further out, and its hole is as far from there as that is wide.
+    for (nth, x) in [100.0, 60.0].into_iter().enumerate() {
+        let hole = modeler.holes_of(TOOL)[nth].removed.cutter().own_box();
+        let is = hole.middle().truncate();
+        assert!(is.abs_diff_eq(DVec2::new(x, 45.0), 1e-4), "{is}");
+    }
+    let wall = DVec3::new(100.0 - 4.0, 45.0, 24.0);
+    let found = at_spot(&mut modeler, TOOL, wall, DVec3::X);
+    let hole = *found.expect("known").expect("one");
+    let wider = HoleEdit::Reshape(Reshape {
+        sizes: vec![(Size::Diameter(Axis::Z), 12.0)],
+        ..Reshape::default()
+    });
+    do_all(&mut modeler, [asked_of(&hole, wider)]);
+    let volume = modeler.body(TOOL).expect("there").shape.solid.volume();
+    let area = 60.0 * 40.0 + PI * (400.0 - 16.0 - 36.0);
+    assert!((volume - area * 12.0).abs() < 1e-3, "{volume}");
 }
 
 #[test]

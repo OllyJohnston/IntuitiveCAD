@@ -10,7 +10,6 @@ use crate::viewport::changes::{End, Size};
 use crate::viewport::drawing::Pull;
 use crate::viewport::frame::OwnBox;
 use crate::viewport::side::Side;
-use crate::viewport::sizes::round_about;
 
 /// Less than anybody would type, but more than what is lost by working things out.
 const NOTHING: f64 = 1e-7;
@@ -44,9 +43,11 @@ impl Sketching {
         let whole = (base.mesh.clone(), None);
         let own = OwnBox::of(&hole.mesh, &hole.contact);
         let size = own.reach[1] - own.reach[0];
-        let is_round = round_about(&hole.mesh, &hole.contact, &own) == Some(Axis::Z);
+        let is_round = hole.round_about(&own) == Some(Axis::Z);
         let kind = if is_round {
             Kind::Circle
+        } else if hole.is_slot {
+            Kind::Slot
         } else {
             Kind::Rectangle
         };
@@ -86,15 +87,10 @@ impl Sketching {
 
     /// How high up the shape is.
     pub fn height(&self) -> Option<Height> {
-        let shape = self.state.shape?;
-        let [min, max] = shape;
-        let half = (max - min) / 2.0;
-        let [u, v, out] = self.side.ways();
+        let [min, max] = self.state.shape?;
+        let [u, v, _] = self.side.ways();
         // From its middle down to the lowest point of the outline, at the same distance from the side.
-        let down = match self.manner.kind {
-            Kind::Rectangle => u.z.abs() * half.x + v.z.abs() * half.y,
-            Kind::Circle => half.x * (1.0 - out.z * out.z).max(0.0).sqrt(),
-        };
+        let down = self.figure()?.reach_along(DVec2::new(u.z, v.z));
         let ends = [0.0, self.out()].map(|out| self.side.place(min.midpoint(max), out).z);
         Some(Height {
             above_floor: ends[0].min(ends[1]) - down,
@@ -139,7 +135,7 @@ impl Sketching {
             }
         };
         set(Axis::Z, out, out - original.out);
-        if self.manner.kind == Kind::Rectangle {
+        if self.manner.kind != Kind::Circle {
             for (axis, way) in across(own, &self.side) {
                 set(axis, after[way], after[way] - before[way]);
             }
@@ -176,6 +172,8 @@ fn across(own: &OwnBox, side: &Side) -> [(Axis, usize); 2] {
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+
     use glam::Vec3;
 
     use super::*;
@@ -277,6 +275,7 @@ mod tests {
     }
 
     const BLOCK: Figure = Figure::Rectangle([10.0, 6.0]);
+    const SLOT: Figure = Figure::Slot([10.0, 6.0]);
 
     #[test]
     fn every_number_of_a_shape_can_be_typed() {
@@ -327,7 +326,7 @@ mod tests {
             vec![turn(Axis::X, 30.0), turn(Axis::Z, 45.0), flip(Axis::Z)],
         ];
         for later in laters {
-            for figure in [BLOCK, Figure::Circle { radius: 4.0 }] {
+            for figure in [BLOCK, Figure::Circle { radius: 4.0 }, SLOT] {
                 let what = format!("{figure:?} {later:?}");
                 let mut modeler = rail(figure, later.clone());
                 let mut drawn = started(&mut modeler);
@@ -351,6 +350,48 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_can_become_a_circle_and_a_slot_again_the_other_way() {
+        let turn = |axis, degrees| KernelCommand::RotateBody {
+            body: RAIL,
+            rotation: Rotation::new(axis, degrees, None).expect("a turn"),
+        };
+        let flip = KernelCommand::MirrorBody {
+            body: RAIL,
+            copy: None,
+            mirror: Mirror {
+                axis: Axis::Y,
+                by: 0.0,
+            },
+        };
+        let laters = [vec![], vec![turn(Axis::X, 30.0), turn(Axis::Z, 45.0), flip]];
+        for later in laters {
+            let mut modeler = rail(SLOT, later);
+            for [y, z] in [[8.0, 8.0], [20.0, 8.0], [6.0, 16.0], [16.0, 6.0]] {
+                let mut drawn = started(&mut modeler);
+                assert_eq!(drawn.manner().kind, Kind::Slot);
+                let numbers = drawn.numbers();
+                let [Number::Size(_), Number::Size(_), ..] = numbers[..] else {
+                    panic!("{numbers:?}");
+                };
+                drawn.set(numbers[0], y);
+                drawn.set(numbers[1], z);
+                let [min, max] = drawn.state.shape.expect("one");
+                let expected = drawn.side.place(min.midpoint(max), 10.0);
+                carry_out(&mut modeler, drawn.command().expect("changed"));
+                let made = found(&mut modeler);
+                let is = OwnBox::of(&made.mesh, &made.contact).middle();
+                assert!(is.abs_diff_eq(expected, 1e-3), "{y} × {z}: {is} {expected}");
+                let cutter = modeler.holes_of(RAIL)[0].removed.cutter().solid.volume();
+                let width = y.min(z);
+                let area = (y - z).abs() * width + PI * width * width / 4.0;
+                assert!((cutter - area * 20.0).abs() < 1e-3, "{y} × {z}: {cutter}");
+                let body = modeler.body(RAIL).expect("there").shape.solid.volume();
+                assert!((body - SIZE.element_product() - area * 20.0).abs() < 1e-3);
+            }
+        }
+    }
+
+    #[test]
     fn the_height_is_that_of_the_lowest_point_and_cannot_change_on_a_level_side() {
         let turned = |(axis, degrees)| KernelCommand::RotateBody {
             body: RAIL,
@@ -358,7 +399,7 @@ mod tests {
         };
         // On its edge, and with the shape sloping up and down.
         let turns = [(Axis::X, 45.0), (Axis::Y, -30.0), (Axis::Y, 30.0)];
-        let figures = [BLOCK, Figure::Circle { radius: 4.0 }];
+        let figures = [BLOCK, Figure::Circle { radius: 4.0 }, SLOT];
         for (figure, turn) in figures.iter().flat_map(|on| turns.map(|turn| (*on, turn))) {
             let mut modeler = rail(figure, [turned(turn)]);
             let mut drawn = started(&mut modeler);

@@ -269,6 +269,7 @@ mod tests {
             reach: [DVec3::ZERO, size],
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
+            round_ends: None,
         }
     }
 

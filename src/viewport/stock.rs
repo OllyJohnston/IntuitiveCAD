@@ -1,9 +1,9 @@
 //! How large a piece something has to be made from, and what drawing on that makes of it.
 
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DVec2, DVec3};
 
 use super::axes::Axis;
-use super::drawing::{Drawing, Figure, Pull};
+use super::drawing::{Drawing, Pull};
 use super::frame::OwnBox;
 
 /// The box around a piece, along its own axes.
@@ -50,11 +50,9 @@ impl Stock {
         for axis in Axis::ALL {
             let axis = axis as usize;
             let way = self.ways[axis];
-            let (x, y) = (x.dot(way), y.dot(way));
-            let half = match drawing.figure {
-                Figure::Rectangle([wide, high]) => (x.abs() * wide + y.abs() * high) / 2.0,
-                Figure::Circle { radius } => x.hypot(y) * radius,
-            };
+            let half = drawing
+                .figure
+                .reach_along(DVec2::new(x.dot(way), y.dot(way)));
             let foot = drawing.middle.dot(way);
             for end in [foot, foot + up.dot(way) * out] {
                 min[axis] = min[axis].min(end - half);

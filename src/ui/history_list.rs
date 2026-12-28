@@ -372,7 +372,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             },
         ) => {
             let across = match drawing.figure {
-                Figure::Rectangle([one, other]) => {
+                Figure::Rectangle([one, other]) | Figure::Slot([one, other]) => {
                     let sides = [one.max(other), one.min(other)].map(|side| unit.figure(side));
                     format!("{} {}", sides.join(" × "), unit.symbol())
                 }

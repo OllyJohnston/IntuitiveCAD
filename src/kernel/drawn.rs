@@ -26,12 +26,17 @@ pub fn tool(drawing: &Drawing, from: &[&Shape]) -> Outcome<Shape> {
     let height = out.abs();
     // It goes by the looks of what it is cut out of.
     let color = Vec3::ONE;
+    let around = |[x, y]: [f64; 2]| {
+        let half = DVec3::new(x, y, 0.0) / 2.0;
+        [foot - half, foot + half + DVec3::Z * height]
+    };
     let own = match drawing.figure {
-        Figure::Rectangle([x, y]) => {
-            let size = DVec3::new(x, y, height);
-            Shape::cuboid(foot - size.with_z(0.0) / 2.0, size, color)?
+        Figure::Rectangle(size) => {
+            let [min, max] = around(size);
+            Shape::cuboid(min, max - min, color)?
         }
         Figure::Circle { radius } => Shape::cylinder(foot, DVec3::Z * height, radius, color)?,
+        Figure::Slot(size) => Shape::slot(around(size), color)?,
     };
     Ok(own.carried(turn, middle))
 }
@@ -287,6 +292,56 @@ mod tests {
                 do_all(&mut modeler, [KernelCommand::Undo]);
             }
             assert_taken(&modeler, whole, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_slot_cut_in_can_be_changed_repeated_and_removed_however_long_it_is() {
+        let whole = BOARD.element_product();
+        let area = |[one, other]: [f64; 2]| {
+            let wide = one.min(other);
+            (one - other).abs() * wide + PI * wide * wide / 4.0
+        };
+        for degrees in [0.0, 30.0] {
+            let mut modeler = boards(degrees);
+            let off = DVec3::new(-15.3, 4.1, 0.0);
+            let figure = Figure::Slot([40.0, 12.0]);
+            let drawing = on_top(&modeler, off, figure, Pull::By(-7.5));
+            do_all(&mut modeler, [cut(drawing, WHOLE)]);
+            assert_taken(&modeler, whole, area([40.0, 12.0]) * 7.5);
+            let look = |modeler: &mut Modeler| {
+                let own = modeler.holes_of(FIRST)[0].removed.cutter().own_box();
+                let deep = own.reach[0].midpoint(own.reach[1]).with_z(own.reach[0].z);
+                let bottom = own.frame.to_world(deep);
+                let hole = hole_at(modeler, bottom, drawing.ways[2]).expect("a hole");
+                assert!(hole.is_slot);
+                let body = modeler.body(FIRST).expect("there");
+                Digging::start(hole, &body.mesh, &body.contact)
+            };
+            // Shorter till it is a circle, then the other way across, and longer again.
+            for [x, y] in [[12.0, 12.0], [12.0, 30.0], [14.0, 14.0], [50.0, 14.0]] {
+                let mut digging = look(&mut modeler);
+                let numbers = [Axis::X, Axis::Y].map(Number::Size);
+                assert_eq!(digging.numbers()[2..4], numbers, "{degrees}");
+                assert_eq!(digging.numbers().len(), 5, "never how wide a circle is");
+                let near = digging.length(Number::Distance(Axis::X));
+                digging.set(numbers[0], x);
+                digging.set(numbers[1], y);
+                do_all(&mut modeler, [digging.command().expect("a change")]);
+                assert_taken(&modeler, whole, area([x, y]) * 7.5);
+                let after = look(&mut modeler);
+                assert!((after.length(Number::Distance(Axis::X)) - near).abs() < 1e-3);
+            }
+            let hole = look(&mut modeler).hole().clone();
+            let row = HoleEdit::Repeat(HoleRow {
+                more: 1,
+                by: drawing.ways[1] * -20.0,
+            });
+            let gone = HoleEdit::Remove(hole.sites.clone());
+            for (edit, count) in [(row, 2.0), (gone, 0.0)] {
+                do_all(&mut modeler, [digging::asked_of(&hole, edit)]);
+                assert_taken(&modeler, whole, count * area([50.0, 14.0]) * 7.5);
+            }
         }
     }
 

@@ -39,7 +39,7 @@ impl Drilling {
         let hole = Digging::start(hole, mesh, contact);
         let (frame, reach) = hole.around;
         let (middle, half) = if hole.is_slanted() {
-            let points = hole.shape_edges().flatten();
+            let points = hole.shape_edges().flat_map(|(_, ends)| ends);
             let bounds = bounds_of(points.map(|point| frame.to_own(point)));
             let [min, max] = bounds.unwrap_or_default();
             (min.midpoint(max), (max - min) / 2.0)

@@ -119,10 +119,13 @@ fn mesh_in(shape: &Shape, detail: Tessellation) -> Result<Mesh, Error> {
     let is_level = |[from, to]: &[DVec3; 2]| (from.z - to.z).abs() < STRAIGHT;
     mesh.undersides = undersides.filter(is_level).collect();
     mesh.borders = borders_of(shape);
-    if !shape.names.raised.is_empty()
+    let has_raised = !shape.names.raised.is_empty();
+    if (has_raised || shape.is_partly_round())
         && let Some(contact) = FloorContact::of(&mesh)
     {
-        mesh.standing_out = shape.standing_out(&OwnBox::of(&mesh, &contact));
+        let own = OwnBox::of(&mesh, &contact);
+        mesh.standing_out = shape.standing_out(&own);
+        mesh.round_ends = shape.round_ends(&own);
     }
     if let Some(blended) = &shape.blended {
         mesh.sharp = Some(sharp_of(blended)?);

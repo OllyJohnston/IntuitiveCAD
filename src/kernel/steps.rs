@@ -333,7 +333,7 @@ pub fn apply(made: Vec<(BodyId, Option<Rc<Body>>)>, bodies: &mut Bodies) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::f64::consts::PI;
     use std::slice;
 
@@ -346,12 +346,14 @@ mod tests {
     use crate::viewport::axes::{Axis, WorkPlane};
     use crate::viewport::blends::{self, Blend, Blending};
     use crate::viewport::box_edges::Edge;
+    use crate::viewport::camera::Camera;
     use crate::viewport::changes::{End, Size};
     use crate::viewport::cuts::Cut;
     use crate::viewport::drawing::{Drawing, Figure, Pull};
     use crate::viewport::finish::{Coat, Finish, Material};
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::joins;
+    use crate::viewport::measured;
     use crate::viewport::sizes::{Listed, Sizes};
     use crate::viewport::surroundings::Surroundings;
     use crate::viewport::timber::{Mitre, Mitres, TOO_SHORT, Timber};
@@ -376,7 +378,11 @@ mod tests {
     fn carried_out(commands: &[KernelCommand], mut bodies: Bodies) -> Rc<Body> {
         for command in commands {
             let made = work_out(command, &bodies, &Assemblies::default());
-            apply(made.unwrap_or_else(|_| panic!("{command:?}")), &mut bodies);
+            let made = made.unwrap_or_else(|trouble| match trouble {
+                Trouble::Failed(reason) => panic!("{reason} {command:?}"),
+                Trouble::Resting => panic!("nothing there for {command:?}"),
+            });
+            apply(made, &mut bodies);
         }
         bodies.remove(&BODY).expect("made")
     }
@@ -520,6 +526,182 @@ mod tests {
         let mut examples = vec![vec![block], joined, vec![ramp]];
         examples.extend(rods);
         examples
+    }
+
+    /// A piece with round ends that may have a hole in one of those, and one in the middle.
+    fn link(is_drilled: bool) -> Vec<KernelCommand> {
+        let size = DVec3::new(90.0, 60.0, 10.0);
+        let draw = |cutter, on, at: [f64; 3], figure, pull| {
+            let from = vec![CutSite {
+                body: on,
+                board: None,
+            }];
+            let ways = DVec3::AXES;
+            let drawing = Drawing {
+                ways,
+                middle: at.into(),
+                figure,
+                pull: Pull::By(pull),
+            };
+            KernelCommand::CutWith(CutOut {
+                cutter,
+                from,
+                clearance: None,
+                drawn: Some(drawing.into()),
+                is_separate: true,
+                reshaped: Vec::new(),
+                rows: Vec::new(),
+            })
+        };
+        let mut all = vec![
+            cuboid(TOOL, DVec3::new(-20.0, -30.0, 0.0), size),
+            draw(
+                BODY,
+                TOOL,
+                [25.0, 0.0, 10.0],
+                Figure::Slot([80.0, 30.0]),
+                12.0,
+            ),
+            KernelCommand::DeleteBody { body: TOOL },
+        ];
+        if is_drilled {
+            let round = Figure::Circle { radius: 4.0 };
+            for (cutter, x) in [(BodyId(5), 50.0), (BodyId(6), 27.0)] {
+                all.push(draw(cutter, BODY, [x, 0.0, 22.0], round, -15.0));
+            }
+        }
+        all
+    }
+
+    #[test]
+    fn a_piece_with_round_ends_keeps_them_round_at_every_size() {
+        for (turns, is_drilled) in [
+            (vec![], false),
+            (vec![turn(Axis::X, 90.0)], true),
+            (vec![turn(Axis::Z, 30.0), turn(Axis::Y, 20.0)], true),
+        ] {
+            let body = made_of(&link(is_drilled), &turns);
+            let sizes = Sizes::of(&body.mesh, &body.contact);
+            assert_eq!(sizes.sides.len(), 6, "{turns:?}");
+            let volume = |[x, y, z]: [f64; 3]| {
+                let holes = if is_drilled { 2.0 * PI * 16.0 } else { 0.0 };
+                ((x - y) * y + PI * y * y / 4.0 - holes) * z
+            };
+            for (axis, end, length, to) in [
+                (Axis::X, End::Max, 100.0, [100.0, 30.0, 12.0]),
+                (Axis::X, End::Min, 65.0, [65.0, 30.0, 12.0]),
+                (Axis::Y, End::Max, 44.0, [80.0, 44.0, 12.0]),
+                (Axis::Y, End::Min, 14.0, [80.0, 14.0, 12.0]),
+                (Axis::Z, End::Max, 25.0, [80.0, 30.0, 25.0]),
+            ] {
+                let what = format!("{axis:?} {end:?} {length} after {turns:?}");
+                let own = sizes.own;
+                let change = Change::Resize {
+                    size: Size::Along(axis, end),
+                    called: axis,
+                    length,
+                };
+                let other = after(&body, &[change]);
+                let round = other.mesh.round_ends.expect("round ends");
+                assert_eq!((round.along, round.across), (Axis::X, Axis::Y), "{what}");
+                let now = OwnBox::of(&other.mesh, &other.contact);
+                let expected = own.with_length(axis, end, length);
+                for ends in [[End::Min; 3], [End::Max; 3]] {
+                    let [is, wanted] = [now, expected].map(|own| own.corner(ends));
+                    assert!(is.abs_diff_eq(wanted, 1e-6), "{what}: {is} {wanted}");
+                }
+                let is = other.shape.solid.volume();
+                assert!((is - volume(to)).abs() < 1e-6 * is, "{what}: {is}");
+                let numbers = |body: &Body| {
+                    let faces: BTreeSet<_> = body.shape.names.faces.values().copied().collect();
+                    let edges: BTreeSet<_> = body.shape.names.edges.values().copied().collect();
+                    (faces, edges.len())
+                };
+                assert_eq!(numbers(&other), numbers(&body), "{what}");
+                // A hole in the middle of a round end stays there, and one between them halfway across.
+                let holes = other.mesh.rounds.iter().filter(|round| round.is_hole);
+                let mut depths: Vec<_> = holes
+                    .map(|hole| {
+                        let middle = hole.ends[0];
+                        let half = now.depth(middle, Axis::Y, End::Max) - to[1] / 2.0;
+                        assert!(half.abs() < 1e-6, "{what}: {half}");
+                        now.depth(middle, Axis::X, End::Max)
+                    })
+                    .collect();
+                depths.sort_by(f64::total_cmp);
+                if let Some(first) = depths.first() {
+                    assert!((first - to[1] / 2.0).abs() < 1e-6, "{what}: {depths:?}");
+                }
+                if let Some((mesh, contact)) = change.apply(&body.mesh, &body.contact) {
+                    assert!(axis != Axis::Y);
+                    assert_same_outline(&mesh, &other.mesh, &what);
+                    let shown = OwnBox::of(&mesh, &contact);
+                    for ends in [[End::Min; 3], [End::Max; 3]] {
+                        assert!(shown.corner(ends).abs_diff_eq(now.corner(ends), 1e-6));
+                    }
+                } else {
+                    assert_eq!(axis, Axis::Y, "only the kernel can tell");
+                }
+            }
+        }
+        let body = made(&link(true));
+        let refused = |axis, length| {
+            let own = body.shape.own_box();
+            let refused = body.shape.resize(&own, Size::Along(axis, End::Max), length);
+            refused.err().expect("too far")
+        };
+        let too_short = "It has to be longer than its width of 30 mm for its ends to stay round.";
+        assert_eq!(refused(Axis::X, 30.0), too_short);
+        let too_wide = "It has to be narrower than its length of 80 mm for its ends to stay round.";
+        assert_eq!(refused(Axis::Y, 80.0), too_wide);
+        assert_eq!(refused(Axis::X, 45.0), IN_THE_WAY, "of the other hole");
+    }
+
+    /// How long each of the lines to measure a body along is, to the nearest hundredth, without repeats.
+    fn measured_from(body: &Body, eye: [f64; 3]) -> Vec<f64> {
+        let camera = Camera::looking_at(body.shape.solid.center(), eye.into());
+        let edges = measured::edges(&body.mesh, &camera).into_iter();
+        let mut lengths: Vec<_> = edges
+            .map(|edge| (edge.length() * 100.0).round() / 100.0)
+            .collect();
+        lengths.sort_by(f64::total_cmp);
+        lengths.dedup();
+        lengths
+    }
+
+    #[test]
+    fn what_is_round_at_its_ends_is_measured_over_all_of_it() {
+        let eye = [200.0, -300.0, 150.0];
+        let link = made_of(&link(true), &[turn(Axis::Z, 30.0)]);
+        assert_eq!(measured_from(&link, eye), [12.0, 30.0, 80.0]);
+        // The same as a pocket in a board, but for how deep it is, and as part of one.
+        for (pull, expected) in [
+            (-5.0, vec![12.0, 30.0, 60.0, 80.0, 90.0]),
+            (7.0, vec![7.0, 12.0, 30.0, 60.0, 80.0, 90.0]),
+        ] {
+            let size = DVec3::new(90.0, 60.0, 12.0);
+            let from = vec![CutSite {
+                body: BODY,
+                board: None,
+            }];
+            let drawing = Drawing {
+                ways: DVec3::AXES,
+                middle: DVec3::new(45.0, 30.0, 12.0),
+                figure: Figure::Slot([80.0, 30.0]),
+                pull: Pull::By(pull),
+            };
+            let cut = KernelCommand::CutWith(CutOut {
+                cutter: TOOL,
+                from,
+                clearance: None,
+                drawn: Some(drawing.into()),
+                is_separate: false,
+                reshaped: Vec::new(),
+                rows: Vec::new(),
+            });
+            let board = made(&[cuboid(BODY, DVec3::ZERO, size), cut]);
+            assert_eq!(measured_from(&board, eye), expected, "{pull}");
+        }
     }
 
     fn coat(body: BodyId, material: Material, along: Axis) -> KernelCommand {

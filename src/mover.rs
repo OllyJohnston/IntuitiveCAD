@@ -9,7 +9,7 @@ use crate::shape_maker::SIZE_LIMITS;
 use crate::snap::Snap;
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
-use crate::viewport::changes::{Change, Size, slope, taken_up};
+use crate::viewport::changes::{Change, Kept, Size, slope};
 use crate::viewport::finish::Coat;
 use crate::viewport::frame::OwnBox;
 use crate::viewport::landmarks::{Kind, Landmark};
@@ -313,8 +313,7 @@ impl Carried {
                 snap.round(before + by.dot(outwards) * 2.0 / (1.0 + rise), unit)
             }
         };
-        let standing_out: f64 = side.size.standing_out(&self.own).iter().sum();
-        let least = standing_out + SIZE_LIMITS.0;
+        let least = side.size.kept(&self.own).taken() + SIZE_LIMITS.0;
         let least = side.least.max(least);
         length.clamp(least, self.most_for(side.size).max(least))
     }
@@ -327,6 +326,8 @@ impl Carried {
             }
             _ => f64::INFINITY,
         };
+        let below = size.kept(&self.own).below;
+        let most = below.map_or(most, |below| most.min(below - SIZE_LIMITS.0));
         most.min(SIZE_LIMITS.1)
     }
 }
@@ -353,7 +354,7 @@ fn objection(change: Change, sizes: &Sizes, unit: LengthUnit) -> Option<String> 
         // What they come to is put right as they are asked for.
         Change::Move(_) | Change::Rotate(_) | Change::Mitre(_) | Change::Coat(_) => true,
         Change::Resize { size, length, .. } => {
-            let objection = length_objection(length, size.standing_out(&sizes.own), unit);
+            let objection = length_objection(length, size.kept(&sizes.own), unit);
             let side = sizes.sides.iter().find(|side| side.size == size);
             if objection.is_none() && side.is_some_and(|side| length < side.least) {
                 return Some("Another part of the object is in the way.".into());
@@ -375,14 +376,13 @@ fn limits_in_words(unit: LengthUnit) -> String {
     format!("Sizes can be from {least} to {most}.")
 }
 
-/// Why nothing can be made this long with so much standing out at either end, unless it can.
-pub fn length_objection(length: f64, standing_out: [f64; 2], unit: LengthUnit) -> Option<String> {
+/// Why nothing can be made this long that has to keep to this, unless it can.
+pub fn length_objection(length: f64, kept: Kept, unit: LengthUnit) -> Option<String> {
     let (least, most) = SIZE_LIMITS;
     if !(least..=most).contains(&length) {
         return Some(limits_in_words(unit));
     }
-    let taken: f64 = standing_out.iter().sum();
-    (taken > 0.0 && length < taken + least).then(|| taken_up(standing_out, unit))
+    kept.objection(length, least, unit)
 }
 
 #[derive(Debug, Default)]

@@ -416,7 +416,7 @@ mod tests {
             let listed = |modeler: &Modeler| {
                 let part = modeler.past().merged[&RAIL].parts[0].clone();
                 let along = part.sizes[0].expect("a length");
-                let standing: f64 = along.standing_out.iter().sum();
+                let standing: f64 = along.kept.taken();
                 assert!((standing - 30.0).abs() < 1e-6, "{along:?}");
                 (part.id, along.length)
             };
@@ -598,6 +598,28 @@ mod tests {
         };
         do_all(&mut modeler, [off]);
         assert!(modeler.body(TOOL).is_none());
+        assert_volume(&modeler, VOLUME);
+    }
+
+    #[test]
+    fn a_separate_slot_keeps_its_round_ends_when_it_is_changed() {
+        let mut modeler = rail(30.0);
+        let slot = Figure::Slot([40.0, 10.0]);
+        let edit = draw(TOOL, on_end(&modeler, slot, 30.0), WHOLE, true);
+        do_all(&mut modeler, [edit]);
+        assert_eq!(modeler.past().names.of(TOOL), Some("slot 1"));
+        let size = |axis, length| KernelCommand::ResizeBody {
+            body: TOOL,
+            size: Size::Along(axis, End::Max),
+            called: Axis::X,
+            length,
+            keeps_raised: true,
+        };
+        do_all(&mut modeler, [size(Axis::X, 70.0), size(Axis::Y, 24.0)]);
+        assert_eq!(pieces(&modeler, TOOL), [[70.0, 24.0, 30.0]]);
+        let volume = modeler.body(TOOL).expect("there").shape.solid.volume();
+        let expected = (46.0 * 24.0 + PI * 144.0) * 30.0;
+        assert!((volume - expected).abs() < 1e-3, "{volume}");
         assert_volume(&modeler, VOLUME);
     }
 

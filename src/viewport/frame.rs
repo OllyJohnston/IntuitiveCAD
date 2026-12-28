@@ -7,6 +7,7 @@ use super::changes::{End, rounding};
 use super::floor_contact::FloorContact;
 use super::mesh::{Mesh, bounds_of};
 use super::round::Round;
+use super::slot::RoundEnds;
 use super::timber::Mitres;
 
 /// Parts of a direction this close to nothing or to one are exactly that, so that quarter turns
@@ -139,6 +140,8 @@ pub struct OwnBox {
     /// How far in from the lowest and the highest corner those shapes begin that stand out there. When
     /// the body changes length, they stay as they are.
     pub standing_out: [DVec3; 2],
+    /// Which ends of the body are round, which they stay when it gets another size.
+    pub round_ends: Option<RoundEnds>,
 }
 
 impl OwnBox {
@@ -151,6 +154,7 @@ impl OwnBox {
         Self {
             mitres: mitres.filter(|mitres| !mitres.is_square()),
             standing_out: mesh.standing_out,
+            round_ends: mesh.round_ends,
             ..own
         }
     }
@@ -173,6 +177,7 @@ impl OwnBox {
             reach,
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
+            round_ends: None,
         })
     }
 
@@ -183,6 +188,7 @@ impl OwnBox {
             reach: bounds,
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
+            round_ends: None,
         }
     }
 
@@ -197,6 +203,18 @@ impl OwnBox {
     /// How much of the body at one end is only what stands out there.
     pub fn standing_out_at(&self, axis: Axis, end: End) -> f64 {
         self.standing_out[end as usize][axis as usize]
+    }
+
+    /// How much of it at one end stays as it is when that moves, for what stands out or is round.
+    pub fn kept_at(&self, axis: Axis, end: End) -> f64 {
+        let round = self.round_ends.filter(|round| round.along == axis);
+        let round = round.map_or(0.0, |round| round.kept_at(end));
+        self.standing_out_at(axis, end).max(round)
+    }
+
+    /// How long it is along one of its own axes.
+    pub fn size(&self, axis: Axis) -> f64 {
+        (self.reach[1] - self.reach[0])[axis as usize]
     }
 
     /// The same at both ends. There has to be something of the body left between them, unless they are
@@ -356,6 +374,7 @@ mod tests {
         let own = OwnBox {
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
+            round_ends: None,
             frame: Frame::default().turned(turn(Axis::X, 30.0) * turn(Axis::Z, 200.0), DVec3::ONE),
             reach: [DVec3::new(-3.0, 0.0, 2.0), DVec3::new(8.0, 5.0, 4.0)],
         };

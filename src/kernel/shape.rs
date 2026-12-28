@@ -5,18 +5,19 @@ use std::ops::{Range, RangeInclusive};
 use std::{mem, slice};
 
 use cadrum::{Color, Edge, Error, Face, Solid, SurfaceKind};
-use glam::{DMat3, DQuat, DVec3, Vec3};
+use glam::{DMat3, DQuat, DVec2, DVec3, Vec3};
 
 use super::blending::Blends;
 use super::distance::smallest_gap;
 use super::protocol::{Boolean, Fit};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
-use crate::viewport::changes::{End, Size, rise, taken_up};
+use crate::viewport::changes::{End, Size, rise};
 use crate::viewport::finish::{Coat, Finish};
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::mirror::{is_reflected, reflection};
 use crate::viewport::rotation::Rotation;
+use crate::viewport::slot::Slot;
 use crate::viewport::stretch::Stretch;
 use crate::viewport::timber::{Reseat, TOO_SHORT, Timber};
 
@@ -65,6 +66,32 @@ impl Shape {
         check_length(height.length())?;
         check_length(radius)?;
         let solid = Solid::cylinder(radius, height).translate(base);
+        Ok(Self::painted(solid, color))
+    }
+
+    /// A flat piece with round ends that just fits inside a box. As wide as it is long, that is a
+    /// cylinder.
+    pub fn slot([min, max]: [DVec3; 2], color: Vec3) -> Outcome<Self> {
+        let size = max - min;
+        let slot = Slot::of(size.truncate());
+        let foot = min.midpoint(max).with_z(min.z);
+        let height = DVec3::Z * size.z;
+        if slot.is_circle() {
+            return Self::cylinder(foot, height, slot.radius(), color);
+        }
+        check_point(min)?;
+        size.to_array().into_iter().try_for_each(check_length)?;
+        let place = |at: DVec2| foot + at.extend(0.0);
+        let [one, two, three, four] = slot.corners().map(place);
+        let [back, front] = slot.tips().map(place);
+        let edges = [
+            Edge::line(one, two),
+            Edge::arc_3pts(two, back, three),
+            Edge::line(three, four),
+            Edge::arc_3pts(four, front, one),
+        ];
+        let edges = edges.into_iter().collect::<Result<Vec<_>, _>>();
+        let solid = swept(&edges.map_err(explain)?, height)?;
         Ok(Self::painted(solid, color))
     }
 
@@ -234,7 +261,12 @@ impl Shape {
 
     /// The body with some faces moved outwards, if it gains just as much as it should. It comes out
     /// differently when they run into another part of it on their way.
-    fn with_faces_offset(&self, faces: &[&Face], distance: f64, gain: f64) -> Option<Solid> {
+    pub(super) fn with_faces_offset(
+        &self,
+        faces: &[&Face],
+        distance: f64,
+        gain: f64,
+    ) -> Option<Solid> {
         let moved = self.solid.offset(distance, faces.iter().copied()).ok()?;
         let gained = moved.volume() - self.solid.volume();
         let largest = moved.volume().max(self.solid.volume());
@@ -280,16 +312,18 @@ impl Shape {
     /// Gives a body that just fits inside a box of its own one new size.
     pub fn resize(&self, own: &OwnBox, size: Size, length: f64) -> Outcome<Self> {
         check_length(length)?;
-        let standing_out = size.standing_out(own);
-        let taken: f64 = standing_out.iter().sum();
-        if taken > 0.0 && check_length(length - taken).is_err() {
-            return Err(taken_up(standing_out, LengthUnit::Millimetre));
+        let kept = size.kept(own);
+        if let Some(reason) = kept.objection(length, *LENGTHS.start(), LengthUnit::Millimetre) {
+            return Err(reason);
         }
         self.on_sharp(|sharp| match size {
             Size::Along(axis, end) if own.mitres.is_some() => {
                 sharp.reseated(own, &own.with_length(axis, end, length))
             }
-            Size::Along(axis, end) if own.standing_out_at(axis, end) > 0.0 => {
+            Size::Along(axis, end) if kept.below.is_some() => {
+                sharp.with_round_ends_wider(own, (axis, end), length)
+            }
+            Size::Along(axis, end) if own.kept_at(axis, end) > 0.0 => {
                 sharp.with_end_moved(own, axis, end, length)
             }
             Size::Along(axis, end) => sharp.with_side_moved(own, axis, end, length),
@@ -985,6 +1019,25 @@ mod tests {
         assert_volume(&shape, PI * 225.0 * 40.0);
         let reach = DVec3::new(15.0, 15.0, 0.0);
         assert_reach(&shape, base - reach, base + reach + DVec3::Z * 40.0);
+    }
+
+    #[test]
+    fn a_slot_has_round_ends_and_is_a_cylinder_once_it_is_no_longer_than_wide() {
+        let from = DVec3::new(10.0, -20.0, 5.0);
+        for (size, faces, area) in [
+            ([120.0, 20.0], 6, 100.0 * 20.0 + PI * 100.0),
+            ([20.0, 50.0], 6, 30.0 * 20.0 + PI * 100.0),
+            ([20.0, 20.0], 3, PI * 100.0),
+            ([20.0, 20.009], 3, PI * 100.0),
+        ] {
+            let reach = [from, from + DVec3::new(size[0], size[1], 8.0)];
+            let shape = Shape::slot(reach, GREY).expect("a good slot");
+            assert_volume(&shape, area * 8.0);
+            assert_eq!(shape.solid.iter_face().count(), faces, "{size:?}");
+            if size[1] != 20.009 {
+                assert_reach(&shape, reach[0], reach[1]);
+            }
+        }
     }
 
     #[test]

@@ -82,7 +82,7 @@ use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, WorkPlane};
 use crate::viewport::blends::{self, Blend, BlendRef, Border, EdgeRef, SharpEdge};
 use crate::viewport::camera::{Camera, millimetres_per_pixel_at_unit_depth};
-use crate::viewport::changes::{Change, End, Size};
+use crate::viewport::changes::{Change, End, Kept, Size};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::focus::body_in_focus;
@@ -1393,8 +1393,9 @@ impl Session {
         }
         let (body, change) = self.mover.unsettled()?;
         let mesh = self.bodies.as_made(self.bodies.index_of(body)?);
-        let takes_kernel = mesh.sharp.is_some() && change.is_uneven();
-        takes_kernel.then_some(Trial::Change(body, change))
+        change
+            .takes_kernel(mesh)
+            .then_some(Trial::Change(body, change))
     }
 
     /// Shows what the kernel has worked out that an edit would come to, or says why it is not possible.
@@ -3011,8 +3012,8 @@ impl Session {
         let objection = match change {
             Change::Resize { size, length, .. } => {
                 let listed = self.listed(whole, part, size);
-                let standing_out = listed.map_or([0.0; 2], |listed| listed.standing_out);
-                length_objection(length, standing_out, self.setup.sheet.unit)
+                let kept = listed.map_or(Kept::default(), |listed| listed.kept);
+                length_objection(length, kept, self.setup.sheet.unit)
             }
             _ => None,
         };
@@ -3834,6 +3835,7 @@ fn dug_out(
         body: hole_in(hole, names),
         also,
         is_round: digging.is_round(),
+        slot: digging.slot(),
         is_through: digging.is_through(),
         is_slanted: digging.is_slanted(),
         values: values.collect(),
@@ -3871,6 +3873,7 @@ fn drawn_in(
         is_merged,
         manner: drawn.manner(),
         has_shape: drawn.has_shape(),
+        slot: drawn.slot(),
         centred: drawn.centred(),
         behind: drawn.behind(),
         is_wood: drawn.made_of.is_some_and(wood),
