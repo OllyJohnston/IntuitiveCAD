@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use glam::DVec3;
+use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
 use super::axes::Axis;
@@ -11,6 +11,7 @@ use super::finish::Coat;
 use super::floor_contact::FloorContact;
 use super::frame::OwnBox;
 use super::mesh::Mesh;
+use super::polygon::Polygon;
 use super::rotation::Rotation;
 use super::round::Round;
 use super::sizes::position_of;
@@ -54,6 +55,9 @@ pub enum Size {
     /// How wide a body is that is round about an axis. It stays centred, but one that does not stand
     /// upright keeps its lowest point where it is.
     Diameter(Axis),
+    /// How far a body with equal sides about its own Z reaches along one of the axes across that. All of
+    /// them move alike, in the same way as those of a round body.
+    Across(Axis),
 }
 
 impl Size {
@@ -71,7 +75,7 @@ impl Size {
     pub fn standing_out(self, own: &OwnBox) -> [f64; 2] {
         match self {
             Self::Along(axis, _) => own.standing_out_along(axis),
-            Self::Stretched(..) | Self::Diameter(_) => [0.0; 2],
+            Self::Stretched(..) | Self::Diameter(_) | Self::Across(_) => [0.0; 2],
         }
     }
 
@@ -97,11 +101,52 @@ impl Size {
     pub fn within(self, own: &OwnBox) -> f64 {
         let [min, max] = own.reach;
         let axis = match self {
-            Self::Along(axis, _) | Self::Stretched(axis, _) => axis,
+            Self::Along(axis, _) | Self::Stretched(axis, _) | Self::Across(axis) => axis,
             Self::Diameter(Axis::X) => Axis::Y,
             Self::Diameter(Axis::Y | Axis::Z) => Axis::X,
         };
         (max - min)[axis as usize]
+    }
+
+    /// What becomes of that box for the size to be another length.
+    pub fn fitted(self, own: &OwnBox, length: f64) -> OwnBox {
+        match self {
+            Self::Along(axis, end) | Self::Stretched(axis, end) => {
+                own.with_length(axis, end, length)
+            }
+            Self::Diameter(axis) => {
+                let grown = (length - self.within(own)) / 2.0;
+                let across = (DVec3::ONE - axis.direction()) * grown;
+                OwnBox {
+                    frame: own.frame.moved(rise(own.frame.direction(axis), grown)),
+                    reach: [own.reach[0] - across, own.reach[1] + across],
+                    ..*own
+                }
+            }
+            Self::Across(_) => own.polygon.map_or(*own, |polygon| {
+                let factor = length / self.within(own);
+                let across = polygon.across * factor;
+                own.with_polygon(polygon, Polygon { across, ..polygon })
+            }),
+        }
+    }
+
+    /// How far a body with equal sides reaches further one of the ways across it for each millimetre that
+    /// this size grows.
+    pub fn goes_out(self, own: &OwnBox, outwards: DVec3) -> f64 {
+        let [x, y, _] = own.frame.directions();
+        let way = DVec2::new(x.dot(outwards), y.dot(outwards));
+        let reach = own
+            .polygon
+            .map_or(0.0, |polygon| polygon.upright().reach_along(way));
+        let length = self.within(own);
+        (reach + self.lift(own, 2.0 * length).dot(outwards)) / length
+    }
+
+    /// How far up the middle of the body goes for that.
+    pub fn lift(self, own: &OwnBox, length: f64) -> DVec3 {
+        let [before, after] = [*own, self.fitted(own, length)];
+        after.frame.to_world(DVec3::ZERO) - before.frame.to_world(DVec3::ZERO)
     }
 }
 
@@ -187,22 +232,13 @@ impl Change {
                 frame: frame.scaled(position, factor),
                 reach: reach.map(|corner| corner * factor),
                 standing_out: own.standing_out.map(|depth| depth * factor),
+                polygon: own.polygon.map(|polygon| Polygon {
+                    across: polygon.across * factor,
+                    ..polygon
+                }),
                 ..own
             },
-            Self::Resize { size, length, .. } => match size {
-                Size::Along(axis, end) | Size::Stretched(axis, end) => {
-                    own.with_length(axis, end, length)
-                }
-                Size::Diameter(axis) => {
-                    let grown = (length - size.within(&own)) / 2.0;
-                    let across = (DVec3::ONE - axis.direction()) * grown;
-                    OwnBox {
-                        frame: frame.moved(rise(frame.direction(axis), grown)),
-                        reach: [reach[0] - across, reach[1] + across],
-                        ..own
-                    }
-                }
-            },
+            Self::Resize { size, length, .. } => size.fitted(&own, length),
         }
     }
 
@@ -281,12 +317,11 @@ impl Change {
                 }
             }
             Self::Resize {
-                size: size @ Size::Diameter(axis),
+                size: size @ (Size::Diameter(_) | Size::Across(_)),
                 length,
                 ..
             } => {
-                let grown = (length - size.within(&own)) / 2.0;
-                let up = rise(own.frame.direction(axis), grown);
+                let up = size.lift(&own, length);
                 changed.carry_finishes(|finish| finish.moved(up));
             }
             _ => {}
@@ -354,6 +389,18 @@ impl Change {
                             DVec3::ZERO
                         };
                         point + outwards * grown + rise(along, grown)
+                    }
+                    Size::Across(_) => {
+                        let after = size.fitted(own, length);
+                        let (Some(before), Some(sized)) = (own.polygon, after.polygon) else {
+                            return point;
+                        };
+                        let [x, y, _] = own.frame.directions();
+                        let off = own.frame.to_own(point).truncate() - own.middle_of(before);
+                        let by = before
+                            .upright()
+                            .goes_out(off, sized.to_flat(), own.rounding());
+                        point + x * by.x + y * by.y + size.lift(own, length)
                     }
                 }
             }

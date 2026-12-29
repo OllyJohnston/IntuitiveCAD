@@ -3,6 +3,7 @@
 use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
 
+use super::polygon::Polygon;
 use super::slot::Slot;
 
 /// A shape on a flat side. Renaming anything in here would keep files that have it from being read.
@@ -26,6 +27,7 @@ pub enum Figure {
     },
     /// The same as a rectangle, but round at both ends of its longer way.
     Slot([f64; 2]),
+    Polygon(Polygon),
 }
 
 impl Figure {
@@ -34,6 +36,7 @@ impl Figure {
             Self::Rectangle(_) => "rectangle",
             Self::Circle { .. } => "circle",
             Self::Slot(_) => "slot",
+            Self::Polygon(_) => "polygon",
         }
     }
 
@@ -43,15 +46,18 @@ impl Figure {
             Self::Rectangle([one, other]) => one.hypot(other) / 2.0,
             Self::Circle { radius } => radius,
             Self::Slot([one, other]) => one.max(other) / 2.0,
+            Self::Polygon(polygon) => polygon.to_point(),
         }
     }
 
-    /// How far it goes from its middle along a way that is seen from its side like this.
+    /// How far it goes from its middle along a way that is seen from its side like this. That can be
+    /// further than the opposite way.
     pub fn reach_along(self, way: DVec2) -> f64 {
         match self {
             Self::Rectangle(size) => way.abs().dot(size.into()) / 2.0,
             Self::Circle { radius } => way.length() * radius,
             Self::Slot(size) => Slot::of(size.into()).reach_along(way),
+            Self::Polygon(polygon) => polygon.upright().reach_along(way),
         }
     }
 }

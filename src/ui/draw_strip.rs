@@ -6,6 +6,7 @@ use egui::{Button, Color32, Id, Rect, Response, RichText, Ui};
 use super::join_marks::{green, yellow};
 use super::length_box;
 use super::move_strip::{takes_typing, type_in_next};
+use super::polygon_parts::{self, size_named};
 use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use super::to_color;
 use crate::digging::Number;
@@ -15,6 +16,9 @@ use crate::sketching::{Behind, Growth, Kind, Manner, Sketching};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::slot::Slot;
+
+/// How wide the window has to be for everything about the longest sizes to go on one line.
+const WIDE: f32 = 960.0;
 
 fn strip_id() -> Id {
     Id::unique("draw strip")
@@ -127,19 +131,28 @@ pub fn show(
         let is_size = |value: &&Value| !matches!(value.number, Number::Distance(_));
         let sizes = shown.values.iter().filter(is_size).count();
         let (sizes, distances) = shown.values.split_at(sizes);
+        let is_wide = ui.ctx().content_rect().width() > WIDE;
         ui.vertical(|ui| {
             ui.horizontal(|ui| form.tell(ui));
             ui.horizontal(|ui| {
                 form.manner(ui);
                 ui.add_space(PART_GAP);
                 form.group(ui, sizes);
-                ui.add_space(PART_GAP);
-                let look = ui.button("Look straight at it");
-                let look = look.on_hover_text("Turn the view square to this face.");
-                form.entered.looks_straight = look.clicked();
+                if is_wide {
+                    ui.add_space(PART_GAP);
+                    form.look(ui);
+                }
             });
-            if let Some(slot) = shown.slot {
-                ui.label(RichText::new(ends_of(slot, unit)).weak());
+            if shown.slot.is_some() || !is_wide {
+                ui.horizontal(|ui| {
+                    if !is_wide {
+                        form.look(ui);
+                        ui.add_space(PART_GAP);
+                    }
+                    if let Some(slot) = shown.slot {
+                        ui.label(RichText::new(ends_of(slot, unit)).weak());
+                    }
+                });
             }
             ui.horizontal(|ui| {
                 form.group(ui, distances);
@@ -168,6 +181,12 @@ struct Form<'a> {
 }
 
 impl Form<'_> {
+    fn look(&mut self, ui: &mut Ui) {
+        let look = ui.button("Look straight at it");
+        let look = look.on_hover_text("Turn the view square to this face.");
+        self.entered.looks_straight = look.clicked();
+    }
+
     fn tell(&mut self, ui: &mut Ui) {
         let shown = self.shown;
         ui.strong(match shown.height {
@@ -237,6 +256,11 @@ impl Form<'_> {
                     "Slot",
                     "Round at both ends of its longer side, as a router bit leaves it.",
                 ),
+                (
+                    Kind::Polygon,
+                    "Polygon",
+                    "With equal sides, such as for the head of a bolt.",
+                ),
             ] {
                 let button = Button::selectable(manner.kind == kind, name);
                 if ui.add(button).on_hover_text(hint).clicked() {
@@ -245,27 +269,49 @@ impl Form<'_> {
             }
             ui.add_space(PART_GAP);
         }
-        let is_circle = manner.kind == Kind::Circle;
-        for (from_middle, name) in [(false, "From corner"), (true, "From middle")] {
-            let is_on = is_circle || manner.from_middle == from_middle;
-            let is_on = is_on && (!is_circle || from_middle);
-            let button = ui.add_enabled(!is_circle, Button::selectable(is_on, name));
-            let button = button.on_hover_text("Hold Ctrl while dragging for the other one.");
-            let button = button.on_disabled_hover_text("A circle always starts from its middle.");
-            if button.clicked() {
-                chosen.from_middle = from_middle;
+        if manner.kind == Kind::Polygon {
+            let (response, changed) = polygon_parts::show(ui, manner.polygon(0.0));
+            if let Some(polygon) = changed {
+                chosen.sides = polygon.sides;
+                chosen.has_point_down = polygon.has_point_down;
             }
+            self.numbers.push(&response);
+            self.boxes.push(response);
+        } else {
+            chosen.from_middle = self.start(ui);
         }
         self.entered.manner = (chosen != manner).then_some(chosen);
     }
 
-    /// Numbers of one kind, with what they are in front of them.
+    /// Where a shape starts that is dragged, and whether that is to be its middle.
+    fn start(&self, ui: &mut Ui) -> bool {
+        let manner = self.shown.manner;
+        let is_circle = manner.is_round_about();
+        let mut chosen = manner.from_middle;
+        for (from_middle, name) in [(false, "From corner"), (true, "From middle")] {
+            let is_on = manner.is_from_middle() == from_middle;
+            let button = ui.add_enabled(!is_circle, Button::selectable(is_on, name));
+            let button = button.on_hover_text("Hold Ctrl while dragging for the other one.");
+            let button = button.on_disabled_hover_text("A circle always starts from its middle.");
+            if button.clicked() {
+                chosen = from_middle;
+            }
+        }
+        chosen
+    }
+
+    /// Numbers with what they are in front of each kind.
     fn group(&mut self, ui: &mut Ui, values: &[Value]) {
-        let Some(first) = values.first() else {
-            return;
-        };
-        ui.label(self.title_of(first.number));
+        let mut group = None;
         for value in values {
+            let title = self.title_of(value.number);
+            if group != Some(title) {
+                if group.is_some() {
+                    ui.add_space(PART_GAP);
+                }
+                ui.label(title);
+                group = Some(title);
+            }
             let axis = match value.number {
                 Number::Distance(axis) | Number::Size(axis) => Some(axis),
                 _ => None,
@@ -392,8 +438,7 @@ impl Form<'_> {
     }
 
     fn is_from_middle(&self) -> bool {
-        let manner = self.shown.manner;
-        manner.from_middle || manner.kind == Kind::Circle
+        self.shown.manner.is_from_middle()
     }
 
     fn title_of(&self, number: Number) -> &'static str {
@@ -401,6 +446,7 @@ impl Form<'_> {
             Number::Distance(_) if self.is_from_middle() => "Edge to middle",
             Number::Distance(_) => "Edge to side",
             Number::Diameter => "Ø",
+            Number::Across | Number::Side => size_named(number, self.shown.manner.polygon(0.0))[0],
             _ => "Size",
         }
     }
@@ -416,6 +462,7 @@ impl Form<'_> {
                  past the edge."
             }
             Number::Diameter => "How wide the circle is. Its middle stays where it is.",
+            Number::Across | Number::Side => size_named(number, self.shown.manner.polygon(0.0))[1],
             _ if self.is_from_middle() => "How large the shape is. Its middle stays where it is.",
             _ => "How large the shape is. The side nearest the edge stays where it is.",
         }
@@ -436,8 +483,13 @@ fn told(shown: &Shown, unit: LengthUnit) -> Told {
                 kind: Kind::Circle, ..
             } => "Drag on the face, from the middle of the circle outwards",
             Manner {
+                kind: Kind::Polygon,
+                ..
+            } => "Drag on the face, from the middle of the polygon outwards",
+            Manner {
                 kind: Kind::Slot,
                 from_middle: true,
+                ..
             } => "Drag on the face, from the middle of the slot outwards",
             Manner {
                 from_middle: true, ..
@@ -556,8 +608,12 @@ mod tests {
 
     impl Rig {
         fn new(shown: Shown) -> Self {
+            Self::with_window(shown, SMALLEST_WINDOW)
+        }
+
+        fn with_window(shown: Shown, size: egui::Vec2) -> Self {
             let mut rig = Self {
-                screen: Screen::new(SMALLEST_WINDOW),
+                screen: Screen::new(size),
                 shown,
                 enter: true,
                 space: Rect::ZERO,
@@ -642,6 +698,7 @@ mod tests {
             manner: Manner {
                 kind: Kind::Slot,
                 from_middle: true,
+                ..Manner::default()
             },
             ..shown
         };
@@ -673,6 +730,87 @@ mod tests {
             rig.entered.iter().filter(|entered| entered.is_done).count(),
             1
         );
+    }
+
+    #[test]
+    fn a_polygon_has_sides_to_count_and_can_be_turned() {
+        let value = |number, length| Value {
+            number,
+            length,
+            limits: (0.001, 5000.0),
+        };
+        let [.., x, y] = shown().values[..] else {
+            panic!("no distances");
+        };
+        let polygon = Shown {
+            manner: Manner {
+                kind: Kind::Polygon,
+                sides: 12,
+                ..Manner::default()
+            },
+            values: vec![
+                value(Number::Across, 1234.56),
+                value(Number::Side, 1234.56),
+                x,
+                y,
+            ],
+            ..shown()
+        };
+        let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
+        let long = Shown {
+            is_out: true,
+            growth: Some(Growth::Sizes([1234.56; 3])),
+            also: None,
+            behind: Behind::Untouched,
+            ..polygon.clone()
+        };
+        let changed = Shown {
+            height: Some(Height {
+                above_floor: 1234.56,
+                can_change: true,
+            }),
+            ..long.clone()
+        };
+        for shown in [&long, &changed, &polygon] {
+            let space = Rig::new(shown.clone()).space;
+            assert!(window.contains_rect(space), "{space}");
+            // All on fewer lines as soon as the window is that wide.
+            let wide = egui::vec2(WIDE + 1.0, SMALLEST_WINDOW.y);
+            let lower = Rig::with_window(shown.clone(), wide).space;
+            let window = Rect::from_min_size(pos2(0.0, 0.0), wide);
+            assert!(window.contains_rect(lower), "{lower}");
+            assert!(lower.height() < space.height());
+        }
+        let mut rig = Rig::new(polygon);
+        assert!(window.contains_rect(rig.space), "{}", rig.space);
+        for words in ["Sides", "Flat to flat", "Side", "Edge to middle"] {
+            assert!(rig.screen.shows(words), "{words}");
+        }
+        assert!(!rig.screen.shows("From middle"));
+        rig.click("+");
+        assert_eq!(rig.shown.manner.sides, 12, "that is the most");
+        rig.click("−");
+        assert_eq!(rig.shown.manner.sides, 11);
+        assert!(rig.screen.shows("Flat to point"));
+        rig.click("Turn");
+        assert!(rig.shown.manner.has_point_down);
+        rig.click("Circle");
+        assert_eq!(rig.shown.manner.kind, Kind::Circle);
+        assert!(!rig.screen.shows("Sides"));
+
+        let nothing = Shown {
+            has_shape: false,
+            manner: Manner {
+                kind: Kind::Polygon,
+                ..Manner::default()
+            },
+            ..shown()
+        };
+        let mut rig = Rig::new(nothing);
+        let start = "Drag on the face, from the middle of the polygon outwards";
+        assert!(rig.screen.shows(start));
+        rig.click("−");
+        assert_eq!(rig.shown.manner.sides, 5, "that can come first");
     }
 
     #[test]

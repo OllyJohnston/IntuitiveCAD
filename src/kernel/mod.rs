@@ -7,6 +7,7 @@ mod blending;
 mod cutting;
 mod distance;
 mod drawn;
+mod even_sides;
 mod holes;
 pub mod modeler;
 mod parts;

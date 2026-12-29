@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 21;
+const VERSION: u32 = 22;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -194,6 +194,7 @@ mod tests {
     use crate::viewport::drawing::{Drawing, Figure, Pull};
     use crate::viewport::finish::{Coat, Material};
     use crate::viewport::mirror::Mirror;
+    use crate::viewport::polygon::Polygon;
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
     use crate::viewport::wedge::Slope;
@@ -295,6 +296,36 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let polygon = |sides, has_point_down| Polygon {
+            sides,
+            across: 0.1 + 0.2,
+            has_point_down,
+        };
+        let shapes = [
+            (Figure::Polygon(polygon(6, false)), Pull::Through, false),
+            (Figure::Polygon(polygon(3, true)), Pull::By(1.0 / 3.0), true),
+        ];
+        let drawn = drawn_edits(BodyId(15), &shapes);
+        let reshape = HoleEdit::Reshape(Reshape {
+            polygon: Some(polygon(5, true)),
+            ..Reshape::default()
+        });
+        let change = HoleChange::new(StepId(0), BODY, reshape);
+        let resize = KernelCommand::ResizeBody {
+            body: BODY,
+            size: Size::Across(Axis::Y),
+            called: Axis::X,
+            length: 0.1 + 0.2,
+            keeps_raised: true,
+        };
+        let since = drawn
+            .into_iter()
+            .chain([KernelCommand::ChangeHole(change), resize]);
+        twenty_first_edits().into_iter().chain(since).collect()
+    }
+
+    /// Those of the twenty-first version, in which nothing had equal sides on purpose.
+    fn twenty_first_edits() -> Vec<KernelCommand> {
         let slot = [(Figure::Slot([0.1 + 0.2, 40.0]), Pull::By(-1.0 / 3.0), false)];
         let slot = drawn_edits(BodyId(14), &slot);
         twentieth_edits().into_iter().chain(slot).collect()
@@ -424,6 +455,7 @@ mod tests {
                 by: DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7),
                 sizes,
                 clearance: Some(0.1 + 0.2),
+                ..Reshape::default()
             }),
             HoleEdit::Reshape(Reshape::default()),
             HoleEdit::Remove(vec![site]),
@@ -699,7 +731,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 21] = [
+        let versions: [(&[u8], _); 22] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -744,7 +776,11 @@ mod tests {
                 include_bytes!("testdata/version_20.icad"),
                 twentieth_edits(),
             ),
-            (include_bytes!("testdata/version_21.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_21.icad"),
+                twenty_first_edits(),
+            ),
+            (include_bytes!("testdata/version_22.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

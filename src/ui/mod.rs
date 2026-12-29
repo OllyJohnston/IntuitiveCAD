@@ -34,6 +34,7 @@ pub mod object_list;
 mod open_list;
 pub mod painter;
 pub mod point_dots;
+mod polygon_parts;
 pub mod repeat_strip;
 pub mod shape_strip;
 pub mod size_handles;

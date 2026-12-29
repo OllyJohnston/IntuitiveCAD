@@ -10,7 +10,7 @@ use super::turn_rings::Seen;
 use super::{BACKDROP, to_point};
 use crate::units;
 use crate::viewport::camera::{Camera, millimetres_per_pixel_at_unit_depth};
-use crate::viewport::corners::Corner;
+use crate::viewport::corners::{Corner, all_round};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::is_seen;
 
@@ -98,23 +98,25 @@ pub fn angle_marks(
         bodies,
         scale,
     };
-    let mark = |corner: &Corner, kind: Kind| AngleMark {
-        text: units::corner_angle(corner.degrees()),
-        arcs: RADII
-            .into_iter()
-            .filter_map(|radius| view.arc(corner, kind, radius))
+    let mark = |corners: &[Corner], kind: Kind| AngleMark {
+        text: units::corner_angle(corners[0].degrees()),
+        arcs: corners
+            .iter()
+            .flat_map(|corner| RADII.into_iter().map(move |radius| (corner, radius)))
+            .filter_map(|(corner, radius)| view.arc(corner, kind, radius))
             .collect(),
     };
-    let outside = corners.iter().map(|corner| {
-        if corner.is_inward {
-            return mark(corner, Kind::Inward);
+    // One of those that are the same all round says it for all, wherever there is room for that.
+    let corners = all_round(corners);
+    let outside = corners.iter().map(|corners| {
+        if corners[0].is_inward {
+            return mark(corners, Kind::Inward);
         }
-        let [mut best, other] = corner.outside().map(|corner| mark(&corner, Kind::Outside));
-        best.arcs.extend(other.arcs);
-        best
+        let outside: Vec<_> = corners.iter().flat_map(Corner::outside).collect();
+        mark(&outside, Kind::Outside)
     });
-    let inside = corners.iter().filter(|corner| !corner.is_inward);
-    let inside = inside.map(|corner| mark(corner, Kind::Inside));
+    let inside = corners.iter().filter(|corners| !corners[0].is_inward);
+    let inside = inside.map(|corners| mark(corners, Kind::Inside));
     [outside.collect(), inside.collect()]
 }
 
@@ -308,6 +310,7 @@ mod tests {
     use super::*;
     use crate::viewport::box_edges::Edge;
     use crate::viewport::floor_contact::FloorContact;
+    use crate::viewport::polygon::Polygon;
     use crate::viewport::sizes::Sizes;
     use crate::viewport::test_scene;
 
@@ -374,6 +377,40 @@ mod tests {
         let wall = test_scene::block([[-60.0, 0.0, 0.0], [5.0, 100.0, 60.0]]);
         let hidden = [ramp.clone(), wall];
         assert!(arc_from(DVec3::X, &hidden).is_none(), "behind a wall");
+    }
+
+    #[test]
+    fn a_shape_with_equal_sides_has_its_angle_only_once() {
+        let polygon = |sides: u32, longest: f64| {
+            let polygon = Polygon {
+                sides,
+                across: 40.0,
+                has_point_down: false,
+            };
+            let corners: Vec<_> = polygon.upright().corners().collect();
+            // Stretched, it still has the same angle at four corners, but no longer all round.
+            let place = |at: DVec2| DVec3::new(0.0, at.x * longest, at.y);
+            let ends = corners.iter().zip(corners.iter().cycle().skip(1));
+            let mut body = Mesh::default();
+            let edges = ends.map(|(from, to)| {
+                let ends = [place(*from), place(*to)];
+                let along = ends[1] - ends[0];
+                Edge {
+                    ends,
+                    faces: [DVec3::X, along.cross(DVec3::X).normalize()],
+                }
+            });
+            body.edges = edges.collect();
+            marks(body, DVec3::ZERO)
+        };
+        for (sides, angle) in [(3, "60°"), (6, "120°"), (12, "150°")] {
+            let [outside, inside] = polygon(sides, 1.0);
+            assert_eq!((outside.len(), inside.len()), (1, 1), "{sides}");
+            assert_eq!(inside[0].text, angle);
+            // It goes at any of them, wherever there is room.
+            assert!(inside[0].arcs.len() >= sides as usize, "{sides}");
+        }
+        assert_eq!(polygon(6, 1.5)[1].len(), 6);
     }
 
     #[test]

@@ -1,0 +1,1122 @@
+{
+ "format": "IntuitiveCAD project",
+ "version": 22,
+ "sheet": {
+  "size": [
+   2000.0,
+   2000.0
+  ],
+  "unit": "Millimetre",
+  "grid": "FollowsZoom",
+  "keep_proportions": false
+ },
+ "cuts": {
+  "blade": 3.0,
+  "sheets": []
+ },
+ "history": {
+  "steps": [
+   {
+    "id": 0,
+    "command": {
+     "CreateBox": {
+      "body": 0,
+      "min": [
+       -200.0,
+       -130.0,
+       0.0
+      ],
+      "size": [
+       400.0,
+       260.0,
+       25.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 1,
+    "command": {
+     "SetMaterial": {
+      "body": 0,
+      "coat": {
+       "material": "Beech",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 2,
+    "command": {
+     "RenameBody": {
+      "body": 0,
+      "name": "Jig base"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 3,
+    "command": {
+     "CreateBox": {
+      "body": 1,
+      "min": [
+       -200.0,
+       60.0,
+       25.0
+      ],
+      "size": [
+       400.0,
+       40.0,
+       45.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 4,
+    "command": {
+     "SetMaterial": {
+      "body": 1,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 5,
+    "command": {
+     "RenameBody": {
+      "body": 1,
+      "name": "Fence"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 6,
+    "command": {
+     "CutWith": {
+      "cutter": 2,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         -1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         -1.0
+        ]
+       ],
+       "middle": [
+        -150.0,
+        80.0,
+        0.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 13.2,
+         "has_point_down": false
+        }
+       },
+       "pull": {
+        "By": -7.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 7,
+    "command": {
+     "CutWith": {
+      "cutter": 3,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        -150.0,
+        80.0,
+        25.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.5
+        }
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 8,
+    "command": {
+     "CutWith": {
+      "cutter": 4,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        -150.0,
+        80.0,
+        70.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.5
+        }
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 9,
+    "command": {
+     "CutWith": {
+      "cutter": 5,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        -150.0,
+        80.0,
+        70.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 36.0,
+         "has_point_down": false
+        }
+       },
+       "pull": {
+        "By": 22.0
+       }
+      },
+      "is_separate": true
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 10,
+    "command": {
+     "RenameBody": {
+      "body": 5,
+      "name": "Knob left"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 11,
+    "command": {
+     "CutWith": {
+      "cutter": 6,
+      "from": [
+       {
+        "body": 5,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        -150.0,
+        80.0,
+        92.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.5
+        }
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 12,
+    "command": {
+     "CutWith": {
+      "cutter": 7,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         -1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         -1.0
+        ]
+       ],
+       "middle": [
+        150.0,
+        80.0,
+        0.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 13.2,
+         "has_point_down": false
+        }
+       },
+       "pull": {
+        "By": -7.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 13,
+    "command": {
+     "CutWith": {
+      "cutter": 8,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        150.0,
+        80.0,
+        25.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.5
+        }
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 14,
+    "command": {
+     "CutWith": {
+      "cutter": 9,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        150.0,
+        80.0,
+        70.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.5
+        }
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 15,
+    "command": {
+     "CutWith": {
+      "cutter": 10,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        150.0,
+        80.0,
+        70.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 36.0,
+         "has_point_down": false
+        }
+       },
+       "pull": {
+        "By": 22.0
+       }
+      },
+      "is_separate": true
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 16,
+    "command": {
+     "RenameBody": {
+      "body": 10,
+      "name": "Knob right"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 17,
+    "command": {
+     "CutWith": {
+      "cutter": 11,
+      "from": [
+       {
+        "body": 10,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        150.0,
+        80.0,
+        92.0
+       ],
+       "figure": {
+        "Circle": {
+         "radius": 4.5
+        }
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 18,
+    "command": {
+     "CutWith": {
+      "cutter": 12,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        0.0,
+        -20.0,
+        25.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 3,
+         "across": 40.0,
+         "has_point_down": false
+        }
+       },
+       "pull": {
+        "By": -3.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 19,
+    "command": {
+     "CutWith": {
+      "cutter": 13,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        60.0,
+        -105.0,
+        25.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 6.6,
+         "has_point_down": true
+        }
+       },
+       "pull": {
+        "By": -14.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 20,
+    "command": {
+     "CutWith": {
+      "cutter": 14,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        82.0,
+        -105.0,
+        25.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 6.6,
+         "has_point_down": true
+        }
+       },
+       "pull": {
+        "By": -14.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 21,
+    "command": {
+     "CutWith": {
+      "cutter": 15,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        104.0,
+        -105.0,
+        25.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 6.6,
+         "has_point_down": true
+        }
+       },
+       "pull": {
+        "By": -14.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 22,
+    "command": {
+     "CutWith": {
+      "cutter": 16,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        126.0,
+        -105.0,
+        25.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 6.6,
+         "has_point_down": true
+        }
+       },
+       "pull": {
+        "By": -14.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 23,
+    "command": {
+     "CutWith": {
+      "cutter": 17,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        148.0,
+        -105.0,
+        25.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 6.6,
+         "has_point_down": true
+        }
+       },
+       "pull": {
+        "By": -14.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 24,
+    "command": {
+     "CutWith": {
+      "cutter": 18,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        170.0,
+        -105.0,
+        25.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 6.6,
+         "has_point_down": true
+        }
+       },
+       "pull": {
+        "By": -14.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 25,
+    "command": {
+     "CutWith": {
+      "cutter": 19,
+      "from": [
+       {
+        "body": 1,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ],
+        [
+         1.0,
+         0.0,
+         0.0
+        ]
+       ],
+       "middle": [
+        200.0,
+        80.0,
+        47.5
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 8,
+         "across": 30.0,
+         "has_point_down": false
+        }
+       },
+       "pull": {
+        "By": 15.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   }
+  ],
+  "turns": [
+   {
+    "Edit": 0
+   },
+   {
+    "Edit": 1
+   },
+   {
+    "Edit": 2
+   },
+   {
+    "Edit": 3
+   },
+   {
+    "Edit": 4
+   },
+   {
+    "Edit": 5
+   },
+   {
+    "Edit": 6
+   },
+   {
+    "Edit": 7
+   },
+   {
+    "Edit": 8
+   },
+   {
+    "Edit": 9
+   },
+   {
+    "Edit": 10
+   },
+   {
+    "Edit": 11
+   },
+   {
+    "Edit": 12
+   },
+   {
+    "Edit": 13
+   },
+   {
+    "Edit": 14
+   },
+   {
+    "Edit": 15
+   },
+   {
+    "Edit": 16
+   },
+   {
+    "Edit": 17
+   },
+   {
+    "Edit": 18
+   },
+   {
+    "Edit": 19
+   },
+   {
+    "Edit": 20
+   },
+   {
+    "Edit": 21
+   },
+   {
+    "Edit": 22
+   },
+   {
+    "Edit": 23
+   },
+   {
+    "Edit": 24
+   },
+   {
+    "Edit": 25
+   }
+  ],
+  "here": 26
+ }
+}

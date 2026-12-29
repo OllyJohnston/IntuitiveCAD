@@ -22,6 +22,7 @@ use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::measure::Measure;
 use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::{Part, Ray};
+use crate::viewport::polygon::{Polygon, within};
 use crate::viewport::side::Side;
 use crate::viewport::sizes::Sizes;
 use crate::viewport::slot::Slot;
@@ -119,6 +120,10 @@ pub enum Number {
     /// From the nearest edge to the middle of a round hole, or else to its near side.
     Distance(Axis),
     Diameter,
+    /// From a flat side of a polygon straight across to what is opposite.
+    Across,
+    /// How long each side of a polygon is.
+    Side,
     Size(Axis),
     Depth(Axis),
     /// How much room there is on each side of what stayed in the hole.
@@ -190,6 +195,9 @@ pub struct Digging {
     was: [DVec3; 2],
     now: [DVec3; 2],
     clearance: f64,
+    /// What it is like, if it was drawn as a polygon. What it reaches is then a square about its middle,
+    /// as wide as that is across.
+    polygon: Option<Polygon>,
     /// Whether it stands out, rather than being a hole.
     is_raised: bool,
     /// The edges of the cutter, with 0 to 1 for as far as it reaches.
@@ -215,7 +223,9 @@ impl Digging {
             None => (cutter.frame, None),
         };
         let own = aligned.unwrap_or(Axis::ALL.map(|axis| (axis, false)));
-        let about = round.and_then(|axis| own.iter().position(|(own, _)| *own == axis));
+        let polygon = hole.polygon();
+        let about = round.or(polygon.map(|_| Axis::Z));
+        let about = about.and_then(|axis| own.iter().position(|(own, _)| *own == axis));
         let middle = frame.to_own(cutter.middle());
         let reached = cutter.reach[1] - cutter.reach[0];
         let half = DVec3::from_array(own.map(|(axis, _)| reached[axis as usize] / 2.0));
@@ -224,7 +234,7 @@ impl Digging {
             End::ALL.map(|end| {
                 let size = Size::Along(axis, turned_if(end, is_reversed));
                 // A slot is made anew for any other size, even if it is a circle by now.
-                hole.is_slot || sizes.sides.iter().any(|side| side.size == size)
+                hole.is_slot() || sizes.sides.iter().any(|side| side.size == size)
             })
         });
         let clearance = hole.clearance.unwrap_or_default();
@@ -241,7 +251,7 @@ impl Digging {
             let is_open = End::ALL.map(|end| match host {
                 Some(host) => outside(room, end, way) + CLOSE >= outside(host, end, way),
                 // It goes in one way and comes out that way only.
-                None if hole.is_slot && own[way].0 != Axis::Z => false,
+                None if (hole.is_slot() || polygon.is_some()) && own[way].0 != Axis::Z => false,
                 None => !has_wall(mesh, frame, room, (way, end)),
             });
             match is_open {
@@ -251,7 +261,22 @@ impl Digging {
                 [false, false] => Way::Between,
             }
         });
+        let now = match polygon {
+            Some(polygon) => {
+                let middle = cutter.middle_of(polygon).extend(0.0);
+                let middle = frame.to_own(cutter.frame.to_world(middle));
+                let half = polygon.across / 2.0;
+                let mut now = now;
+                for way in (0..3).filter(|way| own[*way].0 != Axis::Z) {
+                    (now[0][way], now[1][way]) = (middle[way] - half, middle[way] + half);
+                }
+                now
+            }
+            None => now,
+        };
         let nearest = [0, 1, 2].map(|way| {
+            // A polygon goes by its middle, however much further it reaches one way.
+            let room = polygon.map_or(room, |_| now);
             let gap = |end| {
                 host.map_or(0.0, |host| {
                     outside(host, end, way) - outside(room, end, way)
@@ -280,6 +305,7 @@ impl Digging {
             was: now,
             now,
             clearance,
+            polygon,
             is_raised,
             edges,
             held: None,
@@ -307,11 +333,23 @@ impl Digging {
     /// Whether what made the hole gets another size, along with the hole.
     pub fn is_resized(&self) -> bool {
         self.reshape()
-            .is_some_and(|reshape| !reshape.sizes.is_empty())
+            .is_some_and(|reshape| !reshape.sizes.is_empty() || reshape.polygon.is_some())
     }
 
     pub fn is_round(&self) -> bool {
         self.about.is_some()
+    }
+
+    /// The polygon that it is, if it is one.
+    pub fn polygon(&self) -> Option<Polygon> {
+        let across = self.length(Number::Across);
+        self.polygon.map(|polygon| Polygon { across, ..polygon })
+    }
+
+    /// Has a polygon lie another way or have more or fewer sides.
+    pub fn set_polygon(&mut self, polygon: Polygon) {
+        self.polygon = Some(polygon);
+        self.set(Number::Across, polygon.across);
     }
 
     /// The slot that it is, if it is one.
@@ -322,7 +360,7 @@ impl Digging {
     /// The same, after the two ways that it lies across.
     fn slot_across(&self) -> Option<([usize; 2], Slot)> {
         let into = self.own.iter().position(|(own, _)| *own == Axis::Z);
-        let into = into.filter(|_| self.hole.is_slot)?;
+        let into = into.filter(|_| self.hole.is_slot())?;
         let across = [(into + 1) % 3, (into + 2) % 3];
         let size = self.now[1] - self.now[0];
         Some((across, Slot::of(across.map(|way| size[way]).into())))
@@ -354,7 +392,9 @@ impl Digging {
         let mut numbers = named(Number::Distance, &|way| {
             self.host.is_some() && is_between(way)
         });
-        if self.about.is_some() {
+        if self.polygon.is_some() {
+            numbers.extend([Number::Across, Number::Side]);
+        } else if self.about.is_some() {
             numbers.push(Number::Diameter);
         }
         numbers.extend(named(Number::Size, &|way| {
@@ -384,6 +424,20 @@ impl Digging {
         [self.now[0] - self.clearance, self.now[1] + self.clearance]
     }
 
+    /// As far as it goes each way, which for a polygon is not what that is measured by.
+    fn extent(&self) -> [DVec3; 2] {
+        let [mut min, mut max] = self.room();
+        if let Some((across, corners)) = self.polygon_across() {
+            let middle = min.midpoint(max);
+            for (index, way) in across.into_iter().enumerate() {
+                let places = corners.iter().map(|at| middle[way] + at[index]);
+                min[way] = places.clone().fold(f64::INFINITY, f64::min);
+                max[way] = places.fold(f64::NEG_INFINITY, f64::max);
+            }
+        }
+        [min, max]
+    }
+
     /// In millimetres.
     pub fn length(&self, number: Number) -> f64 {
         let room = self.room();
@@ -396,7 +450,8 @@ impl Digging {
                 (self.target(way) - host[self.nearest[way] as usize][way]).abs()
                     * self.side_of_edge(way)
             }
-            Number::Diameter => {
+            Number::Side => self.polygon().map_or(0.0, Polygon::side),
+            Number::Diameter | Number::Across => {
                 let across = self.about.map_or(0, |about| (about + 1) % 3);
                 (room[1] - room[0])[across]
             }
@@ -450,6 +505,14 @@ impl Digging {
         let least = 2.0 * self.clearance + SIZE_LIMITS.0;
         match number {
             Number::Distance(axis) => (0.0, host(axis)),
+            Number::Across | Number::Side => self.polygon.map_or(SIZE_LIMITS, |polygon| {
+                let limits = polygon.limits(SIZE_LIMITS);
+                if number == Number::Side {
+                    limits.side
+                } else {
+                    limits.across
+                }
+            }),
             Number::Diameter | Number::Size(_) => (least, SIZE_LIMITS.1),
             Number::Depth(axis) => (SIZE_LIMITS.0, host(axis)),
             Number::Clearance => (0.0, SIZE_LIMITS.1),
@@ -468,7 +531,12 @@ impl Digging {
                 };
                 self.now.iter_mut().for_each(|end| end[way] += by);
             }
-            Number::Diameter => {
+            Number::Side => {
+                if let Some(polygon) = self.polygon {
+                    self.set(Number::Across, polygon.with_side(length).across);
+                }
+            }
+            Number::Diameter | Number::Across => {
                 for way in (0..3).filter(|way| Some(*way) != self.about) {
                     self.now[0][way] -= by / 2.0;
                     self.now[1][way] += by / 2.0;
@@ -490,7 +558,7 @@ impl Digging {
 
     /// What this does to whatever made the hole, unless that is nothing.
     fn reshape(&self) -> Option<Reshape> {
-        let mut sizes = Vec::new();
+        let (mut sizes, mut polygon) = (Vec::new(), None);
         let mut by = DVec3::ZERO;
         let before = self.was[1] - self.was[0];
         let after = self.now[1] - self.now[0];
@@ -515,10 +583,19 @@ impl Digging {
         }
         if let Some(about) = self.about {
             let across = (about + 1) % 3;
-            if (after - before)[across].abs() > NOTHING {
+            let is_wider = (after - before)[across].abs() > NOTHING;
+            if self.polygon.is_none() && is_wider {
                 sizes.push((Size::Diameter(self.own[about].0), after[across]));
             }
+            polygon = self.polygon.map(|polygon| match is_wider {
+                true => Polygon {
+                    across: after[across],
+                    ..polygon
+                },
+                false => polygon,
+            });
         }
+        let polygon = polygon.filter(|_| polygon != self.hole.polygon());
         let by = if by.abs().max_element() > NOTHING {
             by
         } else {
@@ -527,7 +604,8 @@ impl Digging {
         let is_same_room = |room: &f64| (room - self.clearance).abs() <= NOTHING;
         let is_new_room = !self.hole.clearance.as_ref().is_none_or(is_same_room);
         let clearance = is_new_room.then_some(self.clearance);
-        if by == DVec3::ZERO && sizes.is_empty() && clearance.is_none() {
+        let is_same = sizes.is_empty() && clearance.is_none() && polygon.is_none();
+        if by == DVec3::ZERO && is_same {
             return None;
         }
         let [x, y, z] = self.frame.directions();
@@ -537,6 +615,7 @@ impl Digging {
             by: self.hole.turn.transpose() * by,
             sizes,
             clearance,
+            polygon,
         })
     }
 
@@ -613,7 +692,7 @@ impl Digging {
         } else {
             opening.0
         };
-        let room = self.room();
+        let room = self.extent();
         let is_in = (0..3).filter(|way| *way != open).all(|way| {
             let [min, max] = match (self.ways[way], self.host) {
                 (Way::Between, _) | (_, None) => room,
@@ -624,10 +703,24 @@ impl Digging {
         let is_in = is_in
             && self.about.is_none_or(|about| {
                 let off = inside - self.now[0].midpoint(self.now[1]);
+                if let Some(polygon) = self.polygon() {
+                    return about != open || polygon.upright().off(self.across_own(off)) <= 0.0;
+                }
                 let radius = self.length(Number::Diameter) / 2.0;
                 about != open || off.reject_from_normalized(DVec3::AXES[about]).length() <= radius
             });
         is_in.then_some((across, at))
+    }
+
+    /// A direction as what cuts has it, along its own X and Y.
+    fn across_own(&self, off: DVec3) -> DVec2 {
+        let along = |axis| {
+            let ways = self.own.iter().zip(off.to_array());
+            let own = ways.filter(|((own, _), _)| *own == axis);
+            own.map(|((_, is_reversed), off)| if *is_reversed { -off } else { off })
+                .sum()
+        };
+        DVec2::new(along(Axis::X), along(Axis::Y))
     }
 
     /// How far along the ray it can be taken hold of, if it can be there.
@@ -643,7 +736,7 @@ impl Digging {
     fn meets(&self, ray: Ray) -> Option<f64> {
         let from = self.frame.to_own(ray.origin);
         let along = self.frame.to_own(ray.at(1.0)) - from;
-        let [one, other] = self.now.map(|end| (end - from) / along);
+        let [one, other] = self.extent().map(|end| (end - from) / along);
         let enters = one.min(other).max_element();
         let leaves = one.max(other).min_element();
         (enters <= leaves && enters > 0.0).then_some(enters)
@@ -771,13 +864,44 @@ impl Digging {
             let at = host.map_or(at, |[low, high]| at.max(low).min(high));
             self.frame.to_world(at)
         };
-        let edges = self.slot_edges().unwrap_or_else(|| self.edges.clone());
+        let made_anew = self.slot_edges().or_else(|| self.polygon_edges());
+        let edges = made_anew.unwrap_or_else(|| self.edges.clone());
         edges.into_iter().map(move |ends| (ends, ends.map(place)))
     }
 
     /// Those of a slot, which stays round at its ends whatever its size.
     fn slot_edges(&self) -> Option<Vec<[DVec3; 2]>> {
         let (across, slot) = self.slot_across()?;
+        Some(self.edges_of(across, &slot.ring(ROUND), &slot.corners()))
+    }
+
+    /// Those of a polygon, which can have more sides by now. Its sides end where the object does.
+    fn polygon_edges(&self) -> Option<Vec<[DVec3; 2]>> {
+        let (across, corners) = self.polygon_across()?;
+        let corners = match self.host.filter(|_| !self.is_raised) {
+            Some(host) => {
+                let middle = self.now[0].midpoint(self.now[1]);
+                let room = host.map(|end| DVec2::from(across.map(|way| (end - middle)[way])));
+                within(room, corners)
+            }
+            None => corners,
+        };
+        Some(self.edges_of(across, &corners, &corners))
+    }
+
+    /// The ways that a polygon lies across, and where its corners are from its middle.
+    fn polygon_across(&self) -> Option<([usize; 2], Vec<DVec2>)> {
+        let polygon = self.polygon()?.upright();
+        let way = |axis| self.own.iter().position(|(own, _)| *own == axis);
+        let across = [way(Axis::X)?, way(Axis::Y)?];
+        let turned = across.map(|way| if self.own[way].1 { -1.0 } else { 1.0 });
+        let corners = polygon.corners().map(|at| at * DVec2::from(turned));
+        Some((across, corners.collect()))
+    }
+
+    /// Those round both of its ends and between them, given the ways that it lies across and the places
+    /// about its middle where they are.
+    fn edges_of(&self, across: [usize; 2], ring: &[DVec2], corners: &[DVec2]) -> Vec<[DVec3; 2]> {
         let size = DVec2::from(across.map(|way| (self.now[1] - self.now[0])[way]));
         let place = |at: DVec2, end: f64| {
             let mut share = DVec3::splat(end);
@@ -786,16 +910,14 @@ impl Digging {
             }
             share
         };
-        let ring = slot.ring(ROUND);
         let rims = [0.0, 1.0].into_iter().flat_map(|end| {
             let next = ring.iter().cycle().skip(1);
             let lines = ring.iter().zip(next);
             lines.map(move |(from, to)| [place(*from, end), place(*to, end)])
         });
-        let down = slot
-            .corners()
-            .map(|at| [0.0, 1.0].map(|end| place(at, end)));
-        Some(rims.chain(down).collect())
+        let down = corners.iter();
+        let down = down.map(|at| [0.0, 1.0].map(|end| place(*at, end)));
+        rims.chain(down).collect()
     }
 
     /// Which end of the hole itself is the one that a viewer looks into, by the way that it goes.
@@ -837,6 +959,7 @@ impl Digging {
                 ends: [host[self.nearest[way] as usize][way], self.target(way)].map(place),
                 length: self.length(Number::Distance(called[way])),
                 out: None,
+                name: None,
             }
         });
         measures.collect()
@@ -1064,6 +1187,7 @@ mod tests {
     use crate::kernel::protocol::StepId;
     use crate::repeating::Fit;
     use crate::snap::Step;
+    use crate::viewport::drawing::Figure;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
     const BOARD: DVec3 = DVec3::new(120.0, 80.0, 18.0);
@@ -1097,7 +1221,7 @@ mod tests {
             board: None,
             beside: Vec::new(),
             base: None,
-            is_slot: false,
+            figure: None,
         }
     }
 
@@ -1314,7 +1438,7 @@ mod tests {
     fn a_slot_is_shown_round_at_its_ends_at_every_size_and_only_where_there_is_wood() {
         let min = DVec3::new(20.0, 20.0, 10.0);
         let mut slot = hole(cuboid(min, DVec3::new(50.0, 20.0, 40.0)), None);
-        slot.is_slot = true;
+        slot.figure = Some(Figure::Slot([0.0; 2]));
         let mut slot = in_board(slot);
         for [x, y] in [[50.0, 20.0], [20.0, 20.0], [20.0, 45.0]] {
             slot.set(Number::Size(Axis::X), x);

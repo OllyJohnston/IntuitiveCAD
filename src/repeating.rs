@@ -495,6 +495,7 @@ impl Repeating {
             ends: gap.map(place(near(across)[0], near(other)[0])),
             length: self.gap(),
             out: None,
+            name: None,
         };
         let ends = [first[0].min(last[0])[way], first[1].max(last[1])[way]];
         let mut overall = [near(across)[0], near(other)[1]];
@@ -507,6 +508,7 @@ impl Repeating {
             ends: ends.map(place(overall[0], overall[1])),
             length: self.overall(),
             out: None,
+            name: None,
         };
         let gap = (self.fit() == Fit::Apart).then_some(gap);
         gap.into_iter().chain([overall]).collect()

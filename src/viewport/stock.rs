@@ -50,18 +50,46 @@ impl Stock {
         for axis in Axis::ALL {
             let axis = axis as usize;
             let way = self.ways[axis];
-            let half = drawing
-                .figure
-                .reach_along(DVec2::new(x.dot(way), y.dot(way)));
+            let across = DVec2::new(x.dot(way), y.dot(way));
+            let [below, above] = [-across, across].map(|way| drawing.figure.reach_along(way));
             let foot = drawing.middle.dot(way);
             for end in [foot, foot + up.dot(way) * out] {
-                min[axis] = min[axis].min(end - half);
-                max[axis] = max[axis].max(end + half);
+                min[axis] = min[axis].min(end - below);
+                max[axis] = max[axis].max(end + above);
             }
         }
         Self {
             reach: [min, max],
             ..self
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewport::drawing::Figure;
+    use crate::viewport::polygon::Polygon;
+
+    #[test]
+    fn a_triangle_over_an_edge_only_takes_as_much_more_as_it_reaches_that_way() {
+        let board = OwnBox::upright([DVec3::ZERO, DVec3::new(100.0, 50.0, 18.0)]);
+        let house = Polygon {
+            sides: 3,
+            across: 30.0,
+            has_point_down: false,
+        };
+        let drawn = |at: [f64; 3]| Drawing {
+            ways: DVec3::AXES,
+            middle: at.into(),
+            figure: Figure::Polygon(house),
+            pull: Pull::By(5.0),
+        };
+        // Its point goes 20 mm up from its middle, and its foot 10 mm down.
+        for (y, width) in [(5.0, 55.0), (45.0, 65.0), (25.0, 50.0)] {
+            let size = Stock::of(&board).with(&drawn([50.0, y, 18.0])).size();
+            let expected = DVec3::new(100.0, width, 23.0);
+            assert!(size.abs_diff_eq(expected, 1e-9), "{y}: {size}");
         }
     }
 }

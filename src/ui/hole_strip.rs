@@ -6,9 +6,11 @@ use super::draw_strip::ends_of;
 use super::join_marks::green;
 use super::length_box;
 use super::move_strip::{name_of, takes_typing, type_in_next};
+use super::polygon_parts::{self, size_named};
 use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use crate::digging::Number;
 use crate::units::LengthUnit;
+use crate::viewport::polygon::Polygon;
 use crate::viewport::slot::Slot;
 
 const DOT: f32 = 8.0;
@@ -17,6 +19,8 @@ const DOT: f32 = 8.0;
 const NUMBER: f32 = 100.0;
 const TITLE: f32 = 85.0;
 const REST: f32 = 230.0;
+/// The same for how many sides a polygon has and the button to turn it.
+const LIE: f32 = 210.0;
 
 fn strip_id() -> Id {
     Id::unique("hole strip")
@@ -38,8 +42,9 @@ pub struct Shown {
     /// What else changes with it, if anything does.
     pub also: Option<String>,
     pub is_round: bool,
-    /// The slot that it is, if it is one.
+    /// The slot or the polygon that it is, if it is one of those.
     pub slot: Option<Slot>,
+    pub polygon: Option<Polygon>,
     pub is_through: bool,
     pub is_slanted: bool,
     pub values: Vec<Value>,
@@ -52,6 +57,8 @@ pub struct Shown {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Entered {
     pub typed: Option<(Number, f64)>,
+    /// What a polygon is to be like.
+    pub polygon: Option<Polygon>,
     pub is_done: bool,
     pub is_cancelled: bool,
 }
@@ -84,13 +91,21 @@ pub fn show(
             if let Some(slot) = shown.slot {
                 ui.label(RichText::new(ends_of(slot, unit)).weak());
             }
-            if room_for(&shown.values, shown.is_round) < width {
+            if room_for(shown) < width {
                 ui.horizontal(|ui| {
-                    form.show(ui, &shown.values);
+                    form.show(ui, distances);
+                    form.lie(ui);
+                    if !form.boxes.is_empty() {
+                        ui.add_space(PART_GAP);
+                    }
+                    form.show(ui, others);
                     form.finish(ui);
                 });
             } else {
-                ui.horizontal(|ui| form.show(ui, distances));
+                ui.horizontal(|ui| {
+                    form.show(ui, distances);
+                    form.lie(ui);
+                });
                 ui.horizontal(|ui| {
                     form.show(ui, others);
                     form.finish(ui);
@@ -101,15 +116,14 @@ pub fn show(
     })
 }
 
-/// About how wide a row with all of these is.
-fn room_for(values: &[Value], is_round: bool) -> f32 {
-    let mut titles: Vec<_> = values
-        .iter()
-        .map(|value| title_of(value.number, is_round))
-        .collect();
+/// About how wide a row with all that there is to say is.
+fn room_for(shown: &Shown) -> f32 {
+    let values = shown.values.iter();
+    let mut titles: Vec<_> = values.map(|value| shown.title_of(value.number)).collect();
     let numbers = titles.len() as f32 * NUMBER;
     titles.dedup();
-    numbers + titles.len() as f32 * TITLE + REST
+    let lie = shown.polygon.map_or(0.0, |_| LIE);
+    numbers + titles.len() as f32 * TITLE + lie + REST
 }
 
 fn tell(ui: &mut Ui, shown: &Shown) {
@@ -144,10 +158,24 @@ struct Form<'a> {
 }
 
 impl Form<'_> {
+    /// What a polygon is like, ahead of its sizes.
+    fn lie(&mut self, ui: &mut Ui) {
+        let Some(polygon) = self.shown.polygon else {
+            return;
+        };
+        if !self.boxes.is_empty() {
+            ui.add_space(PART_GAP);
+        }
+        let (response, changed) = polygon_parts::show(ui, polygon);
+        self.entered.polygon = changed;
+        self.numbers.push(&response);
+        self.boxes.push(response);
+    }
+
     fn show(&mut self, ui: &mut Ui, values: &[Value]) {
         let mut group = None;
         for &value in values {
-            let title = title_of(value.number, self.shown.is_round);
+            let title = self.shown.title_of(value.number);
             if group != Some(title) {
                 if group.is_some() {
                     ui.add_space(PART_GAP);
@@ -167,7 +195,11 @@ impl Form<'_> {
         } = value;
         let axis = match number {
             Number::Distance(axis) | Number::Size(axis) => Some(axis),
-            Number::Diameter | Number::Depth(_) | Number::Clearance => None,
+            Number::Diameter
+            | Number::Across
+            | Number::Side
+            | Number::Depth(_)
+            | Number::Clearance => None,
         };
         let name = axis.map(|axis| name_of(ui, axis.name(), axis));
         if takes_typing(ui, self.enter) {
@@ -177,7 +209,7 @@ impl Form<'_> {
         if let Some(name) = name {
             response = response.labelled_by(name.id);
         }
-        let response = response.on_hover_text(hint_of(number, self.shown.is_round));
+        let response = response.on_hover_text(self.shown.hint_of(number));
         if let Some(length) = typed {
             self.entered.typed = Some((number, length));
         }
@@ -194,27 +226,39 @@ impl Form<'_> {
     }
 }
 
-fn hint_of(number: Number, is_round: bool) -> &'static str {
-    match number {
-        Number::Distance(_) if is_round => {
-            "From the edge that the line goes to, to the middle of the hole."
-        }
-        Number::Distance(_) => "From the edge that the line goes to, to the near side of the hole.",
-        Number::Diameter => "How wide the hole is.",
-        Number::Size(_) => "How wide the hole is. The side nearest the edge stays where it is.",
-        Number::Depth(_) => "How deep the hole is.",
-        Number::Clearance => "How much room there is on each side of what stays in the hole.",
+impl Shown {
+    /// What one of its two sizes is called, and what there is to know of it.
+    fn polygon_size(&self, number: Number) -> [&'static str; 2] {
+        let named = self.polygon.map(|polygon| size_named(number, polygon));
+        named.unwrap_or_default()
     }
-}
 
-fn title_of(number: Number, is_round: bool) -> &'static str {
-    match number {
-        Number::Distance(_) if is_round => "Edge to middle",
-        Number::Distance(_) => "Edge to hole",
-        Number::Diameter => "Ø",
-        Number::Size(_) => "Size",
-        Number::Depth(_) => "Depth",
-        Number::Clearance => "Clearance",
+    fn hint_of(&self, number: Number) -> &'static str {
+        match number {
+            Number::Distance(_) if self.is_round => {
+                "From the edge that the line goes to, to the middle of the hole."
+            }
+            Number::Distance(_) => {
+                "From the edge that the line goes to, to the near side of the hole."
+            }
+            Number::Across | Number::Side => self.polygon_size(number)[1],
+            Number::Diameter => "How wide the hole is.",
+            Number::Size(_) => "How wide the hole is. The side nearest the edge stays where it is.",
+            Number::Depth(_) => "How deep the hole is.",
+            Number::Clearance => "How much room there is on each side of what stays in the hole.",
+        }
+    }
+
+    fn title_of(&self, number: Number) -> &'static str {
+        match number {
+            Number::Distance(_) if self.is_round => "Edge to middle",
+            Number::Distance(_) => "Edge to hole",
+            Number::Across | Number::Side => self.polygon_size(number)[0],
+            Number::Diameter => "Ø",
+            Number::Size(_) => "Size",
+            Number::Depth(_) => "Depth",
+            Number::Clearance => "Clearance",
+        }
     }
 }
 
@@ -240,6 +284,7 @@ mod tests {
             also: Some("Changes Bottom as well".into()),
             is_round: false,
             slot: Some(Slot::of(DVec2::new(20.0, 40.0))),
+            polygon: None,
             is_through: false,
             is_slanted: false,
             values: vec![
@@ -285,5 +330,67 @@ mod tests {
         let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
         assert!(window.contains_rect(space), "{space}");
         assert!(screen.shows("Ends 20 mm apart, middle to middle"));
+    }
+
+    #[test]
+    fn a_polygon_can_have_other_sides_and_be_turned() {
+        let value = |number, length| Value {
+            number,
+            length,
+            limits: (0.0, 5000.0),
+        };
+        let mut shown = Shown {
+            is_round: true,
+            slot: None,
+            polygon: Some(Polygon {
+                sides: 6,
+                across: 1234.56,
+                has_point_down: false,
+            }),
+            values: vec![
+                value(Number::Distance(Axis::X), 1234.56),
+                value(Number::Distance(Axis::Y), 1234.56),
+                value(Number::Across, 1234.56),
+                value(Number::Side, 1234.56),
+                value(Number::Depth(Axis::Z), 1234.56),
+            ],
+            ..shown()
+        };
+        // Just wide enough for all of it on one line, there is room for that.
+        let wide = egui::vec2(room_for(&shown) + 1.0, SMALLEST_WINDOW.y);
+        let mut space = Rect::ZERO;
+        Screen::new(wide).settle(&mut |ctx| {
+            let foot = ctx.content_rect().bottom();
+            let bar = Rect::from_min_max(pos2(100.0, foot - 40.0), pos2(500.0, foot));
+            (space, _) = super::show(ctx, bar, &shown, LengthUnit::Millimetre, &mut false);
+        });
+        assert!(space.left() >= 0.0 && space.right() <= wide.x, "{space}");
+
+        let mut screen = Screen::new(SMALLEST_WINDOW);
+        let mut ui = |ctx: &egui::Context| {
+            let foot = ctx.content_rect().bottom();
+            let bar = Rect::from_min_max(pos2(100.0, foot - 40.0), pos2(500.0, foot));
+            let entered;
+            (space, entered) = super::show(ctx, bar, &shown, LengthUnit::Millimetre, &mut false);
+            shown.polygon = entered.polygon.or(shown.polygon);
+        };
+        screen.settle(&mut ui);
+        for words in ["Edge to middle", "Sides", "Flat to flat", "Side", "Depth"] {
+            assert!(screen.shows(words), "{words}");
+        }
+        screen.click("−", 0, &mut ui);
+        assert!(screen.shows("Flat to point"));
+        // There, back and there again.
+        for _ in 0..3 {
+            screen.click("Turn", 0, &mut ui);
+        }
+        let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
+        assert!(window.contains_rect(space), "{space}");
+        let polygon = Polygon {
+            sides: 5,
+            across: 1234.56,
+            has_point_down: true,
+        };
+        assert_eq!(shown.polygon, Some(polygon));
     }
 }

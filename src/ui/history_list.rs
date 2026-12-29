@@ -17,6 +17,7 @@ use crate::viewport::axes::Axis;
 use crate::viewport::changes;
 use crate::viewport::drawing::{Figure, Pull};
 use crate::viewport::guides::OVERHANG_COLOR;
+use crate::viewport::polygon::Polygon;
 
 const PADDING: i8 = 10;
 const WIDTH: f32 = 230.0;
@@ -377,6 +378,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                     format!("{} {}", sides.join(" × "), unit.symbol())
                 }
                 Figure::Circle { radius } => format!("Ø {}", unit.describe(2.0 * radius)),
+                Figure::Polygon(polygon) => described(polygon, unit),
             };
             let depth = match drawing.pull {
                 Pull::By(out) if out > 0.0 => format!("{} out", unit.describe(out)),
@@ -422,7 +424,9 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                     let sizes = reshape.sizes.iter();
                     let sizes = sizes.map(|(size, length)| match size {
                         changes::Size::Diameter(_) => format!("Ø {}", unit.describe(*length)),
-                        changes::Size::Along(axis, _) | changes::Size::Stretched(axis, _) => {
+                        changes::Size::Along(axis, _)
+                        | changes::Size::Stretched(axis, _)
+                        | changes::Size::Across(axis) => {
                             // Of what made the hole, which reaches as deep as that is long.
                             format!("{name} {} along {}", unit.describe(*length), axis.name())
                         }
@@ -431,7 +435,9 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                         .clearance
                         .map(|room| format!("{} clearance", unit.describe(room)));
                     let moved = (!moved.is_empty()).then_some(moved);
-                    let all: Vec<_> = moved.into_iter().chain(sizes).chain(room).collect();
+                    let polygon = reshape.polygon.map(|polygon| described(polygon, unit));
+                    let all = moved.into_iter().chain(polygon).chain(sizes).chain(room);
+                    let all: Vec<_> = all.collect();
                     [format!("Change {what}"), all.join(", ")]
                 }
             }
@@ -462,6 +468,13 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
     }
+}
+
+/// What sets a polygon apart from others.
+fn described(polygon: Polygon, unit: LengthUnit) -> String {
+    let across = unit.describe(polygon.across);
+    let to = if polygon.is_odd() { "point" } else { "flat" };
+    format!("{} sides, {across} flat to {to}", polygon.sides)
 }
 
 fn edges(count: usize) -> String {
@@ -897,6 +910,21 @@ mod tests {
         assert_eq!(pocket, "Cut box 1 into box 2 | 40 × 20 mm, 12 mm deep");
         let bore = drawn(Figure::Circle { radius: 10.0 }, Pull::Through);
         assert_eq!(bore, "Cut box 1 into box 2 | Ø 20 mm, right through");
+        let polygon = |sides, across| Polygon {
+            sides,
+            across,
+            has_point_down: false,
+        };
+        let nut = drawn(Figure::Polygon(polygon(6, 40.0)), Pull::By(-12.0));
+        let told = "6 sides, 40 mm flat to flat, 12 mm deep";
+        assert_eq!(nut, format!("Cut box 1 into box 2 | {told}"));
+        let sides = HoleEdit::Reshape(Reshape {
+            polygon: Some(polygon(5, 30.0)),
+            ..Reshape::default()
+        });
+        let sides = KernelCommand::ChangeHole(HoleChange::new(StepId(0), BodyId(6), sides));
+        let sides = describe(&row(0, sides, RowState::InEffect), UNIT);
+        assert_eq!(sides[1], "5 sides, 30 mm flat to point");
         let body = BodyId(6);
         let width = Size::Along(Axis::X, End::Max);
         for (size, called, expected) in [

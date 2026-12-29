@@ -15,6 +15,7 @@ use super::finish::{Coat, Finish};
 use super::floor_contact::FloorContact;
 use super::frame::{Frame, OwnBox};
 use super::picking::{Part, Ray};
+use super::polygon::Polygon;
 use super::round::Round;
 use super::slot::RoundEnds;
 use super::triangle_tree::{Hit, TriangleTree};
@@ -97,6 +98,7 @@ pub struct Mesh {
     /// The same as in an [`OwnBox`], for a body from the kernel.
     pub standing_out: [DVec3; 2],
     pub round_ends: Option<RoundEnds>,
+    pub polygon: Option<Polygon>,
     /// What each face is made of, by its number. Those that are missing are plain.
     pub finishes: BTreeMap<u32, Finish>,
     /// The point it would balance on, for a body from the kernel.
@@ -297,6 +299,7 @@ impl Mesh {
         self.own_reach = Some(own.reach);
         self.standing_out = own.standing_out;
         self.round_ends = own.round_ends;
+        self.polygon = own.polygon;
     }
 
     /// The point that the body would balance on, or if that is not known, the middle of its bounds.

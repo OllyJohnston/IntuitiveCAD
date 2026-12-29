@@ -44,7 +44,7 @@ impl Drilling {
             let [min, max] = bounds.unwrap_or_default();
             (min.midpoint(max), (max - min) / 2.0)
         } else {
-            let [min, max] = hole.room();
+            let [min, max] = hole.extent();
             (min.midpoint(max), (max - min) / 2.0)
         };
         let row = hole.hole.row.iter();
@@ -258,6 +258,7 @@ impl Drilling {
                 ends: ends.map(|end| frame.to_world(end)),
                 length,
                 out: Some([on + near, line(outermost) + near].map(|at| frame.to_world(at))),
+                name: None,
             }
         };
         let next = self.row.places().first().copied().unwrap_or_default();

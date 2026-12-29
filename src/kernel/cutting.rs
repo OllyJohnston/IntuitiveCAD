@@ -17,10 +17,12 @@ use super::tessellator::mesh_of;
 use super::timeline::Trouble;
 use super::together;
 use crate::viewport::axes::Axis;
-use crate::viewport::changes::{End, Size, rise};
+use crate::viewport::changes::{End, Size};
+use crate::viewport::drawing::Figure;
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::Part;
+use crate::viewport::polygon::Polygon;
 use crate::viewport::sizes::{Sizes, round_about};
 use crate::viewport::stock::Stock;
 
@@ -93,7 +95,8 @@ pub fn cutter_of<'a>(
             tool.map_err(Trouble::Failed)?
         }
     };
-    reshaped(&cutter, &cut.reshaped, cut.is_slot()).map_err(Trouble::Failed)
+    let figure = cut.drawn.as_ref().map(|drawing| drawing.figure);
+    reshaped(&cutter, &cut.reshaped, figure).map_err(Trouble::Failed)
 }
 
 /// All that is to be cut away by a cutter that is as it has to be, wherever there is anything. None of
@@ -121,15 +124,28 @@ pub fn has_idle_holes(
     (0..cut.places().len()).any(|hole| !busy.contains(&hole))
 }
 
-/// What a cutter is like by the time it cuts, which is the very same if nothing is to change.
-fn reshaped(cutter: &Rc<Body>, changes: &[Reshape], is_slot: bool) -> Outcome<Rc<Body>> {
+/// What a cutter is like by the time it cuts, which is the very same if nothing is to change, given what
+/// it was drawn as.
+fn reshaped(
+    cutter: &Rc<Body>,
+    changes: &[Reshape],
+    mut figure: Option<Figure>,
+) -> Outcome<Rc<Body>> {
     let mut cutter = Rc::clone(cutter);
-    for Reshape { by, sizes, .. } in changes {
-        if is_slot && !sizes.is_empty() {
-            cutter = Body::new(slot_of(&cutter, sizes)?)?;
-        } else {
-            for &(size, length) in sizes {
-                cutter = Body::new(resized(&cutter, size, length)?)?;
+    for reshape in changes {
+        let Reshape { by, sizes, .. } = reshape;
+        match &mut figure {
+            _ if sizes.is_empty() && reshape.polygon.is_none() => {}
+            Some(Figure::Slot(_)) => cutter = Body::new(slot_of(&cutter, sizes)?)?,
+            Some(Figure::Polygon(polygon)) => {
+                let after = reshape.polygon.unwrap_or(*polygon);
+                cutter = Body::new(polygon_of(&cutter, [*polygon, after], sizes)?)?;
+                *polygon = after;
+            }
+            Some(Figure::Rectangle(_) | Figure::Circle { .. }) | None => {
+                for &(size, length) in sizes {
+                    cutter = Body::new(resized(&cutter, size, length)?)?;
+                }
             }
         }
         if *by != DVec3::ZERO {
@@ -142,28 +158,45 @@ fn reshaped(cutter: &Rc<Body>, changes: &[Reshape], is_slot: bool) -> Outcome<Rc
 fn resized(cutter: &Body, size: Size, length: f64) -> Outcome<Shape> {
     let own = OwnBox::of(&cutter.mesh, &cutter.contact).all_one();
     let shape = cutter.shape.resize(&own, size, length)?;
-    match size {
-        Size::Diameter(axis) => {
-            // There is no floor under it that it would have to stay on.
-            let grown = (length - size.within(&own)) / 2.0;
-            shape.moved_by(-rise(own.frame.direction(axis), grown))
-        }
-        Size::Along(..) | Size::Stretched(..) => Ok(shape),
-    }
+    // There is no floor under it that it would have to stay on.
+    shape.moved_by(-size.lift(&own, length))
 }
 
 /// A slot of other sizes, which is made anew as it can become a circle or have been one, and go the other
 /// way across.
 fn slot_of(cutter: &Body, sizes: &[(Size, f64)]) -> Outcome<Shape> {
-    let own = OwnBox::of(&cutter.mesh, &cutter.contact);
-    let now = sizes.iter().fold(own, |own, (size, length)| match *size {
-        Size::Along(axis, end) | Size::Stretched(axis, end) => own.with_length(axis, end, *length),
-        Size::Diameter(_) => own,
-    });
-    let [x, y, z] = now.frame.directions();
-    let turn = DMat3::from_cols(x, y, z);
+    let now = box_with(cutter, sizes);
     let slot = Shape::slot(now.reach, Vec3::ONE)?;
-    Ok(slot.carried(turn, now.frame.to_world(DVec3::ZERO)))
+    Ok(put_in(&slot, now.frame))
+}
+
+/// What a polygon is to become, made anew about the same middle. Its depth is the only one of its sizes
+/// that a change gives by itself.
+fn polygon_of(
+    cutter: &Body,
+    [before, after]: [Polygon; 2],
+    sizes: &[(Size, f64)],
+) -> Outcome<Shape> {
+    let now = box_with(cutter, sizes);
+    let [min, max] = now.reach;
+    let middle = min.truncate() - before.upright().bounds()[0];
+    let shape = Shape::polygon(after, middle.extend(min.z), max.z - min.z, Vec3::ONE)?;
+    Ok(put_in(&shape, now.frame))
+}
+
+/// The box that a cutter with these sizes is in.
+fn box_with(cutter: &Body, sizes: &[(Size, f64)]) -> OwnBox {
+    let own = OwnBox::of(&cutter.mesh, &cutter.contact);
+    sizes.iter().fold(own, |own, (size, length)| match *size {
+        Size::Along(axis, end) | Size::Stretched(axis, end) => own.with_length(axis, end, *length),
+        Size::Diameter(_) | Size::Across(_) => own,
+    })
+}
+
+/// A shape that was made the way that a frame has it.
+fn put_in(shape: &Shape, frame: Frame) -> Shape {
+    let [x, y, z] = frame.directions();
+    shape.carried(DMat3::from_cols(x, y, z), frame.to_world(DVec3::ZERO))
 }
 
 /// The places to cut, by the body that they are in, in the same order.

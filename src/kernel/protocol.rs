@@ -19,6 +19,7 @@ use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::frame::OwnBox;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::mirror::Mirror;
+use crate::viewport::polygon::Polygon;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::{self, Listed};
 use crate::viewport::stock::Stock;
@@ -271,10 +272,13 @@ impl CutOut {
         drawn.is_some_and(|drawing| matches!(drawing.pull, Pull::By(by) if by > 0.0))
     }
 
-    /// Whether what it cuts with was drawn as a slot, which it is even while that is a circle.
-    pub fn is_slot(&self) -> bool {
-        let drawn = self.drawn.as_deref();
-        drawn.is_some_and(|drawing| matches!(drawing.figure, Figure::Slot(_)))
+    /// What the cutter was drawn as, if it was. Of what is made anew for another size, only a polygon
+    /// goes by later changes.
+    pub fn figure(&self) -> Option<Figure> {
+        let drawn = self.drawn.as_deref()?.figure;
+        let mut later = self.reshaped.iter().rev();
+        let later = later.find_map(|reshape| reshape.polygon);
+        Some(later.map_or(drawn, Figure::Polygon))
     }
 
     /// Whether this leaves what it is on as it was, and makes another body of what was drawn.
@@ -374,6 +378,9 @@ pub struct Reshape {
     pub sizes: Vec<(Size, f64)>,
     /// The same as in a [`CutOut`], if that is to be another one.
     pub clearance: Option<f64>,
+    /// What to make of one that was drawn as a polygon, whose middle stays in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polygon: Option<Polygon>,
 }
 
 /// Where to look for a hole.
@@ -898,8 +905,8 @@ pub struct Hole {
     /// The cutter as it would lie in the hole now, without any clearance.
     pub mesh: Mesh,
     pub contact: FloorContact,
-    /// Whether it was drawn as a slot, which it is even while it is a circle.
-    pub is_slot: bool,
+    /// What it was drawn as, if it was, with a polygon as it is by now.
+    pub figure: Option<Figure>,
     /// What there is of that board.
     pub around: Vec<Mesh>,
     /// What it stands on, if it is a shape that stands out rather than a hole.
@@ -907,10 +914,22 @@ pub struct Hole {
 }
 
 impl Hole {
+    /// Whether it was drawn as a slot, which it is even while it is a circle.
+    pub fn is_slot(&self) -> bool {
+        matches!(self.figure, Some(Figure::Slot(_)))
+    }
+
+    pub fn polygon(&self) -> Option<Polygon> {
+        match self.figure? {
+            Figure::Polygon(polygon) => Some(polygon),
+            Figure::Rectangle(_) | Figure::Circle { .. } | Figure::Slot(_) => None,
+        }
+    }
+
     /// Which axis of its box it is round about, unless it was drawn as a slot, which can get straight
     /// sides again.
     pub fn round_about(&self, own: &OwnBox) -> Option<Axis> {
-        if self.is_slot {
+        if self.is_slot() {
             return None;
         }
         sizes::round_about(&self.mesh, &self.contact, own)

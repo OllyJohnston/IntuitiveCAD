@@ -20,6 +20,7 @@ use crate::viewport::finish::Material;
 use crate::viewport::measure::Measure;
 use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::Ray;
+use crate::viewport::polygon::{Polygon, Standing};
 use crate::viewport::side::Side;
 use crate::viewport::slot::{Slot, enters_box};
 use crate::viewport::stock::Stock;
@@ -43,14 +44,52 @@ pub enum Kind {
     Circle,
     /// A rectangle that is round at both ends of its longer way.
     Slot,
+    /// One with equal sides.
+    Polygon,
 }
 
 /// How to draw, which is the same the next time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Manner {
     pub kind: Kind,
-    /// Whether anything but a circle starts from its middle rather than from a corner.
+    /// Whether anything but a circle or a polygon starts from its middle rather than from a corner.
     pub from_middle: bool,
+    /// How many sides a polygon has, and whether there is a point at its foot rather than a flat side.
+    pub sides: u32,
+    pub has_point_down: bool,
+}
+
+impl Default for Manner {
+    fn default() -> Self {
+        Self {
+            kind: Kind::default(),
+            from_middle: false,
+            // That of nuts and bolts.
+            sides: 6,
+            has_point_down: false,
+        }
+    }
+}
+
+impl Manner {
+    /// Whether what is drawn this way always goes out from its middle.
+    pub fn is_round_about(self) -> bool {
+        matches!(self.kind, Kind::Circle | Kind::Polygon)
+    }
+
+    /// Whether it starts from its middle, and is measured to that.
+    pub fn is_from_middle(self) -> bool {
+        self.is_round_about() || self.from_middle
+    }
+
+    /// The polygon this far across.
+    pub fn polygon(self, across: f64) -> Polygon {
+        Polygon {
+            sides: self.sides,
+            across,
+            has_point_down: self.has_point_down,
+        }
+    }
 }
 
 /// What is behind a shape.
@@ -78,7 +117,7 @@ pub enum Growth {
     Sizes([f64; 3]),
 }
 
-/// A corner of the box around a shape, or for a circle anywhere on it.
+/// A corner of the box around a shape, or for a circle or a polygon anywhere on it.
 type Corner = [End; 2];
 
 /// All of them, in order round it.
@@ -140,7 +179,8 @@ struct Met {
 /// All that is there to be changed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct State {
-    /// The lowest and the highest corner of the shape, once there is one.
+    /// The lowest and the highest corner of the shape, once there is one. For a polygon they are those of
+    /// a square about its middle, as wide as that is across.
     shape: Option<[DVec2; 2]>,
     /// How far it goes out from the side, which is less than nothing into the body.
     pull: f64,
@@ -160,6 +200,8 @@ pub struct Sketching {
     /// The number of what will cut, for which there never is a body.
     cutter: BodyId,
     side: Side,
+    /// Which way the foot of a polygon is on that.
+    foot: DVec2,
     /// All of the body, as it was at the start.
     whole: Mesh,
     /// What that is made of, if it is all the same.
@@ -201,6 +243,7 @@ impl Sketching {
             body,
             cutter,
             near: DVec2::new(near.dot(u), near.dot(v)),
+            foot: foot_of(&side),
             side,
             whole,
             made_of,
@@ -312,10 +355,11 @@ impl Sketching {
 
     /// Finds out what there is of all that is cut, from the shape inwards.
     fn look_behind(&mut self) {
-        let Some([min, max]) = self.state.shape else {
+        let Some(shape) = self.state.shape else {
             self.layers.clear();
             return;
         };
+        let [min, max] = self.extent(shape);
         let meshes: Vec<_> = if self.named().next().is_none() {
             vec![&self.whole]
         } else {
@@ -338,7 +382,7 @@ impl Sketching {
         let places = steps
             .clone()
             .flat_map(|x| steps.clone().map(move |y| middle + half * DVec2::new(x, y)));
-        let layers = places.filter(|at| self.is_in([min, max], *at)).map(|at| {
+        let layers = places.filter(|at| self.is_in(shape, *at)).map(|at| {
             let ray = Ray {
                 origin: self.side.place(at, 0.0),
                 direction: -self.side.out(),
@@ -382,10 +426,13 @@ impl Sketching {
         self.manner
     }
 
-    /// Draws another way from now on. What was drawn stays as it is, but for a circle being round.
+    /// Draws another way from now on. What was drawn stays as it is, but for a circle being round and a
+    /// polygon having as many sides.
     pub fn set_manner(&mut self, manner: Manner) {
-        self.manner.from_middle = manner.from_middle;
+        let kind = self.manner.kind;
+        self.manner = Manner { kind, ..manner };
         self.set_kind(manner.kind);
+        self.look_behind();
     }
 
     /// Which ways the side goes and looks, and its middle.
@@ -398,13 +445,13 @@ impl Sketching {
     }
 
     /// Whether numbers are measured to the middle of the shape, and that stays where it is.
-    pub fn is_from_middle(&self) -> bool {
-        self.manner.kind == Kind::Circle || self.manner.from_middle
+    fn is_from_middle(&self) -> bool {
+        self.manner.is_from_middle()
     }
 
     /// Whether what is being dragged goes out from the middle.
     fn grows_from_middle(&self) -> bool {
-        self.manner.kind == Kind::Circle || self.manner.from_middle != self.is_swapped
+        self.manner.is_round_about() || self.manner.from_middle != self.is_swapped
     }
 
     fn set_kind(&mut self, kind: Kind) {
@@ -413,7 +460,7 @@ impl Sketching {
         }
         self.manner.kind = kind;
         if let Some([min, max]) = &mut self.state.shape
-            && kind == Kind::Circle
+            && self.manner.is_round_about()
         {
             let middle = min.midpoint(*max);
             let radius = (*max - *min).min_element() / 2.0;
@@ -440,6 +487,7 @@ impl Sketching {
         let sizes = match self.manner.kind {
             Kind::Rectangle | Kind::Slot => called.map(Number::Size).to_vec(),
             Kind::Circle => vec![Number::Diameter],
+            Kind::Polygon => vec![Number::Across, Number::Side],
         };
         let distances = called.map(Number::Distance);
         sizes.into_iter().chain(distances).collect()
@@ -576,6 +624,7 @@ impl Sketching {
                 let (edge, inwards) = self.edge(way);
                 (self.target([min, max], way) - edge) * inwards
             }
+            Number::Side => self.manner.polygon((max - min).x).side(),
             _ => (max - min).x,
         }
     }
@@ -589,6 +638,8 @@ impl Sketching {
                 let size = self.length(Number::Size(axis));
                 (-size, (max - min)[self.way(axis)] + size)
             }
+            Number::Across => self.manner.polygon(0.0).limits(SIZE_LIMITS).across,
+            Number::Side => self.manner.polygon(0.0).limits(SIZE_LIMITS).side,
             _ => SIZE_LIMITS,
         }
     }
@@ -596,6 +647,10 @@ impl Sketching {
     /// Gives a number another value. The middle stays where it is if things are measured to that, and
     /// otherwise the side nearest the edge.
     pub fn set(&mut self, number: Number, length: f64) {
+        if number == Number::Side {
+            let polygon = self.manner.polygon(0.0).with_side(length);
+            return self.set(Number::Across, polygon.across);
+        }
         let by = length - self.length(number);
         let is_from_middle = self.is_from_middle();
         let Some([min, max]) = &mut self.state.shape else {
@@ -687,8 +742,28 @@ impl Sketching {
         let enter = match self.manner.kind {
             Kind::Rectangle => enters_box([min, max], [from, to]),
             Kind::Circle | Kind::Slot => slot.enters([from - middle, to - middle]),
+            Kind::Polygon => self
+                .polygon_in([min, max])
+                .enters([from - middle, to - middle]),
         };
         enter.filter(|enter| (0.0..=1.0).contains(enter))
+    }
+
+    /// The polygon in the square of one, about its middle.
+    fn polygon_in(&self, [min, max]: [DVec2; 2]) -> Standing {
+        Standing {
+            polygon: self.manner.polygon((max - min).x),
+            foot: self.foot,
+        }
+    }
+
+    /// As far as a shape goes each way.
+    fn extent(&self, shape: [DVec2; 2]) -> [DVec2; 2] {
+        if self.manner.kind != Kind::Polygon {
+            return shape;
+        }
+        let middle = shape[0].midpoint(shape[1]);
+        self.polygon_in(shape).bounds().map(|end| middle + end)
     }
 
     fn is_in(&self, [min, max]: [DVec2; 2], at: DVec2) -> bool {
@@ -696,11 +771,12 @@ impl Sketching {
         match self.manner.kind {
             Kind::Rectangle => at.cmpge(min).all() && at.cmple(max).all(),
             Kind::Circle | Kind::Slot => slot.off(at - middle) <= 0.0,
+            Kind::Polygon => self.polygon_in([min, max]).off(at - middle) <= 0.0,
         }
     }
 
-    /// The corner of the box around it that a place is on, or for a circle the nearest if that is on its
-    /// line.
+    /// The corner of the box around it that a place is on, or for a circle or a polygon the nearest if
+    /// that is on its line.
     fn corner_at(&self, [min, max]: [DVec2; 2], at: DVec2) -> Option<Corner> {
         let middle = min.midpoint(max);
         let end = |way: usize| {
@@ -714,6 +790,7 @@ impl Sketching {
         let off = match self.manner.kind {
             Kind::Rectangle | Kind::Slot => at.distance(place_of(corner, [min, max])),
             Kind::Circle => (at.distance(middle) - (max - min).x / 2.0).abs(),
+            Kind::Polygon => self.polygon_in([min, max]).off(at - middle).abs(),
         };
         // Of one that is very small there has to be something left to move it by.
         let reach = self.reach.min((max - min).min_element() / 4.0);
@@ -900,11 +977,19 @@ impl Sketching {
             };
             off.clamp(-SIZE_LIMITS.1, SIZE_LIMITS.1)
         };
-        if self.manner.kind == Kind::Circle {
-            let across = snap.round(from.distance(to) * 2.0, unit);
-            let across = across.min(SIZE_LIMITS.1);
-            let radius = DVec2::splat(across / 2.0);
-            return (across >= SIZE_LIMITS.0).then_some([from - radius, from + radius]);
+        let round = match self.manner.kind {
+            Kind::Circle => Some((from.distance(to) * 2.0, SIZE_LIMITS)),
+            // The pointer stays on its outline.
+            Kind::Polygon => {
+                let polygon = self.polygon_in([DVec2::ZERO; 2]).through(to - from);
+                Some((polygon.across, polygon.limits(SIZE_LIMITS).across))
+            }
+            Kind::Rectangle | Kind::Slot => None,
+        };
+        if let Some((across, (least, most))) = round {
+            let across = snap.round(across, unit).min(most);
+            let half = DVec2::splat(across / 2.0);
+            return (across >= least).then_some([from - half, from + half]);
         }
         let size = DVec2::new(across(0), across(1));
         if size.abs().min_element() < SIZE_LIMITS.0 {
@@ -923,12 +1008,13 @@ impl Sketching {
     fn moved(&self, shape: [DVec2; 2], by: DVec2, snap: Snap, unit: LengthUnit) -> [DVec2; 2] {
         let [low, high] = self.side.reach;
         let [min, max] = shape.map(|end| end + by);
+        let ends = self.extent([min, max]);
         let on = |way: usize| {
             let middle = min.midpoint(max)[way];
             let pulls = [
                 (self.side.middle()[way], middle),
-                (low[way], min[way]),
-                (high[way], max[way]),
+                (low[way], ends[0][way]),
+                (high[way], ends[1][way]),
             ];
             let near = pulls.iter().filter_map(|(mark, own)| {
                 let mark = self.pulled(*own, &[*mark], snap)?;
@@ -985,6 +1071,7 @@ impl Sketching {
                 radius: size.x / 2.0,
             },
             Kind::Slot => Figure::Slot(size.to_array()),
+            Kind::Polygon => Figure::Polygon(self.manner.polygon(size.x)),
         })
     }
 
@@ -992,8 +1079,18 @@ impl Sketching {
     pub fn slot(&self) -> Option<Slot> {
         match self.figure()? {
             Figure::Slot(size) => Some(Slot::of(size.into())),
-            Figure::Rectangle(_) | Figure::Circle { .. } => None,
+            Figure::Rectangle(_) | Figure::Circle { .. } | Figure::Polygon(_) => None,
         }
+    }
+
+    /// Which ways the shape itself goes, which for a polygon is by its foot.
+    fn drawn_ways(&self) -> [DVec3; 3] {
+        let [u, v, out] = self.side.ways();
+        if self.manner.kind != Kind::Polygon {
+            return [u, v, out];
+        }
+        let up = -(u * self.foot.x + v * self.foot.y);
+        [up.cross(out), up, out]
     }
 
     /// The shape as it is to be cut or added, once it goes anywhere at all.
@@ -1006,7 +1103,7 @@ impl Sketching {
             _ => return None,
         };
         Some(Drawing {
-            ways: self.side.ways(),
+            ways: self.drawn_ways(),
             middle: self.side.place(min.midpoint(max), 0.0),
             figure: self.figure()?,
             pull,
@@ -1074,6 +1171,10 @@ impl Sketching {
             let reach = match self.manner.kind {
                 Kind::Rectangle => (off.abs() < half[across]).then_some(half[along]),
                 Kind::Circle | Kind::Slot => slot.half_at(along, off),
+                Kind::Polygon => {
+                    let span = self.polygon_in([min, max]).span(along, off);
+                    return span.map(|ends| ends.map(|end| middle[along] + end));
+                }
             };
             reach.map(|reach| [-reach, reach].map(|end| middle[along] + end))
         });
@@ -1131,6 +1232,10 @@ impl Sketching {
             Kind::Rectangle => (corners.to_vec(), corners.to_vec()),
             Kind::Circle => (placed(slot.ring(ROUND)), Vec::new()),
             Kind::Slot => (placed(slot.ring(ROUND)), placed(slot.corners().to_vec())),
+            Kind::Polygon => {
+                let corners = placed(self.polygon_in(shape).corners().collect());
+                (corners.clone(), corners)
+            }
         };
         let near = self.closed(&ring, 0.0);
         let pull = self.out();
@@ -1192,12 +1297,14 @@ impl Sketching {
                 ends: [edge, self.target(shape, way)].map(|at| place(way, at, beside)),
                 length: self.length(Number::Distance(self.side.called[way])).abs(),
                 out: None,
+                name: None,
             }
         });
         let sized = match self.manner.kind {
             _ if !self.is_sizing() => 0..0,
             Kind::Rectangle | Kind::Slot => 0..2,
             Kind::Circle => 0..1,
+            Kind::Polygon => 0..0,
         };
         let sizes = sized.map(|way| {
             let other = 1 - way;
@@ -1211,12 +1318,62 @@ impl Sketching {
                 ends: [min[way], max[way]].map(|at| place(way, at, beside)),
                 length: (max - min)[way],
                 out: Some([middle[other], beside].map(|at| place(way, middle[way], at))),
+                name: None,
             }
         });
         // One that is right on the edge has no way to go to it.
         let there = |measure: &Measure| measure.length > CLOSE;
+        let sizes = sizes.chain(self.polygon_measures(shape));
         distances.chain(sizes).filter(there).collect()
     }
+
+    /// How far a polygon is across, beside it, and how long one of its sides is, both on the far side of
+    /// the distances.
+    fn polygon_measures(&self, shape: [DVec2; 2]) -> impl Iterator<Item = Measure> {
+        let is_shown = self.manner.kind == Kind::Polygon && self.is_sizing();
+        let middle = shape[0].midpoint(shape[1]);
+        let away = DVec2::from(self.state.edges.map(|edge| match edge {
+            End::Min => 1.0,
+            End::Max => -1.0,
+        }));
+        let measures = is_shown.then(|| {
+            let seen = self.polygon_in(shape);
+            let across = seen.across();
+            let along = (across[1] - across[0]).normalize();
+            let beside = along.perp() * along.perp().dot(away).signum();
+            // Round the corner from there, for the two lines not to meet.
+            let side = seen.side_towards(along * along.dot(away).signum() - beside * 0.1);
+            let beside = beside * seen.reach_along(beside);
+            [
+                (
+                    seen.polygon.across_name(),
+                    across.map(|end| end + beside),
+                    beside,
+                ),
+                ("Side", side, side[0].midpoint(side[1])),
+            ]
+        });
+        let measures = measures.into_iter().flatten();
+        measures.map(move |(name, ends, beside)| {
+            let along = ends[1] - ends[0];
+            let way = usize::from(along.y.abs() > along.x.abs());
+            let place = |at: DVec2| self.side.place(middle + at, 0.0);
+            Measure {
+                along: self.side.called[way],
+                ends: ends.map(place),
+                length: along.length(),
+                out: Some([DVec2::ZERO, beside].map(place)),
+                name: Some(name),
+            }
+        })
+    }
+}
+
+/// Which way the foot of a polygon is that is drawn on a side: down, or on a level one towards lower Y.
+fn foot_of(side: &Side) -> DVec2 {
+    let is_up = |axis| side.called.iter().position(|called| *called == axis);
+    let up = is_up(Axis::Z).or_else(|| is_up(Axis::Y));
+    -DVec2::AXES[up.unwrap_or(1)]
 }
 
 /// Where a corner of a box is.
@@ -1303,7 +1460,15 @@ mod tests {
     /// The top of a board of 200 × 100 mm, 18 mm thick, with its corner at the origin.
     fn on_top(kind: Kind, from_middle: bool) -> Sketching {
         let mesh = board([0.0; 3], [200.0, 100.0, 18.0]);
-        drawing_on(mesh, DVec3::Z, Manner { kind, from_middle })
+        drawing_on(
+            mesh,
+            DVec3::Z,
+            Manner {
+                kind,
+                from_middle,
+                ..Manner::default()
+            },
+        )
     }
 
     fn down_at(x: f64, y: f64) -> Ray {
@@ -1477,6 +1642,184 @@ mod tests {
         assert_eq!(drawn.slot().map(Slot::is_circle), Some(true));
     }
 
+    fn polygon_on(mesh: &Mesh, out: DVec3, sides: u32) -> Sketching {
+        let manner = Manner {
+            kind: Kind::Polygon,
+            sides,
+            ..Manner::default()
+        };
+        drawing_on(mesh.clone(), out, manner)
+    }
+
+    #[test]
+    fn a_polygon_is_drawn_from_its_middle_and_stands_on_a_flat_side() {
+        let mesh = board([0.0; 3], [200.0, 100.0, 150.0]);
+        let middle = DVec3::new(100.0, 50.0, 75.0);
+        for (out, down) in [
+            (DVec3::NEG_Y, DVec3::NEG_Z),
+            (DVec3::Y, DVec3::NEG_Z),
+            (DVec3::X, DVec3::NEG_Z),
+            (DVec3::NEG_X, DVec3::NEG_Z),
+            (DVec3::Z, DVec3::NEG_Y),
+            (DVec3::NEG_Z, DVec3::NEG_Y),
+        ] {
+            for sides in [3, 5, 6] {
+                let what = format!("{sides} on {out}");
+                let mut drawn = polygon_on(&mesh, out, sides);
+                let on = middle * (DVec3::ONE - out.abs()) + middle * (out + out.abs());
+                let to = on + down.cross(out) * 21.0 + down * 6.0;
+                let onto = |at: DVec3| Ray {
+                    origin: at + out * 400.0,
+                    direction: -out,
+                };
+                drawn.grab(onto(on), false, FREE, MM);
+                drawn.drag(onto(to), FREE, MM);
+                drawn.let_go(false);
+                drawn.set_depth(10.0);
+
+                let drawing = drawn.drawing().expect("deep enough");
+                let [x, y, z] = drawing.ways;
+                assert!(y.abs_diff_eq(-down, 1e-9), "{what}: {y}");
+                assert!(x.cross(y).abs_diff_eq(z, 1e-9), "{what}");
+                assert!(drawing.middle.abs_diff_eq(on, 1e-6), "{what}");
+                let Figure::Polygon(polygon) = drawing.figure else {
+                    panic!("{what}: {:?}", drawing.figure);
+                };
+                let lies = |at: DVec3| {
+                    let off = at - on;
+                    polygon.upright().off(DVec2::new(off.dot(x), off.dot(y)))
+                };
+                assert!(lies(to).abs() < 1e-6, "{what}: goes through the pointer");
+                // It is shown just as it is going to be, with a flat side at the bottom.
+                let opening = drawn.outline(on + out * 400.0).opening;
+                assert_eq!(opening.len(), sides as usize);
+                let ends = opening.iter().flatten();
+                assert!(ends.clone().all(|at| lies(*at).abs() < 1e-6), "{what}");
+                let lowest = ends.map(|at| (*at - on).dot(down)).fold(0.0, f64::max);
+                assert!((lowest - polygon.to_flat()).abs() < 1e-6, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_numbers_of_a_polygon_go_together_about_its_middle() {
+        let snap = Snap::default();
+        let mesh = board([0.0; 3], [200.0, 100.0, 18.0]);
+        let mut drawn = polygon_on(&mesh, DVec3::Z, 6);
+        drag(&mut drawn, [60.0, 40.0], [60.3, 60.2], snap);
+        let told = [
+            Number::Across,
+            Number::Side,
+            Number::Distance(Axis::X),
+            Number::Distance(Axis::Y),
+        ];
+        assert_eq!(drawn.numbers(), told);
+        assert_eq!(values(&drawn), [40.0, 23.094011, 60.0, 40.0]);
+        drawn.set(Number::Side, 30.0);
+        assert_eq!(values(&drawn), [51.961524, 30.0, 60.0, 40.0]);
+        drawn.set(Number::Distance(Axis::X), 100.0);
+        drawn.set(Number::Distance(Axis::Y), 50.0);
+        assert_eq!(drawn.centred(), [Axis::X, Axis::Y]);
+
+        // Neither how many sides it has nor which way up it is changes that, or how far it is across.
+        drawn.set(Number::Across, 45.0);
+        for (sides, has_point_down) in [(3, false), (3, true), (12, true), (5, false)] {
+            drawn.set_manner(Manner {
+                sides,
+                has_point_down,
+                ..drawn.manner()
+            });
+            drawn.set_depth(5.0);
+            let drawing = drawn.drawing().expect("deep enough");
+            let polygon = Polygon {
+                sides,
+                across: 45.0,
+                has_point_down,
+            };
+            assert_eq!(drawing.figure, Figure::Polygon(polygon));
+            assert_eq!(drawing.middle, DVec3::new(100.0, 50.0, 18.0));
+            assert_eq!(drawn.length(Number::Side), polygon.side());
+            assert_eq!(drawn.centred(), [Axis::X, Axis::Y]);
+        }
+        // Neither of its sizes goes past what there can be of any.
+        let (least, most) = SIZE_LIMITS;
+        for number in [Number::Across, Number::Side] {
+            let (low, high) = drawn.limits(number);
+            for length in [low, high] {
+                drawn.set(number, length);
+                let sizes = [Number::Across, Number::Side].map(|number| drawn.length(number));
+                let is_in = |size: f64| (least - 1e-9..=most + 1e-9).contains(&size);
+                assert!(sizes.into_iter().all(is_in), "{number:?}: {sizes:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_triangle_is_taken_hold_of_and_pulled_to_an_edge_by_where_it_is_itself() {
+        let snap = Snap::default();
+        let mesh = board([0.0; 3], [200.0, 100.0, 18.0]);
+        let mut drawn = polygon_on(&mesh, DVec3::Z, 3);
+        // Its foot is 10 below its middle, and its point 20 above.
+        drag(&mut drawn, [60.0, 50.0], [60.0, 40.0], FREE);
+        assert_eq!(values(&drawn)[0], 30.0);
+        drawn.look(1.0, false);
+        let touched = |drawn: &Sketching, x, y| drawn.touched(down_at(x, y));
+        assert_eq!(touched(&drawn, 60.0, 65.0), Some(Touch::Shape));
+        assert_eq!(touched(&drawn, 73.0, 63.0), Some(Touch::Blank));
+        for (x, y) in [(60.0, 69.5), (50.0, 40.2)] {
+            let corner = touched(&drawn, x, y);
+            assert!(matches!(corner, Some(Touch::Corner(..))), "{corner:?}");
+        }
+        // Moved along, its point comes up to the edge and then its foot does.
+        drawn.look(4.0, false);
+        drag(&mut drawn, [60.0, 50.0], [60.0, 79.0], snap);
+        assert_eq!(values(&drawn)[3], 20.0);
+        drag(&mut drawn, [60.0, 80.0], [60.0, 11.0], snap);
+        assert_eq!(values(&drawn)[3], 10.0);
+
+        // The paper shows right up to it and nowhere in it.
+        let seen = drawn.polygon_in(drawn.state.shape.expect("a shape"));
+        let middle = DVec2::new(60.0, 10.0);
+        let paper = drawn.paper(5.0);
+        let ends = paper.iter().flatten().map(|at| at.truncate() - middle);
+        let offs = ends.map(|at| seen.off(at)).collect::<Vec<_>>();
+        assert!(offs.iter().all(|off| *off > -1e-6));
+        assert!(offs.iter().filter(|off| off.abs() < 1e-6).count() > 6);
+
+        // Standing out, it is met where it is and not beside that.
+        drawn.set_out(true);
+        drawn.set_depth(30.0);
+        let from = |x: f64, y: f64| Ray {
+            origin: DVec3::new(x, y, 500.0),
+            direction: DVec3::NEG_Z,
+        };
+        assert_eq!(drawn.grip_under(from(60.0, 25.0)), Some(452.0));
+        assert_eq!(drawn.touched(from(73.0, 24.0)), Some(Touch::Blank));
+    }
+
+    #[test]
+    fn both_sizes_of_a_polygon_show_while_it_is_dragged() {
+        let mesh = board([0.0; 3], [200.0, 100.0, 18.0]);
+        let mut drawn = polygon_on(&mesh, DVec3::Z, 6);
+        drawn.grab(down_at(60.0, 40.0), false, FREE, MM);
+        drawn.drag(down_at(60.0, 60.0), FREE, MM);
+        let named = |drawn: &Sketching| -> Vec<_> {
+            let named = drawn.measures().into_iter();
+            named
+                .filter_map(|measure| Some((measure.name?, measure.length.round())))
+                .collect()
+        };
+        assert_eq!(named(&drawn), [("Flat to flat", 40.0), ("Side", 23.0)]);
+        for measure in drawn.measures() {
+            let [from, to] = measure.ends;
+            assert!((from.distance(to) - measure.length).abs() < 1e-9);
+            assert!([from, to].iter().all(|end| (end.z - 18.0).abs() < 1e-9));
+        }
+        drawn.let_go(false);
+        assert_eq!(named(&drawn), []);
+        assert_eq!(drawn.measures().len(), 2, "only from the edges");
+    }
+
     #[test]
     fn what_is_dragged_can_be_put_back_as_it_was() {
         let snap = Snap::default();
@@ -1611,7 +1954,7 @@ mod tests {
             let edge = DVec3::new(40.0 + half.expect("a shape"), 30.0, 48.0);
             let corner = match kind {
                 Kind::Rectangle | Kind::Slot => edge + DVec3::Y * 20.0,
-                Kind::Circle => edge,
+                Kind::Circle | Kind::Polygon => edge,
             };
             assert!(
                 matches!(drawn.touched(onto(corner)), Some(Touch::Corner(at, _)) if at.z == 48.0)
@@ -1702,7 +2045,7 @@ mod tests {
             let mesh = board([0.0; 3], [600.0, 18.0, 300.0]);
             let manner = Manner {
                 kind,
-                from_middle: false,
+                ..Manner::default()
             };
             let mut drawn = drawing_on(mesh, DVec3::Z, manner);
             drag(&mut drawn, [200.0, 0.0], [230.0, 10.0], FREE);

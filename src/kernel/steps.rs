@@ -354,6 +354,7 @@ mod tests {
     use crate::viewport::floor_contact::Standing;
     use crate::viewport::joins;
     use crate::viewport::measured;
+    use crate::viewport::polygon::Polygon;
     use crate::viewport::sizes::{Listed, Sizes};
     use crate::viewport::surroundings::Surroundings;
     use crate::viewport::timber::{Mitre, Mitres, TOO_SHORT, Timber};
@@ -528,49 +529,149 @@ mod tests {
         examples
     }
 
-    /// A piece with round ends that may have a hole in one of those, and one in the middle.
-    fn link(is_drilled: bool) -> Vec<KernelCommand> {
-        let size = DVec3::new(90.0, 60.0, 10.0);
-        let draw = |cutter, on, at: [f64; 3], figure, pull| {
-            let from = vec![CutSite {
-                body: on,
-                board: None,
-            }];
-            let ways = DVec3::AXES;
-            let drawing = Drawing {
-                ways,
-                middle: at.into(),
-                figure,
-                pull: Pull::By(pull),
-            };
-            KernelCommand::CutWith(CutOut {
-                cutter,
-                from,
-                clearance: None,
-                drawn: Some(drawing.into()),
-                is_separate: true,
-                reshaped: Vec::new(),
-                rows: Vec::new(),
-            })
+    /// Something drawn on a level side of a body, which becomes a piece of its own if it stands out.
+    fn draw(
+        cutter: BodyId,
+        on: BodyId,
+        at: [f64; 3],
+        (figure, pull): (Figure, f64),
+    ) -> KernelCommand {
+        let site = CutSite {
+            body: on,
+            board: None,
         };
+        let drawing = Drawing {
+            ways: DVec3::AXES,
+            middle: at.into(),
+            figure,
+            pull: Pull::By(pull),
+        };
+        KernelCommand::CutWith(CutOut {
+            cutter,
+            from: vec![site],
+            clearance: None,
+            drawn: Some(drawing.into()),
+            is_separate: true,
+            reshaped: Vec::new(),
+            rows: Vec::new(),
+        })
+    }
+
+    /// A piece of its own with this outline that may have small holes from its top down, this far along X.
+    fn drawn_out(figure: Figure, holes: &[f64]) -> Vec<KernelCommand> {
+        let size = DVec3::new(90.0, 60.0, 10.0);
         let mut all = vec![
             cuboid(TOOL, DVec3::new(-20.0, -30.0, 0.0), size),
-            draw(
-                BODY,
-                TOOL,
-                [25.0, 0.0, 10.0],
-                Figure::Slot([80.0, 30.0]),
-                12.0,
-            ),
+            draw(BODY, TOOL, [25.0, 0.0, 10.0], (figure, 12.0)),
             KernelCommand::DeleteBody { body: TOOL },
         ];
-        if is_drilled {
-            let round = Figure::Circle { radius: 4.0 };
-            for (cutter, x) in [(BodyId(5), 50.0), (BodyId(6), 27.0)] {
-                all.push(draw(cutter, BODY, [x, 0.0, 22.0], round, -15.0));
-            }
-        }
+        let round = Figure::Circle { radius: 4.0 };
+        let holes = (5..).zip(holes);
+        all.extend(
+            holes.map(|(cutter, x)| draw(BodyId(cutter), BODY, [*x, 0.0, 22.0], (round, -15.0))),
+        );
         all
+    }
+
+    /// A piece with round ends that may have a hole in one of those, and one in the middle.
+    fn link(is_drilled: bool) -> Vec<KernelCommand> {
+        let holes: &[f64] = if is_drilled { &[50.0, 27.0] } else { &[] };
+        drawn_out(Figure::Slot([80.0, 30.0]), holes)
+    }
+
+    #[test]
+    fn a_piece_with_equal_sides_keeps_them_equal_at_every_size() {
+        for (sides, has_point_down, turns, holes) in [
+            (3, false, vec![], &[25.0][..]),
+            (3, true, vec![turn(Axis::X, 90.0)], &[25.5]),
+            (4, false, vec![turn(Axis::Z, 30.0)], &[]),
+            (
+                5,
+                false,
+                vec![turn(Axis::Y, 90.0), turn(Axis::X, 20.0)],
+                &[27.0],
+            ),
+            (
+                6,
+                false,
+                vec![turn(Axis::X, -90.0), turn(Axis::Y, 30.0)],
+                &[25.0],
+            ),
+            (
+                12,
+                true,
+                vec![turn(Axis::Z, 30.0), turn(Axis::Y, 20.0)],
+                &[],
+            ),
+        ] {
+            let drawn = Polygon {
+                sides,
+                across: 30.0,
+                has_point_down,
+            };
+            let commands = drawn_out(Figure::Polygon(drawn), holes);
+            let body = made_of(&commands, &turns);
+            let sizes = Sizes::of(&body.mesh, &body.contact);
+            assert!(sizes.listed().iter().flatten().all(|size| size.can_change));
+            let middle_at = |body: &Body| {
+                let own = OwnBox::of(&body.mesh, &body.contact);
+                let polygon = own.polygon.expect("equal sides");
+                let at = own.middle_of(polygon).extend(own.reach[0].z);
+                (polygon, own.frame.to_world(at))
+            };
+            let (before, was) = middle_at(&body);
+            assert!((before.across - 30.0).abs() < 1e-9);
+            let numbers = |body: &Body| {
+                let faces = body.shape.names.faces.values().copied();
+                faces.collect::<BTreeSet<_>>()
+            };
+            for axis in [Axis::X, Axis::Y] {
+                for factor in [1.7, 0.8] {
+                    let what = format!("{axis:?} {factor} {drawn:?} after {turns:?}");
+                    let change = Change::Resize {
+                        size: Size::Across(axis),
+                        called: axis,
+                        length: sizes.own.size(axis) * factor,
+                    };
+                    let other = after(&body, &[change]);
+                    let (polygon, is) = middle_at(&other);
+                    assert_eq!(
+                        (polygon.sides, polygon.has_point_down),
+                        (sides, has_point_down)
+                    );
+                    assert!((polygon.across - 30.0 * factor).abs() < 1e-9, "{what}");
+                    let drilled = holes.len() as f64 * PI * 16.0;
+                    let volume = (polygon.area() - drilled) * 12.0;
+                    let is_volume = other.shape.solid.volume();
+                    assert!((is_volume - volume).abs() < 1e-6 * volume, "{what}");
+                    // It only goes up, for as much as it takes to stay on what it lies on.
+                    assert!((is - was).truncate().length() < 1e-9, "{what}");
+                    let lowest = [&body, &other].map(|body| body.contact.bounds[0].z);
+                    assert!((lowest[0] - lowest[1]).abs() < 1e-9, "{what}: {lowest:?}");
+                    assert_eq!(numbers(&other), numbers(&body), "{what}");
+                }
+            }
+            assert_shown_as_made(&commands, &turns);
+        }
+    }
+
+    #[test]
+    fn what_only_looks_like_a_polygon_still_has_sizes_of_its_own() {
+        let square = drawn_out(Figure::Rectangle([30.0, 30.0]), &[]);
+        let nut = Polygon {
+            sides: 6,
+            across: 30.0,
+            has_point_down: false,
+        };
+        // One that is not as it was drawn any more, with a corner gone.
+        let mut cut = drawn_out(Figure::Polygon(nut), &[]);
+        let notch = Figure::Rectangle([10.0, 10.0]);
+        cut.push(draw(BodyId(5), BODY, [40.0, 0.0, 22.0], (notch, -15.0)));
+        for (commands, is_even) in [(square, false), (cut, true)] {
+            let body = made(&commands);
+            assert!(body.mesh.polygon.is_none());
+            assert_eq!(body.shape.names.polygon.is_some(), is_even);
+        }
     }
 
     #[test]

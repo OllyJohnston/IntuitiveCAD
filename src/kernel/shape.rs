@@ -16,6 +16,7 @@ use crate::viewport::changes::{End, Size, rise};
 use crate::viewport::finish::{Coat, Finish};
 use crate::viewport::frame::{Frame, OwnBox};
 use crate::viewport::mirror::{is_reflected, reflection};
+use crate::viewport::polygon::{Polygon, SIDES};
 use crate::viewport::rotation::Rotation;
 use crate::viewport::slot::Slot;
 use crate::viewport::stretch::Stretch;
@@ -93,6 +94,21 @@ impl Shape {
         let edges = edges.into_iter().collect::<Result<Vec<_>, _>>();
         let solid = swept(&edges.map_err(explain)?, height)?;
         Ok(Self::painted(solid, color))
+    }
+
+    /// A flat piece with equal sides around the Z axis, moved by `foot`.
+    pub fn polygon(polygon: Polygon, foot: DVec3, height: f64, color: Vec3) -> Outcome<Self> {
+        if !SIDES.contains(&polygon.sides) {
+            return Err(format!("{} sides are not possible.", polygon.sides));
+        }
+        [polygon.across, polygon.side()]
+            .into_iter()
+            .try_for_each(check_length)?;
+        let corners = polygon.upright().corners();
+        let corners: Vec<_> = corners.map(|at| foot + at.extend(0.0)).collect();
+        let mut shape = Self::prism(&corners, DVec3::Z * height, color)?;
+        shape.names.polygon = Some(polygon);
+        Ok(shape)
     }
 
     pub fn prism(outline: &[DVec3], sweep: DVec3, color: Vec3) -> Outcome<Self> {
@@ -329,6 +345,7 @@ impl Shape {
             Size::Along(axis, end) => sharp.with_side_moved(own, axis, end, length),
             Size::Stretched(axis, end) => sharp.remade(&Stretch::new(own, axis, end, length)),
             Size::Diameter(axis) => sharp.with_diameter(own, axis, length),
+            Size::Across(_) => sharp.with_even_sides_moved(own, size, length),
         })
     }
 
@@ -709,6 +726,8 @@ pub struct Names {
     pub edges: HashMap<u64, u32>,
     /// What was drawn out of the body since it was made, by the numbers of faces of it.
     pub raised: Vec<Raised>,
+    /// What it was drawn as along its own Z, if that was a polygon.
+    pub polygon: Option<Polygon>,
 }
 
 /// A shape that stands out of a body as part of the same piece.

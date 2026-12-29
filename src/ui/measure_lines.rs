@@ -43,7 +43,11 @@ pub fn show(
                 painter.line_segment(line, Stroke::new(width, color));
             }
         }
-        let text = unit.describe(measure.length);
+        let length = unit.describe(measure.length);
+        let text = match measure.name {
+            Some(name) => format!("{name} {length}"),
+            None => length,
+        };
         let beside = beside(from, to);
         let mut label = DragLabel::place(ctx, beside, Align2::LEFT_CENTER, color, text, room);
         // Seen along the way out, there is no telling which way that is.

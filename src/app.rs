@@ -1882,6 +1882,9 @@ impl Session {
                         if let Some((number, length)) = entered.typed {
                             digging.set(number, length);
                         }
+                        if let Some(polygon) = entered.polygon {
+                            digging.set_polygon(polygon);
+                        }
                         is_edit_done = entered.is_done;
                         if entered.is_cancelled {
                             self.selection.end_edit();
@@ -3836,6 +3839,7 @@ fn dug_out(
         also,
         is_round: digging.is_round(),
         slot: digging.slot(),
+        polygon: digging.polygon(),
         is_through: digging.is_through(),
         is_slanted: digging.is_slanted(),
         values: values.collect(),

@@ -26,6 +26,7 @@ pub mod mirror;
 pub mod navigation;
 pub mod outline;
 pub mod picking;
+pub mod polygon;
 pub mod renderer;
 pub mod rings;
 pub mod rotation;

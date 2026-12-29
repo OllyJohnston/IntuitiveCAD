@@ -312,6 +312,11 @@ impl Carried {
                 let rise = slope(self.own.frame.direction(about)) * outwards.z;
                 snap.round(before + by.dot(outwards) * 2.0 / (1.0 + rise), unit)
             }
+            Size::Across(_) => {
+                // How far that side goes for each millimetre that the size grows.
+                let shift = side.size.goes_out(&self.own, outwards);
+                snap.round(before + by.dot(outwards) / shift, unit)
+            }
         };
         let least = side.size.kept(&self.own).taken() + SIZE_LIMITS.0;
         let least = side.least.max(least);

@@ -46,21 +46,39 @@ impl Sketching {
         let is_round = hole.round_about(&own) == Some(Axis::Z);
         let kind = if is_round {
             Kind::Circle
-        } else if hole.is_slot {
+        } else if hole.is_slot() {
             Kind::Slot
+        } else if hole.polygon().is_some() {
+            Kind::Polygon
         } else {
             Kind::Rectangle
         };
-        let middle = side.lay(own.middle());
         let half = across(&own, &side).map(|(axis, _)| size[axis as usize] / 2.0);
         let half = if is_round {
             DVec2::splat(size.x / 2.0)
         } else {
             DVec2::from(half)
         };
+        let (middle, half) = match hole.polygon() {
+            Some(polygon) => {
+                let middle = own.middle_of(polygon).extend(own.reach[0].z);
+                let half = DVec2::splat(polygon.across / 2.0);
+                (own.frame.to_world(middle), half)
+            }
+            None => (own.middle(), half),
+        };
+        let middle = side.lay(middle);
         let shape = [middle - half, middle + half];
         let out = size.z;
-        let manner = Manner { kind, from_middle };
+        let mut manner = Manner {
+            kind,
+            from_middle,
+            ..Manner::default()
+        };
+        if let Some(polygon) = hole.polygon() {
+            manner.sides = polygon.sides;
+            manner.has_point_down = polygon.has_point_down;
+        }
         let ids = (hole.body, hole.cutter);
         let near = own.middle();
         let mut drawn = Self::start(ids, side, whole, near, manner);
@@ -70,6 +88,12 @@ impl Sketching {
             is_out: true,
             ..drawn.state
         };
+        // It lies the way that it was drawn, wherever that is by now.
+        if kind == Kind::Polygon {
+            let [u, v, _] = drawn.side.ways();
+            let foot = -own.frame.direction(Axis::Y);
+            drawn.foot = DVec2::new(foot.dot(u), foot.dot(v));
+        }
         drawn.measure_from_nearest();
         drawn.original = Some(Original {
             hole: hole.into(),
@@ -88,9 +112,9 @@ impl Sketching {
     /// How high up the shape is.
     pub fn height(&self) -> Option<Height> {
         let [min, max] = self.state.shape?;
-        let [u, v, _] = self.side.ways();
+        let [u, v, _] = self.drawn_ways();
         // From its middle down to the lowest point of the outline, at the same distance from the side.
-        let down = self.figure()?.reach_along(DVec2::new(u.z, v.z));
+        let down = self.figure()?.reach_along(-DVec2::new(u.z, v.z));
         let ends = [0.0, self.out()].map(|out| self.side.place(min.midpoint(max), out).z);
         Some(Height {
             above_floor: ends[0].min(ends[1]) - down,
@@ -135,18 +159,30 @@ impl Sketching {
             }
         };
         set(Axis::Z, out, out - original.out);
-        if self.manner.kind != Kind::Circle {
-            for (axis, way) in across(own, &self.side) {
-                set(axis, after[way], after[way] - before[way]);
+        let is_wider = (after - before).x.abs() > NOTHING;
+        let mut polygon = None;
+        match self.manner.kind {
+            Kind::Rectangle | Kind::Slot => {
+                for (axis, way) in across(own, &self.side) {
+                    set(axis, after[way], after[way] - before[way]);
+                }
             }
-        } else if (after - before).x.abs() > NOTHING {
-            sizes.push((Size::Diameter(Axis::Z), after.x));
+            Kind::Circle if is_wider => sizes.push((Size::Diameter(Axis::Z), after.x)),
+            Kind::Circle => {}
+            Kind::Polygon => {
+                let now = hole.polygon().and_then(|old| {
+                    let across = if is_wider { after.x } else { old.across };
+                    let now = self.manner.polygon(across);
+                    (now != old).then_some(now)
+                });
+                polygon = now;
+            }
         }
         let was = original.shape[0].midpoint(original.shape[1]);
         let was = self.side.place(was, original.out / 2.0);
         let by = self.side.place(min.midpoint(max), out / 2.0) - was - grown;
         let is_moved = by.abs().max_element() > NOTHING;
-        if !is_moved && sizes.is_empty() {
+        if !is_moved && sizes.is_empty() && polygon.is_none() {
             return None;
         }
         let by = if is_moved { by } else { DVec3::ZERO };
@@ -154,7 +190,8 @@ impl Sketching {
             // It was drawn before it was turned.
             by: hole.turn.transpose() * by,
             sizes,
-            clearance: None,
+            polygon,
+            ..Reshape::default()
         };
         Some(asked_of(hole, HoleEdit::Reshape(reshape)))
     }
@@ -188,6 +225,7 @@ mod tests {
     use crate::viewport::drawing::{Drawing, Figure};
     use crate::viewport::mirror::Mirror;
     use crate::viewport::picking::Ray;
+    use crate::viewport::polygon::Polygon;
     use crate::viewport::rotation::Rotation;
 
     const MM: LengthUnit = LengthUnit::Millimetre;
@@ -260,6 +298,16 @@ mod tests {
         }
     }
 
+    fn middle_of(hole: &Hole) -> DVec3 {
+        let own = OwnBox::of(&hole.mesh, &hole.contact);
+        let Some(polygon) = hole.polygon() else {
+            return own.middle();
+        };
+        let level = own.reach[0].z.midpoint(own.reach[1].z);
+        let middle = own.middle_of(polygon).extend(level);
+        own.frame.to_world(middle)
+    }
+
     fn started(modeler: &mut Modeler) -> Sketching {
         let mut drawn = Sketching::change(found(modeler), false).expect("it stands out");
         drawn.look(3.0, false);
@@ -276,6 +324,11 @@ mod tests {
 
     const BLOCK: Figure = Figure::Rectangle([10.0, 6.0]);
     const SLOT: Figure = Figure::Slot([10.0, 6.0]);
+    const TRIANGLE: Figure = Figure::Polygon(Polygon {
+        sides: 3,
+        across: 9.0,
+        has_point_down: false,
+    });
 
     #[test]
     fn every_number_of_a_shape_can_be_typed() {
@@ -326,7 +379,7 @@ mod tests {
             vec![turn(Axis::X, 30.0), turn(Axis::Z, 45.0), flip(Axis::Z)],
         ];
         for later in laters {
-            for figure in [BLOCK, Figure::Circle { radius: 4.0 }, SLOT] {
+            for figure in [BLOCK, Figure::Circle { radius: 4.0 }, SLOT, TRIANGLE] {
                 let what = format!("{figure:?} {later:?}");
                 let mut modeler = rail(figure, later.clone());
                 let mut drawn = started(&mut modeler);
@@ -339,12 +392,56 @@ mod tests {
                 let expected = drawn.side.place(min.midpoint(max), 15.5);
                 carry_out(&mut modeler, drawn.command().expect("changed"));
                 let made = found(&mut modeler);
-                let own = OwnBox::of(&made.mesh, &made.contact);
-                let is = own.middle();
+                let is = middle_of(&made);
                 assert!(is.abs_diff_eq(expected, 1e-3), "{what}: {is} {expected}");
                 let again = started(&mut modeler);
                 assert!((again.length(first) - 12.0).abs() < 1e-3, "{what}");
                 assert!((again.depth() - 31.0).abs() < 1e-3, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_polygon_gets_other_sides_and_the_other_way_up_just_as_shown() {
+        let turn = |axis, degrees| KernelCommand::RotateBody {
+            body: RAIL,
+            rotation: Rotation::new(axis, degrees, None).expect("a turn"),
+        };
+        let flip = |axis| KernelCommand::MirrorBody {
+            body: RAIL,
+            copy: None,
+            mirror: Mirror { axis, by: 0.0 },
+        };
+        let laters = [
+            vec![],
+            vec![turn(Axis::X, 90.0)],
+            vec![flip(Axis::Z), turn(Axis::X, 30.0)],
+            vec![turn(Axis::Z, 45.0), flip(Axis::Y)],
+        ];
+        for later in laters {
+            let mut modeler = rail(TRIANGLE, later.clone());
+            for (sides, has_point_down) in [(3, true), (5, true), (5, false), (6, false)] {
+                let what = format!("{sides} {has_point_down} {later:?}");
+                let mut drawn = started(&mut modeler);
+                assert_eq!(drawn.manner().kind, Kind::Polygon);
+                drawn.set_manner(Manner {
+                    sides,
+                    has_point_down,
+                    ..drawn.manner()
+                });
+                assert!((drawn.length(Number::Across) - 9.0).abs() < 1e-6, "{what}");
+                let shown = drawn.outline(DVec3::X * 900.0);
+                let shown: Vec<_> = shown.foot.iter().chain(&shown.inside).flatten().collect();
+                carry_out(&mut modeler, drawn.command().expect("changed"));
+                let made = found(&mut modeler);
+                let corners = made.mesh.vertices.iter();
+                let corners: Vec<_> = corners.map(|corner| corner.position.as_dvec3()).collect();
+                let has = |all: &[DVec3], one: DVec3| {
+                    all.iter().any(|other| other.abs_diff_eq(one, 1e-3))
+                };
+                assert!(shown.iter().all(|at| has(&corners, **at)), "{what}");
+                let shown: Vec<_> = shown.into_iter().copied().collect();
+                assert!(corners.iter().all(|at| has(&shown, *at)), "{what}");
             }
         }
     }
@@ -399,7 +496,7 @@ mod tests {
         };
         // On its edge, and with the shape sloping up and down.
         let turns = [(Axis::X, 45.0), (Axis::Y, -30.0), (Axis::Y, 30.0)];
-        let figures = [BLOCK, Figure::Circle { radius: 4.0 }, SLOT];
+        let figures = [BLOCK, Figure::Circle { radius: 4.0 }, SLOT, TRIANGLE];
         for (figure, turn) in figures.iter().flat_map(|on| turns.map(|turn| (*on, turn))) {
             let mut modeler = rail(figure, [turned(turn)]);
             let mut drawn = started(&mut modeler);

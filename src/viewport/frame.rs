@@ -1,11 +1,12 @@
 //! Which way a body's own sides look, which is not along the axes once it has been turned.
 
-use glam::{DMat3, DVec3};
+use glam::{DMat3, DVec2, DVec3};
 
 use super::axes::Axis;
 use super::changes::{End, rounding};
 use super::floor_contact::FloorContact;
 use super::mesh::{Mesh, bounds_of};
+use super::polygon::Polygon;
 use super::round::Round;
 use super::slot::RoundEnds;
 use super::timber::Mitres;
@@ -142,6 +143,9 @@ pub struct OwnBox {
     pub standing_out: [DVec3; 2],
     /// Which ends of the body are round, which they stay when it gets another size.
     pub round_ends: Option<RoundEnds>,
+    /// What the body looks like along its own Z, if it has equal sides all round. Those stay equal when it
+    /// gets another size.
+    pub polygon: Option<Polygon>,
 }
 
 impl OwnBox {
@@ -152,9 +156,10 @@ impl OwnBox {
         let own = Self::around(mesh, contact);
         let mitres = Mitres::of(mesh, own.frame, own.reach);
         Self {
-            mitres: mitres.filter(|mitres| !mitres.is_square()),
+            mitres: mitres.filter(|mitres| !mitres.is_square() && mesh.polygon.is_none()),
             standing_out: mesh.standing_out,
             round_ends: mesh.round_ends,
+            polygon: mesh.polygon,
             ..own
         }
     }
@@ -178,6 +183,7 @@ impl OwnBox {
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
             round_ends: None,
+            polygon: None,
         })
     }
 
@@ -189,6 +195,7 @@ impl OwnBox {
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
             round_ends: None,
+            polygon: None,
         }
     }
 
@@ -234,6 +241,28 @@ impl OwnBox {
             End::Max => opposite + length,
         };
         self
+    }
+
+    /// Where the middle of a polygon is that just fits into the box, as seen in its frame. That is not
+    /// always halfway up.
+    pub fn middle_of(&self, polygon: Polygon) -> DVec2 {
+        self.reach[0].truncate() - polygon.upright().bounds()[0]
+    }
+
+    /// The same box with a polygon of another size about the same middle, and just as high up.
+    pub fn with_polygon(mut self, before: Polygon, sized: Polygon) -> Self {
+        let middle = self.middle_of(before);
+        for (corner, end) in self.reach.iter_mut().zip(sized.upright().bounds()) {
+            *corner = (middle + end).extend(corner.z);
+        }
+        let down = |axis| -self.frame.direction(axis).z;
+        let down = DVec2::new(down(Axis::X), down(Axis::Y));
+        let [before, after] = [before, sized].map(|own| own.upright().reach_along(down));
+        Self {
+            frame: self.frame.moved(DVec3::Z * (after - before)),
+            polygon: Some(sized),
+            ..self
+        }
     }
 
     /// The corner at these ends.
@@ -375,6 +404,7 @@ mod tests {
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
             round_ends: None,
+            polygon: None,
             frame: Frame::default().turned(turn(Axis::X, 30.0) * turn(Axis::Z, 200.0), DVec3::ONE),
             reach: [DVec3::new(-3.0, 0.0, 2.0), DVec3::new(8.0, 5.0, 4.0)],
         };

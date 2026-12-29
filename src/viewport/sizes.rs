@@ -140,6 +140,9 @@ impl Sizes {
         let round = round_faces(mesh);
         let sides = Axis::ALL.into_iter().flat_map(|axis| match &across {
             Some(across) if across.about != axis => across.sides(&own, axis),
+            _ if own.polygon.is_some() && axis != Axis::Z => {
+                sides_across(&own, axis, called[axis as usize])
+            }
             _ => {
                 let called = called[axis as usize];
                 let side = |end| side_at(mesh, &round, &own, axis, called, end);
@@ -199,9 +202,10 @@ impl Sizes {
                 _ => {
                     let own = self.own_axis(axis);
                     let end = self.upper_end(own);
-                    let is_there = |size: &Size| *size == Size::Stretched(own, end);
+                    let others = [Size::Stretched(own, end), Size::Across(own)];
                     let mut sizes = self.sides.iter().map(|side| side.size);
-                    sizes.find(is_there).unwrap_or(Size::Along(own, end))
+                    let other = sizes.find(|size| others.contains(size));
+                    other.unwrap_or(Size::Along(own, end))
                 }
             };
             Some(Listed {
@@ -333,6 +337,28 @@ fn side_at(
         middle,
         least,
     })
+}
+
+/// The ways to pull a body with equal sides wider along one of the axes across it.
+fn sides_across(own: &OwnBox, axis: Axis, called: Axis) -> Vec<Side> {
+    let is_lying = own.frame.direction(Axis::Z).z.abs() < 1.0 - ROUNDING;
+    let sides = End::ALL.into_iter().filter_map(|end| {
+        let outwards = own.frame.outwards(axis, end);
+        // One that lies on something stays on it.
+        let is_underneath = is_lying && outwards.z < -ROUNDING;
+        let middle = own.polygon.map(|polygon| own.middle_of(polygon))?;
+        let mut at = middle.extend(own.reach[0].midpoint(own.reach[1]).z);
+        at[axis as usize] = own.reach[end as usize][axis as usize];
+        (!is_underneath).then(|| Side {
+            size: Size::Across(axis),
+            axis: called,
+            end,
+            outwards,
+            middle: own.frame.to_world(at),
+            least: 0.0,
+        })
+    });
+    sides.collect()
 }
 
 /// The middle of the largest face that looks this way and is all where it should be, as the middle

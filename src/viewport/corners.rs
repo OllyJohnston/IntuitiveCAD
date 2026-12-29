@@ -10,6 +10,8 @@ use super::mesh::Mesh;
 
 /// Points closer than this many millimetres are the same.
 const SAME_POINT: f64 = 1e-5;
+/// Two lengths this near to each other are the same, in millimetres.
+const SAME_LENGTH: f64 = 1e-4;
 /// The sine of the widest angle between two directions that count as the same.
 pub(super) const SAME_WAY: f64 = 1e-6;
 /// An angle this near to a square corner, a straight line or nothing, in degrees, is one.
@@ -31,6 +33,31 @@ pub struct Corner {
     axes: [DVec3; 2],
 }
 
+/// Puts those together that go all round a shape with equal sides, as one of them says it all.
+pub fn all_round(mut left: Vec<Corner>) -> Vec<Vec<Corner>> {
+    let mut groups = Vec::new();
+    while !left.is_empty() {
+        let mut group = vec![left.remove(0)];
+        let mut others = left.clone();
+        let mut next = 0;
+        while let Some(corner) = group.get(next).copied() {
+            let (like, unlike): (Vec<_>, _) =
+                others.into_iter().partition(|other| corner.is_like(other));
+            group.extend(like);
+            others = unlike;
+            next += 1;
+        }
+        let beside = |corner: &Corner| group.iter().filter(|on| corner.is_like(on)).count();
+        if group.iter().all(|corner| beside(corner) == 2) {
+            left = others;
+        } else {
+            group.truncate(1);
+        }
+        groups.push(group);
+    }
+    groups
+}
+
 impl Corner {
     /// Every corner of a body that says something about a slope.
     pub fn of(body: &Mesh) -> Vec<Self> {
@@ -41,6 +68,15 @@ impl Corner {
             others.filter_map(move |second| Self::between(first, sticks_out, second))
         });
         pairs.filter(|corner| !corner.is_plain()).collect()
+    }
+
+    /// Whether another one is at the far end of one of its edges, with the same angle and equal edges.
+    fn is_like(&self, other: &Self) -> bool {
+        self.face.distance_squared(other.face) < SAME_WAY * SAME_WAY
+            && self.is_inward == other.is_inward
+            && (self.degrees() - other.degrees()).abs() < PLAIN
+            && (self.reach - other.reach).abs() < SAME_LENGTH
+            && (self.at.distance(other.at) - self.reach).abs() < SAME_LENGTH
     }
 
     /// Where two edges meet, if they are of the same flat side. `sticks_out` is of the first one.

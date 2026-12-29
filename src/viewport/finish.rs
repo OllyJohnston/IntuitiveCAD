@@ -270,6 +270,7 @@ mod tests {
             mitres: None,
             standing_out: [DVec3::ZERO; 2],
             round_ends: None,
+            polygon: None,
         }
     }
 

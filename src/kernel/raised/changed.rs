@@ -21,6 +21,7 @@ use crate::viewport::changes::{End, Size};
 use crate::viewport::drawing::{Drawing, Figure, Pull};
 use crate::viewport::frame::OwnBox;
 use crate::viewport::mirror::Mirror;
+use crate::viewport::polygon::Polygon;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::side::Side;
 
@@ -149,7 +150,7 @@ fn a_tenon_can_go_somewhere_else_and_be_another_size_in_one_step() {
             (Size::Along(Axis::X, End::Max), 50.0),
             (Size::Along(Axis::Z, End::Max), 60.0),
         ],
-        clearance: None,
+        ..Reshape::default()
     });
     let edit = asked_of(&tenon, edit);
     let steps = modeler.past().rows.len();
@@ -358,7 +359,7 @@ fn a_slot_that_stands_out_becomes_a_circle_and_a_slot_again_and_is_repeated_and_
     };
     for [x, y] in [[8.0, 8.0], [8.0, 26.0], [10.0, 10.0], [24.0, 10.0]] {
         let found = look(&mut modeler);
-        assert!(found.is_slot, "{x} x {y}");
+        assert!(found.is_slot(), "{x} x {y}");
         let edit = asked_of(&found, sized(&[(Axis::X, x), (Axis::Y, y)]));
         do_all(&mut modeler, [edit]);
         assert_volume(&modeler, VOLUME + area([x, y]) * 5.0);
@@ -376,6 +377,125 @@ fn a_slot_that_stands_out_becomes_a_circle_and_a_slot_again_and_is_repeated_and_
     assert_volume(&modeler, VOLUME + 3.0 * area([24.0, 12.0]) * 5.0);
     do_all(&mut modeler, [removed(&found)]);
     assert_volume(&modeler, VOLUME);
+}
+
+fn polygon(sides: u32, across: f64, has_point_down: bool) -> Polygon {
+    Polygon {
+        sides,
+        across,
+        has_point_down,
+    }
+}
+
+#[test]
+fn a_polygon_that_stands_out_goes_by_its_own_foot_however_its_board_was_turned_or_mirrored() {
+    for is_mirrored in [false, true] {
+        let mut modeler = rail(0.0);
+        let first = polygon(3, 12.0, false);
+        let drawing = on_end(&modeler, Figure::Polygon(first), 5.0);
+        do_all(&mut modeler, [draw(TOOL, drawing, WHOLE, false)]);
+        assert_volume(&modeler, VOLUME + first.area() * 5.0);
+        let flipped = is_mirrored.then(|| mirrored(None, Axis::Z, 0.0));
+        do_all(&mut modeler, flipped);
+        do_all(&mut modeler, [turned(RAIL, Axis::X, 90.0)]);
+        let look = |modeler: &mut Modeler| {
+            let (at, up) = tip_of(modeler, RAIL);
+            shape(modeler, RAIL, at.to_array(), up)
+        };
+        let lie = |found: &Hole| {
+            let own = OwnBox::of(&found.mesh, &found.contact);
+            let polygon = found.polygon().expect("still one");
+            let at = own.middle_of(polygon).extend(own.reach[0].z);
+            (own.frame.to_world(at), -own.frame.direction(Axis::Y))
+        };
+        let (middle, foot) = lie(&look(&mut modeler));
+        // It was towards the bottom of the board, or then towards the top.
+        let expected = if is_mirrored { DVec3::NEG_Y } else { DVec3::Y };
+        assert!(foot.abs_diff_eq(expected, 1e-9), "{foot}");
+        for next in [
+            polygon(3, 12.0, true),
+            polygon(5, 16.0, true),
+            polygon(6, 10.0, false),
+        ] {
+            let found = look(&mut modeler);
+            let edit = HoleEdit::Reshape(Reshape {
+                sizes: vec![(Size::Along(Axis::Z, End::Max), 8.0)],
+                polygon: Some(next),
+                ..Reshape::default()
+            });
+            do_all(&mut modeler, [asked_of(&found, edit)]);
+            assert_volume(&modeler, VOLUME + next.area() * 8.0);
+            let found = look(&mut modeler);
+            assert_eq!(found.polygon(), Some(next));
+            let (at, down) = lie(&found);
+            assert!(at.abs_diff_eq(middle, 1e-6), "{next:?}: {at} {middle}");
+            assert!(down.abs_diff_eq(foot, 1e-9));
+            // As far as it goes that way, there is a point or a flat side.
+            let is_on = |far: f64| {
+                let at = middle + foot * far + drawing.ways[2] * 4.0;
+                let body = modeler.body(RAIL).expect("there");
+                body.shape.solid.contains(at)
+            };
+            let reach = -next.upright().bounds()[0].y;
+            assert!(is_on(reach - 0.1) && !is_on(reach + 0.1), "{next:?}");
+        }
+        let found = look(&mut modeler);
+        let row = HoleEdit::Repeat(HoleRow {
+            more: 2,
+            by: DVec3::Y * 15.0,
+        });
+        let last = polygon(6, 10.0, false).area() * 8.0;
+        do_all(&mut modeler, [asked_of(&found, row)]);
+        assert_volume(&modeler, VOLUME + 3.0 * last);
+        // They all change together, and go together.
+        let found = look(&mut modeler);
+        let next = polygon(3, 9.0, true);
+        let edit = HoleEdit::Reshape(Reshape {
+            polygon: Some(next),
+            ..Reshape::default()
+        });
+        do_all(&mut modeler, [asked_of(&found, edit)]);
+        assert_volume(&modeler, VOLUME + 3.0 * next.area() * 8.0);
+        let found = look(&mut modeler);
+        do_all(&mut modeler, [removed(&found)]);
+        assert_volume(&modeler, VOLUME);
+    }
+}
+
+#[test]
+fn a_hole_in_a_separate_polygon_stays_where_it_is_when_that_gets_another_size() {
+    let mut modeler = rail(0.0);
+    let nut = Figure::Polygon(polygon(5, 40.0, false));
+    let nut = on_top([60.0, 40.0, 18.0], nut, 12.0);
+    let on_nut = CutSite {
+        body: TOOL,
+        board: None,
+    };
+    let drill = on_top([63.0, 40.0, 30.0], Figure::Circle { radius: 4.0 }, -12.0);
+    let wider = KernelCommand::ResizeBody {
+        body: TOOL,
+        size: Size::Across(Axis::Y),
+        called: Axis::Y,
+        length: 60.0,
+        keeps_raised: true,
+    };
+    let edits = [
+        draw(TOOL, nut, WHOLE, true),
+        draw(BodyId(20), drill, on_nut, false),
+        turned(TOOL, Axis::X, 90.0),
+        wider,
+    ];
+    do_all(&mut modeler, edits);
+    let own = modeler.body(TOOL).expect("there");
+    let own = OwnBox::of(&own.mesh, &own.contact);
+    let middle = own.middle_of(own.polygon.expect("equal sides"));
+    let hole = modeler.holes_of(TOOL)[0]
+        .removed
+        .cutter()
+        .own_box()
+        .middle();
+    let hole = own.frame.to_own(hole).truncate() - middle;
+    assert!(hole.abs_diff_eq(DVec2::new(3.0, 0.0), 1e-6), "{hole}");
 }
 
 #[test]
@@ -434,7 +554,7 @@ fn moving_a_tenon_of_a_flipped_and_turned_rail_goes_the_right_way() {
     let edit = HoleEdit::Reshape(Reshape {
         by: tenon.turn.transpose() * across * 5.0,
         sizes: vec![(Size::Along(Axis::X, End::Max), 45.0)],
-        clearance: None,
+        ..Reshape::default()
     });
     let (tip, _) = tip_of(&modeler, RAIL);
     do_all(&mut modeler, [asked_of(&tenon, edit)]);

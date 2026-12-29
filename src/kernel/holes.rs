@@ -112,7 +112,7 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
         row,
         clearance: hole.clearance,
         turn: hole.removed.turn(),
-        is_slot: hole.is_slot,
+        figure: hole.figure,
         mesh: cutter.mesh.clone(),
         contact: cutter.contact.clone(),
         around: around.collect::<Result<_, _>>().map_err(explain)?,
@@ -334,7 +334,7 @@ mod tests {
         let edit = HoleEdit::Reshape(Reshape {
             by: DVec3::new(50.0, 0.0, 0.0),
             sizes: vec![(Size::Diameter(Axis::Z), 30.0)],
-            clearance: None,
+            ..Reshape::default()
         });
         let steps = modeler.past().rows.len();
         // Trying it changes nothing.
@@ -388,7 +388,7 @@ mod tests {
                 row: Vec::new(),
                 clearance: None,
                 turn: own.removed.turn(),
-                is_slot: own.is_slot,
+                figure: own.figure,
                 mesh: Mesh::default(),
                 contact: modeler.body(body).expect("there").contact.clone(),
                 around: Vec::new(),
@@ -514,7 +514,7 @@ mod tests {
             let reshape = Reshape {
                 by: on.turn.transpose() * by,
                 sizes: vec![(Size::Diameter(Axis::Z), 16.0)],
-                clearance: None,
+                ..Reshape::default()
             };
             do_all(&mut modeler, [change(&on, HoleEdit::Reshape(reshape))]);
             let now = place(&modeler).solid.center();
@@ -595,6 +595,7 @@ mod tests {
             by: DVec3::Z * 30.0,
             sizes: vec![(Size::Along(Axis::Z, End::Max), 12.0)],
             clearance: Some(0.5),
+            ..Reshape::default()
         });
         do_all(&mut modeler, [change(&on, edit)]);
         assert_close(slot(&modeler), 6.5 * 80.0 * 13.0);
@@ -712,7 +713,7 @@ mod tests {
         let edit = HoleEdit::Reshape(Reshape {
             by: DVec3::Y * 10.0,
             sizes: vec![(Size::Diameter(Axis::Z), 10.0)],
-            clearance: None,
+            ..Reshape::default()
         });
         do_all(&mut modeler, [change(&last, edit)]);
         for body in [FIRST, SECOND] {
@@ -993,7 +994,7 @@ mod tests {
         let edit = HoleEdit::Reshape(Reshape {
             by: DVec3::ZERO,
             sizes: vec![(Size::Diameter(Axis::Z), 16.0)],
-            clearance: None,
+            ..Reshape::default()
         });
         do_all(&mut modeler, [change(&on, edit)]);
         assert!(is_round_at(&modeler, 98.5) && !is_round_at(&modeler, 68.5));

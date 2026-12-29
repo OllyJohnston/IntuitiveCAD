@@ -14,7 +14,8 @@ use super::protocol::{
 use super::shape::{Outcome, Shape};
 use super::steps::{Body, Drawn, draw};
 use crate::viewport::axes::Axis;
-use crate::viewport::changes::{End, Size, rise};
+use crate::viewport::changes::{End, Size};
+use crate::viewport::drawing::Figure;
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::frame::OwnBox;
 use crate::viewport::picking::Part;
@@ -65,13 +66,12 @@ impl Motion {
             }
             KernelCommand::MirrorBody { mirror, .. } => mirror.motion(&before.contact).into(),
             &KernelCommand::ResizeBody {
-                size: size @ Size::Diameter(axis),
+                size: size @ (Size::Diameter(_) | Size::Across(_)),
                 length,
                 ..
             } => {
                 let own = OwnBox::of(&before.mesh, &before.contact);
-                let grown = (length - size.within(&own)) / 2.0;
-                Self::shift(rise(own.frame.direction(axis), grown))
+                Self::shift(size.lift(&own, length))
             }
             _ => return None,
         })
@@ -339,7 +339,7 @@ pub struct HoleMade {
     /// Whether it stands out of the body, so that nothing was cut at all.
     pub is_raised: bool,
     /// The same as in a [`Hole`](super::protocol::Hole).
-    pub is_slot: bool,
+    pub figure: Option<Figure>,
 }
 
 impl HoleMade {
@@ -765,7 +765,7 @@ impl Assembly {
             is_copy: false,
             is_stretched: false,
             is_raised: cut.is_raised(),
-            is_slot: cut.is_slot(),
+            figure: cut.figure(),
         }));
     }
 
