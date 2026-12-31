@@ -194,7 +194,7 @@ pub fn show(
                 form.group(ui, distances, enter);
                 ui.add_space(PART_GAP);
                 match shown.changing {
-                    Some(Changing::Shape(height)) => {
+                    Some(Changing::Shape(height) | Changing::Piece(height)) => {
                         form.stand(ui, enter);
                         ui.add_space(PART_GAP);
                         form.height(ui, height);
@@ -228,6 +228,7 @@ impl Form<'_> {
         ui.strong(match shown.changing {
             Some(Changing::Hole) => format!("Change hole in {}", shown.body),
             Some(Changing::Shape(_)) => format!("Change shape on {}", shown.body),
+            Some(Changing::Piece(_)) => format!("Change shape of {}", shown.body),
             None => format!("Draw on {}", shown.body),
         });
         ui.add_space(PART_GAP);
@@ -425,8 +426,16 @@ impl Form<'_> {
 
     /// How far it stands out, which is all that there is to say of one that does already.
     fn stand(&mut self, ui: &mut Ui, enter: &mut bool) {
-        let hint = "How far it stands out of the face. The arrow does that too.";
-        let name = ui.label("Out").on_hover_text(hint);
+        let (name, hint) = match self.shown.changing {
+            Some(Changing::Piece(_)) => {
+                ("Thick", "How thick the piece is. The arrow does that too.")
+            }
+            _ => (
+                "Out",
+                "How far it stands out of the face. The arrow does that too.",
+            ),
+        };
+        let name = ui.label(name).on_hover_text(hint);
         let depth = (self.shown.depth, self.shown.depth_limits);
         let is_to_type = takes_typing(ui, enter);
         let (response, typed) = self.number(ui, depth, hint, is_to_type);
@@ -601,7 +610,11 @@ fn told(shown: &Shown, unit: LengthUnit) -> Told {
             _ => "Drag on the face, from one corner to the other",
         }),
         _ if shown.is_out && shown.depth > 0.0 => {
-            let out = format!("Stands {} out", unit.describe(shown.depth));
+            let depth = unit.describe(shown.depth);
+            let out = match shown.changing {
+                Some(Changing::Piece(_)) => format!("{depth} thick"),
+                _ => format!("Stands {depth} out"),
+            };
             Told::Result(out, Color32::WHITE)
         }
         Behind::Untouched if shown.is_out && shown.has_arrow => {
@@ -1031,6 +1044,37 @@ mod tests {
         rig.with(|screen, ui| screen.press(Key::Tab, ui));
         rig.with(|screen, ui| screen.frame(vec![Event::Text("7".into())], ui));
         assert!(rig.entered.iter().all(|entered| entered.height.is_none()));
+    }
+
+    #[test]
+    fn a_piece_is_changed_by_its_own_name_and_thickness() {
+        let height = Height {
+            above_floor: 1234.56,
+            can_change: true,
+        };
+        let rig = Rig::new(Shown {
+            body: "Middle shelf divider, on Left side".into(),
+            changing: Some(Changing::Piece(height)),
+            also: Some("Changes Middle shelf divider 2 as well".into()),
+            is_out: true,
+            is_separate: true,
+            behind: Behind::Untouched,
+            depth: 1234.56,
+            ..shown()
+        });
+        let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
+        assert!(window.contains_rect(rig.space), "{}", rig.space);
+        for words in [
+            "Change shape of Middle shelf divider, on Left side",
+            "1234.56 mm thick",
+            "Thick",
+            "Above floor",
+        ] {
+            assert!(rig.screen.shows(words), "{words}");
+        }
+        for words in ["Same piece", "Separate piece", "Out", "In"] {
+            assert!(!rig.screen.shows(words), "{words}");
+        }
     }
 
     #[test]

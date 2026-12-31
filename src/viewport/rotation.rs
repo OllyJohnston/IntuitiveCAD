@@ -25,6 +25,10 @@ pub struct Rotation {
     /// whose balance changed since. That comes of the edit that changed it.
     #[serde(skip)]
     pub held: Option<DVec3>,
+    /// How far up it goes after the turn, for one that was put back on the floor when it had another
+    /// shape. That comes of the edit that gave it this one.
+    #[serde(skip)]
+    pub lifted: Option<f64>,
 }
 
 impl Rotation {
@@ -36,6 +40,7 @@ impl Rotation {
             degrees,
             pivot,
             held: None,
+            lifted: None,
         })
     }
 
@@ -58,8 +63,10 @@ impl Rotation {
     }
 
     /// How far up a body goes after the turn, which left it in `bounds`.
-    fn lift(self, before: &FloorContact, bounds: [DVec3; 2]) -> f64 {
-        if self.is_kept_on_floor(before) {
+    pub fn lift(self, before: &FloorContact, bounds: [DVec3; 2]) -> f64 {
+        if let Some(lifted) = self.lifted {
+            lifted
+        } else if self.is_kept_on_floor(before) {
             -bounds[0].z
         } else {
             0.0

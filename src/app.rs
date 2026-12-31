@@ -31,8 +31,8 @@ use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{
-    Answer, Bite, BodyId, Clash, Hole, HoleEdit, HoleSpot, KernelCommand, KernelResult, Names,
-    PartId, Past, SpareCommand, Tried, Updated,
+    Answer, Bite, BodyId, Clash, Feature, Hole, HoleEdit, HoleSpot, KernelCommand, KernelResult,
+    Names, PartId, Past, SpareCommand, Tried, Updated,
 };
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
@@ -2115,15 +2115,16 @@ impl Session {
                 let within = hole.map(|hole| {
                     hole.map(|hole| {
                         let name = hole_in(hole, &self.past.names);
-                        (name, 1 + hole.row.len(), hole.base.is_some())
+                        (name, 1 + hole.row.len(), hole.feature(), hole.others.len())
                     })
                 });
                 let hollow = match &within {
                     _ if self.finder.is_unsure() => Hollow::Unsure,
                     Err(fixed) => Hollow::Fixed(fixed),
                     Ok(None) => Hollow::NoHole,
-                    Ok(Some((name, together, true))) => Hollow::On(name, *together),
-                    Ok(Some((name, together, false))) => Hollow::In(name, *together),
+                    Ok(Some((_, _, Feature::Piece, copies))) => Hollow::Piece(*copies),
+                    Ok(Some((name, together, Feature::Raised, _))) => Hollow::On(name, *together),
+                    Ok(Some((name, together, Feature::Hole, _))) => Hollow::In(name, *together),
                 };
                 chosen = chosen.or(self.menu.show(ctx, target, overlap, hollow, unit));
             }
@@ -3604,7 +3605,7 @@ impl Session {
             guides.mark_paper(
                 camera,
                 viewport,
-                [paper, drawn.side().edges(), drawn.middle_lines()],
+                [paper, drawn.paper_edges(), drawn.middle_lines()],
             );
         }
         if self.digging.is_some() {
@@ -3833,8 +3834,21 @@ fn titled(names: &Names, body: BodyId) -> String {
     object_list::title_of(names, body, names.given.get(&body))
 }
 
+/// What a piece is called, along with what its distances are measured on if there are any.
+fn piece_of(piece: &Hole, names: &Names) -> String {
+    let name = titled(names, piece.cutter);
+    let is_loose = piece.base.as_ref().is_none_or(|base| base.is_loose);
+    match piece.sites.first() {
+        Some(site) if !is_loose => format!("{name}, on {}", titled(names, site.body)),
+        _ => name,
+    }
+}
+
 /// What a hole is in.
 fn hole_in(hole: &Hole, names: &Names) -> String {
+    if hole.is_piece {
+        return piece_of(hole, names);
+    }
     match &hole.board {
         Some((body, given)) => object_list::title_of(names, *body, given.as_ref()),
         None => titled(names, hole.body),
@@ -3919,7 +3933,7 @@ fn drawn_in(
     let changing = drawn.changing();
     let several = match changing {
         Some(Changing::Hole) => "holes",
-        Some(Changing::Shape(_)) | None => "shapes",
+        Some(Changing::Shape(_) | Changing::Piece(_)) | None => "shapes",
     };
     let also = also.or_else(|| changes_with(changed?, names, several));
     let on = on.or_else(|| Some(hole_in(changed?, names)));

@@ -26,9 +26,15 @@ pub fn carry_out((step, cut): (StepId, &CutOut), bodies: &Bodies, assemblies: &A
         // It was taken off again.
         return Ok(vec![(cut.cutter, None)]);
     }
-    let (host, Raised { shape, joined, .. }) = raise((step, cut), bodies, assemblies)?;
+    if cut.adds_body() && !cut.reshaped.is_empty() {
+        let piece = reshaped_piece((step, cut), bodies, assemblies)?;
+        return Ok(vec![(cut.cutter, Some(piece))]);
+    }
+    let (host, Raised { shapes, joined }) = raise((step, cut), bodies, assemblies)?;
     Ok(if cut.adds_body() {
-        vec![(cut.cutter, Some(Body::left(shape, HashSet::new())))]
+        let piece = shapes.into_iter().next();
+        let piece = piece.map(|piece| Body::left(piece, HashSet::new()));
+        vec![(cut.cutter, piece)]
     } else {
         let all = (0..cut.places().len()).collect();
         vec![(host, Some(Body::left(joined, all))), (cut.cutter, None)]
@@ -46,10 +52,31 @@ pub fn shown(
     Ok((host, Body::left(joined, HashSet::new()), shapes))
 }
 
+/// A piece with another shape than it was drawn with. It can have gone anywhere since, so that this need
+/// not be on anything, but it is still of the same as what it was drawn on.
+fn reshaped_piece(
+    (step, cut): (StepId, &CutOut),
+    bodies: &Bodies,
+    assemblies: &Assemblies,
+) -> Result<Rc<Body>, Trouble> {
+    let site = cut.from.first().ok_or(Trouble::Resting)?;
+    let host = bodies.get(&site.body).ok_or(Trouble::Resting)?;
+    let as_drawn = CutOut {
+        reshaped: Vec::new(),
+        ..cut.clone()
+    };
+    let [as_drawn, now] = [&as_drawn, cut].map(|cut| cutter_of(cut, |body| bodies.get(&body)));
+    let (as_drawn, now) = (as_drawn?, now?);
+    let piece = shapes_at(host, *site, assemblies).and_then(|on| {
+        let looks = holding(&on, &as_drawn.shape)?.ok_or(NOT_ON_IT)?;
+        Ok(separate(&now.shape, looks)?.marked(cut.mark(step, 0)))
+    });
+    let piece = piece.map_err(Trouble::Failed)?;
+    Ok(Body::left(piece, HashSet::new()))
+}
+
 struct Raised {
-    /// What was drawn, looking like what it is on.
-    shape: Shape,
-    /// That and all that was repeated from it.
+    /// What was drawn, looking like what it is on, and all that was repeated from it.
     shapes: Vec<Shape>,
     /// What it is on together with that, and all that was repeated from it.
     joined: Shape,
@@ -87,11 +114,7 @@ fn join_all(
         holding(&on, repeated)?.ok_or(NOT_ALL_ON_IT)?;
     }
     let joined = join(host, &shapes)?;
-    Ok(Raised {
-        shape,
-        shapes,
-        joined,
-    })
+    Ok(Raised { shapes, joined })
 }
 
 /// A piece of its own, of the same as what it is on. Any grain goes along its longest side, as nobody
@@ -144,6 +167,9 @@ pub mod changed;
 mod corners;
 
 #[cfg(test)]
+mod pieces;
+
+#[cfg(test)]
 mod rounded;
 
 #[cfg(test)]
@@ -187,7 +213,9 @@ pub mod tests {
             let done = modeler.execute(edit);
             let is_done = matches!(
                 done,
-                KernelResult::MeshUpdate { .. } | KernelResult::Rebuilt { .. }
+                KernelResult::MeshUpdate { .. }
+                    | KernelResult::Rebuilt { .. }
+                    | KernelResult::BodyDeleted { .. }
             );
             assert!(is_done, "{done:?}");
         }

@@ -349,6 +349,10 @@ pub struct HoleChange {
     /// How long later changes of its length left what is between the shapes that stand out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lengths: Vec<(StepId, f64)>,
+    /// How far up later steps took a piece to put it on the floor. Its corners stay where they are, even
+    /// if it stands on others by now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lifts: Vec<(StepId, f64)>,
 }
 
 impl HoleChange {
@@ -361,6 +365,7 @@ impl HoleChange {
             turns: Vec::new(),
             points: Vec::new(),
             lengths: Vec::new(),
+            lifts: Vec::new(),
         }
     }
 }
@@ -400,7 +405,7 @@ pub struct Reshape {
     pub polygon: Option<Polygon>,
     /// The same for one that was drawn corner by corner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub traced: Option<Retraced>,
+    pub traced: Option<Box<Retraced>>,
 }
 
 impl Reshape {
@@ -960,9 +965,19 @@ pub struct Hole {
     /// What it is in, if it was drawn corner by corner and there is still such a side level with where
     /// it opens.
     pub opens: Option<Base>,
+    /// Whether it is no hole at all, but a piece that was drawn out as a body of its own.
+    pub is_piece: bool,
 }
 
 impl Hole {
+    pub fn feature(&self) -> Feature {
+        match (self.is_piece, &self.base) {
+            (true, _) => Feature::Piece,
+            (false, Some(_)) => Feature::Raised,
+            (false, None) => Feature::Hole,
+        }
+    }
+
     /// Whether it was drawn as a slot, which it is even while it is a circle.
     pub fn is_slot(&self) -> bool {
         matches!(self.figure, Some(Figure::Slot(_)))
@@ -997,7 +1012,18 @@ impl Hole {
 pub struct Unchangeable {
     /// In a few words for the user.
     pub reason: String,
-    pub is_raised: bool,
+    pub of: Feature,
+}
+
+/// What can be changed by what was cut or drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Feature {
+    #[default]
+    Hole,
+    /// It stands out of a body, as one with that.
+    Raised,
+    /// It stood out of a body, but as one of its own.
+    Piece,
 }
 
 /// A body without some hole or shape that stands out of it, nor any that were repeated from that.
@@ -1007,6 +1033,9 @@ pub struct Base {
     pub contact: FloorContact,
     /// The number of the side that the shape stands on or the hole opens at.
     pub side: u32,
+    /// Whether there is no such body, but only something in its place under a piece that stands nowhere
+    /// near where it was drawn. Its edges say nothing then.
+    pub is_loose: bool,
 }
 
 /// A body as it would be.

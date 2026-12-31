@@ -48,6 +48,16 @@ pub fn with_own(
     clash(id, found.into_iter())
 }
 
+/// Has each body only once, with everything that runs into it.
+pub fn add(all: &mut Vec<Clash>, more: Vec<Clash>) {
+    for clash in more {
+        match all.iter_mut().find(|own| own.body == clash.body) {
+            Some(own) => own.shared.extend(clash.shared),
+            None => all.push(clash),
+        }
+    }
+}
+
 fn clash(body: BodyId, shared: impl Iterator<Item = Shape>) -> Outcome<Option<Clash>> {
     let meshes = shared.map(|piece| mesh_of(&piece));
     let shared: Vec<_> = meshes.collect::<Result<_, _>>().map_err(explain)?;

@@ -505,7 +505,7 @@ impl Sketching {
 
     /// The ways that the middle of the shape is exactly on the middle of the side.
     pub fn centred(&self) -> Vec<Axis> {
-        let Some([min, max]) = self.state.shape else {
+        let Some([min, max]) = self.state.shape.filter(|_| !self.is_loose()) else {
             return Vec::new();
         };
         let off = min.midpoint(max) - self.side.middle();
@@ -529,7 +529,8 @@ impl Sketching {
                 .into_iter()
                 .collect(),
         };
-        let distances = called.map(Number::Distance);
+        let distances = called.map(Number::Distance).into_iter();
+        let distances = distances.filter(|_| !self.is_loose());
         sizes.into_iter().chain(distances).collect()
     }
 
@@ -1276,9 +1277,20 @@ impl Sketching {
 
     /// The side as graph paper with squares of this size, but for where the shape is.
     pub fn paper(&self, apart: f64) -> Vec<[DVec3; 2]> {
+        if self.is_loose() {
+            return Vec::new();
+        }
         let lines = self.side.ruled(apart).into_iter();
         let lines = lines.flat_map(|(across, line)| self.beside_shape(across, line));
         lines.map(|ends| self.on_side(ends)).collect()
+    }
+
+    /// The edges of that.
+    pub fn paper_edges(&self) -> Vec<[DVec3; 2]> {
+        if self.is_loose() {
+            return Vec::new();
+        }
+        self.side.edges()
     }
 
     /// The lines through the middle of the side that the shape is exactly on, or that there are to start
@@ -1434,7 +1446,8 @@ impl Sketching {
             at[way] = along;
             self.side.place(at, 0.0)
         };
-        let distances = (0..2).map(|way| {
+        let ways = if self.is_loose() { 0..0 } else { 0..2 };
+        let distances = ways.map(|way| {
             let (edge, _) = self.edge(way);
             let beside = self.picked_corner().unwrap_or(middle)[1 - way];
             Measure {

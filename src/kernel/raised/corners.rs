@@ -35,7 +35,7 @@ const HOOK: [[f64; 2]; 6] = [
     [-14.0, 2.0],
 ];
 
-fn hook() -> Traced {
+pub fn hook() -> Traced {
     Traced::new(HOOK.map(DVec2::from))
 }
 
@@ -47,7 +47,7 @@ fn on_board(at: [f64; 2], outline: Traced, pull: Pull) -> KernelCommand {
     draw(TOOL, drawing, WHOLE, false)
 }
 
-fn at(modeler: &mut Modeler, spot: HoleSpot) -> Hole {
+pub fn at(modeler: &mut Modeler, spot: HoleSpot) -> Hole {
     match modeler.execute(KernelCommand::FindHole(spot)) {
         KernelResult::HoleFound(_, found) => *found.expect("known").expect("one"),
         other => panic!("{other:?}"),
@@ -55,7 +55,7 @@ fn at(modeler: &mut Modeler, spot: HoleSpot) -> Hole {
 }
 
 /// Where the pointer is on one side of an outline, just off the side that it was drawn on.
-fn beside(body: BodyId, made: &HoleMade, side: usize) -> HoleSpot {
+pub fn beside(body: BodyId, made: &HoleMade, side: usize) -> HoleSpot {
     let own = made.removed.cutter().own_box();
     let Some(Figure::Outline(outline)) = &made.figure else {
         panic!("not an outline")
@@ -86,7 +86,7 @@ fn found(modeler: &mut Modeler, body: BodyId) -> Hole {
 }
 
 /// Where the corners of an outline are, at both ends of it.
-fn places(hole: &Hole) -> Vec<DVec3> {
+pub fn places(hole: &Hole) -> Vec<DVec3> {
     let Some(Figure::Outline(outline)) = &hole.figure else {
         panic!("not an outline")
     };
@@ -101,7 +101,7 @@ fn places(hole: &Hole) -> Vec<DVec3> {
 }
 
 /// Has the outline be another one, with all corners that are the same where they are.
-fn retraced(hole: &Hole, outline: &Traced, has_other_sides: bool) -> KernelCommand {
+pub fn retraced(hole: &Hole, outline: &Traced, has_other_sides: bool) -> KernelCommand {
     let own = OwnBox::of(&hole.mesh, &hole.contact);
     let [min, max] = outline.bounds();
     let off = min.midpoint(max);
@@ -112,7 +112,7 @@ fn retraced(hole: &Hole, outline: &Traced, has_other_sides: bool) -> KernelComma
     };
     let reshape = Reshape {
         by: hole.turn.transpose() * by,
-        traced: Some(traced),
+        traced: Some(traced.into()),
         ..Reshape::default()
     };
     asked_of(hole, HoleEdit::Reshape(reshape))
@@ -412,10 +412,10 @@ fn an_edge_rounded_since_stays_round_or_is_in_the_way_of_another_corner() {
                 let hole = found(&mut modeler, RAIL);
                 let deeper = Reshape {
                     sizes: vec![(Size::Along(Axis::Z, End::Min), SIZE.z + 1.0)],
-                    traced: Some(Retraced {
+                    traced: Some(Box::new(Retraced {
                         outline: other_corner.clone(),
                         has_other_sides: false,
-                    }),
+                    })),
                     ..Reshape::default()
                 };
                 do_all(&mut modeler, [asked_of(&hole, HoleEdit::Reshape(deeper))]);

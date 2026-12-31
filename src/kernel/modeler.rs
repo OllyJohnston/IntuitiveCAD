@@ -86,6 +86,8 @@ struct Built {
     changes: HashMap<StepId, Vec<HoleEdit>>,
     /// What later steps are to go by, by the latest of the edits that say so.
     held: HashMap<StepId, (StepId, Held)>,
+    /// The same for how far up they take a piece.
+    lifts: HashMap<StepId, (StepId, f64)>,
 }
 
 /// What a step went by before anything was changed ahead of it.
@@ -111,16 +113,26 @@ impl Built {
         let lengths = change.lengths.iter();
         let lengths = lengths.map(|(later, length)| (*later, Held::Length(*length)));
         for (later, held) in turns.chain(points).chain(lengths) {
-            let latest = self.held.entry(later).or_insert((step, held));
-            if latest.0.0 <= step.0 {
-                *latest = (step, held);
-            }
+            hold(&mut self.held, later, (step, held));
+        }
+        for (later, lift) in &change.lifts {
+            hold(&mut self.lifts, *later, (step, *lift));
         }
     }
 
     /// An edit that goes by what it went by before, whatever has been changed ahead of it.
     fn held_to(&self, step: StepId, command: &KernelCommand) -> KernelCommand {
         let mut command = command.clone();
+        if let Some((_, lift)) = self.lifts.get(&step) {
+            match &mut command {
+                KernelCommand::RotateBody { rotation, .. } => rotation.lifted = Some(*lift),
+                KernelCommand::SnapToFloor { body } => {
+                    let (body, by) = (*body, DVec3::Z * *lift);
+                    command = KernelCommand::MoveBody { body, by };
+                }
+                _ => {}
+            }
+        }
         let held = self.held.get(&step).map(|(_, held)| *held);
         let body = command.body().and_then(|body| {
             let made = self.bodies.get(&body)?;
@@ -150,6 +162,34 @@ impl Built {
         }
         command
     }
+}
+
+/// Has the latest edit that says what a step is to go by have its way.
+fn hold<T: Copy>(all: &mut HashMap<StepId, (StepId, T)>, step: StepId, by: (StepId, T)) {
+    let latest = all.entry(step).or_insert(by);
+    if latest.0.0 <= by.0.0 {
+        *latest = by;
+    }
+}
+
+/// What the copies of a piece run into, as those change along with it.
+fn clashes_of_copies(built: &Built, piece: BodyId, cut: StepId) -> Outcome<Vec<Clash>> {
+    let copies = built.assemblies.all_holes();
+    let copies = copies.filter(|(body, hole)| {
+        *body != piece && hole.cut == cut && hole.is_copy && !hole.is_stretched
+    });
+    let mut copies: Vec<_> = copies.collect();
+    copies.sort_by_key(|(body, _)| *body);
+    let mut found = Vec::new();
+    // Two that run into each other are told of once.
+    let mut told = vec![piece];
+    for (copy, hole) in copies {
+        told.push(copy);
+        let others = built.bodies.iter().filter(|(id, _)| !told.contains(id));
+        let others = others.map(|(&id, body)| (id, &**body));
+        clashes::add(&mut found, clashes::of(&[hole.removed.shape()?], others)?);
+    }
+    Ok(found)
 }
 
 impl Modeler {
@@ -440,7 +480,14 @@ impl Modeler {
         let since = beside.into_iter();
         let since = since.filter(|other| self.timeline.is_later(other.cut, cut));
         let since: Vec<_> = since.collect();
-        found.splice(0..0, clashes::with_own(&raised, whole, before, &since)?);
+        let is_piece = self.timeline.adds_body(cut);
+        // All of a piece is what was drawn, and what it stands on is one of the others.
+        if !is_piece || built.assemblies.is_merged(whole) {
+            found.splice(0..0, clashes::with_own(&raised, whole, before, &since)?);
+        }
+        if is_piece {
+            clashes::add(&mut found, clashes_of_copies(built, whole, cut)?);
+        }
         Ok(found)
     }
 
@@ -463,7 +510,7 @@ impl Modeler {
     fn without(&mut self, hole: &Hole) -> Option<Vec<Shape>> {
         let gone = HoleEdit::Remove(hole.sites.clone());
         let mut change = HoleChange::new(hole.cut, hole.cutter, gone);
-        self.hold_later(&mut change);
+        self.hold_later(hole.body, &mut change);
         let mut timeline = self.timeline.clone();
         timeline.insert(KernelCommand::ChangeHole(change), Some(hole.cut));
         // What is there for real must not have to be done again as well.
@@ -476,9 +523,19 @@ impl Modeler {
 
     /// Has a change to a hole say what later steps went by, for them to leave their bodies where they
     /// are.
-    fn hold_later(&self, change: &mut HoleChange) {
-        let since = self.timeline.since(change.cut).into_iter();
+    fn hold_later(&self, whole: BodyId, change: &mut HoleChange) {
+        let steps = self.timeline.since(change.cut);
+        let since = steps.iter().map(|step| step.id);
         let known = &self.assemblies;
+        if self.timeline.adds_body(change.cut) {
+            // Only those of the piece itself, as any copies stand on the floor by themselves.
+            let own = steps.iter().filter(|step| {
+                let body = step.command.body();
+                body == Some(whole) || body == Some(change.cutter)
+            });
+            let lifts = own.filter_map(|step| Some((step.id, known.lift(step.id)?)));
+            change.lifts = lifts.collect();
+        }
         if self.timeline.is_raised(change.cut) {
             let point = |step| Some((step, known.point(step)?));
             change.points = since.clone().filter_map(point).collect();
@@ -500,7 +557,7 @@ impl Modeler {
         carry_out: impl FnOnce(&mut Self, &Timeline) -> Built,
     ) -> Outcome<(Timeline, StepId, Built)> {
         if let KernelCommand::ChangeHole(change) = &mut edit {
-            self.hold_later(change);
+            self.hold_later(whole, change);
         }
         if let KernelCommand::ResizeBody {
             size: Size::Along(axis, _),
@@ -551,10 +608,10 @@ impl Modeler {
                 Some(missed.to_owned())
             }
             Some((_, trouble)) => Some(in_words(trouble)),
-            None if is_moved_hole && self.is_missed(whole, part.merge) => Some(MISSED.to_owned()),
-            None if is_moved_hole && self.has_idle_holes(part.merge) => {
-                Some(SOME_MISSED.to_owned())
-            }
+            // A piece of its own does not have to be in or on anything.
+            None if !is_moved_hole || self.timeline.adds_body(part.merge) => None,
+            None if self.is_missed(whole, part.merge) => Some(MISSED.to_owned()),
+            None if self.has_idle_holes(part.merge) => Some(SOME_MISSED.to_owned()),
             None => None,
         };
         if let Some(reason) = refused {
@@ -1340,6 +1397,7 @@ mod tests {
                 degrees: 40.0,
                 pivot: None,
                 held: None,
+                lifted: None,
             },
         };
         let middle = |modeler: &Modeler| modeler.bodies[&BLOCK].shape.solid.center();
@@ -1365,6 +1423,7 @@ mod tests {
                     degrees,
                     pivot: None,
                     held: None,
+                    lifted: None,
                 },
             }));
         }
@@ -1718,6 +1777,7 @@ mod tests {
                     degrees: 30.0,
                     pivot: None,
                     held: None,
+                    lifted: None,
                 },
             },
         ] {
@@ -1799,6 +1859,7 @@ mod tests {
                     degrees,
                     pivot: None,
                     held: None,
+                    lifted: None,
                 };
                 updated(modeler.execute(KernelCommand::RotateBody { body, rotation }));
             }
@@ -1844,6 +1905,7 @@ mod tests {
                     degrees,
                     pivot: None,
                     held: None,
+                    lifted: None,
                 };
                 updated(modeler.execute(KernelCommand::RotateBody { body, rotation }));
             }
@@ -2408,6 +2470,7 @@ mod tests {
                 degrees,
                 pivot: None,
                 held: None,
+                lifted: None,
             };
             let turn = KernelCommand::RotateBody {
                 body: BLOCK,

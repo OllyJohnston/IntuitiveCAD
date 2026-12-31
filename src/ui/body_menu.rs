@@ -11,7 +11,7 @@ use super::merge_strip;
 use glam::DVec3;
 
 use crate::digging::row as drilling;
-use crate::kernel::protocol::{Fit, Unchangeable};
+use crate::kernel::protocol::{Feature, Fit, Unchangeable};
 use crate::merger::Verdict;
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
@@ -29,6 +29,8 @@ const DRAW: &str = "Draw on this face";
 const HOLE_ROWS: [&str; 3] = ["Change hole", "Repeat hole", "Remove hole"];
 /// The same for what stands out.
 const SHAPE_ROWS: [&str; 3] = ["Change shape", "Repeat shape", "Remove shape"];
+/// Why a piece is not repeated or removed as a shape.
+const OF_ITS_OWN: &str = "A separate piece";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Choice {
@@ -114,6 +116,8 @@ pub enum Hollow<'a> {
     In(&'a str, usize),
     /// The same for a shape that stands out of a body.
     On(&'a str, usize),
+    /// All of an object that was drawn out of another one, with so many copies that change along with it.
+    Piece(usize),
 }
 
 #[derive(Debug, Default)]
@@ -343,10 +347,11 @@ fn rows(
         Some(_) => "",
     };
     row(face.filter(|_| is_flat).map(Choice::Draw), DRAW, aside);
-    let is_raised = match hollow {
-        Hollow::Fixed(fixed) => fixed.is_raised,
-        Hollow::On(..) => true,
-        Hollow::Unsure | Hollow::NoHole | Hollow::In(..) => false,
+    let of = match hollow {
+        Hollow::Fixed(fixed) => fixed.of,
+        Hollow::On(..) => Feature::Raised,
+        Hollow::Piece(_) => Feature::Piece,
+        Hollow::Unsure | Hollow::NoHole | Hollow::In(..) => Feature::Hole,
     };
     // How many belong together, as changing or removing one of them does that to the others.
     let (together, aside) = match hollow {
@@ -357,21 +362,33 @@ fn rows(
         Hollow::On(name, 1) => (Some(1), format!("On {name}")),
         Hollow::In(name, together) => (Some(together), format!("All {together} in {name}")),
         Hollow::On(name, together) => (Some(together), format!("All {together} on {name}")),
+        Hollow::Piece(0) => (Some(1), String::new()),
+        Hollow::Piece(1) => (Some(1), "And its copy".to_owned()),
+        Hollow::Piece(copies) => (Some(1), format!("And its {copies} copies")),
     };
     let one = match hollow {
         Hollow::In(name, _) => format!("In {name}"),
         Hollow::On(name, _) => format!("On {name}"),
         _ => aside.clone(),
     };
-    let [change, repeat, remove] = if is_raised { SHAPE_ROWS } else { HOLE_ROWS };
+    let [change, repeat, remove] = match of {
+        Feature::Hole => HOLE_ROWS,
+        Feature::Raised | Feature::Piece => SHAPE_ROWS,
+    };
     row(together.map(|_| Choice::ChangeHole), change, &aside);
-    if together.is_some_and(|together| together > drilling::MOST) {
+    if of == Feature::Piece {
+        // There are rows for doing that to any object.
+        row(None, repeat, OF_ITS_OWN);
+        row(None, remove, OF_ITS_OWN);
+    } else if together.is_some_and(|together| together > drilling::MOST) {
         row(None, repeat, "Too many already");
     } else {
         // Of those only the one that is there, unless all are chosen then.
         row(together.map(|_| Choice::RepeatHole), repeat, &one);
     }
-    row(together.map(|_| Choice::RemoveHole), remove, &aside);
+    if of != Feature::Piece {
+        row(together.map(|_| Choice::RemoveHole), remove, &aside);
+    }
     if let Some(face) = face.filter(|_| is_end) {
         row(Some(Choice::Mitre(face)), "Mitre end", "");
     }
@@ -842,9 +859,9 @@ mod tests {
     #[test]
     fn a_hole_or_a_shape_can_be_changed_or_removed_and_what_is_neither_says_so() {
         static FIXED: LazyLock<[Unchangeable; 2]> = LazyLock::new(|| {
-            [false, true].map(|is_raised| Unchangeable {
+            [Feature::Hole, Feature::Raised].map(|of| Unchangeable {
                 reason: "Change the original".into(),
-                is_raised,
+                of,
             })
         });
         for (hollow, change, aside) in [
@@ -891,6 +908,33 @@ mod tests {
             assert!(rig.screen.shows(aside));
             rig.with(|screen, ui| screen.click(repeat, 0, ui));
             assert_eq!(rig.chosen, []);
+        }
+    }
+
+    #[test]
+    fn a_separate_piece_can_be_changed_but_is_repeated_and_deleted_like_any_object() {
+        static RESIZED: LazyLock<Unchangeable> = LazyLock::new(|| Unchangeable {
+            reason: "Scaled since".into(),
+            of: Feature::Piece,
+        });
+        for (hollow, change, aside) in [
+            (Hollow::Piece(0), Some(Choice::ChangeHole), OF_ITS_OWN),
+            (Hollow::Piece(1), Some(Choice::ChangeHole), "And its copy"),
+            (
+                Hollow::Piece(3),
+                Some(Choice::ChangeHole),
+                "And its 3 copies",
+            ),
+            (Hollow::Fixed(&RESIZED), None, "Scaled since"),
+        ] {
+            for (words, choice) in SHAPE_ROWS.into_iter().zip([change, None, None]) {
+                let mut rig = Rig::opened_at(AT);
+                rig.hollow = hollow;
+                rig.settle();
+                assert!(rig.screen.shows(aside) && rig.screen.shows(OF_ITS_OWN));
+                rig.with(|screen, ui| screen.click(words, 0, ui));
+                assert_eq!(rig.chosen, choice.into_iter().collect::<Vec<_>>());
+            }
         }
     }
 }

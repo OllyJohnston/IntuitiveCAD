@@ -1,17 +1,25 @@
 //! Finding what made a hole, so that this can be changed.
 
+use std::ptr;
+
 use glam::DVec3;
 
 use super::parts::{Assemblies, BoardOf, HoleMade};
-use super::protocol::{Base, BoardRef, BodyId, CutSite, Hole, HoleSpot, Unchangeable};
+use super::protocol::{
+    Base, BoardRef, BodyId, CutSite, Feature, Fit, Hole, HoleSpot, Unchangeable,
+};
 use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body};
 use super::tessellator::{DETAIL, mesh_of};
+use crate::viewport::axes::Axis;
+use crate::viewport::frame::OwnBox;
 
 /// How far a point of what is drawn can be from the surface that it stands in for, in millimetres.
 const STRAY: f64 = 1.5 * DETAIL.deflection_linear;
 
 const A_COPY: &str = "Change the original";
+const NO_ORIGINAL: &str = "The original is gone";
+const HAS_SIZES: &str = "Use Change size";
 const STRETCHED: &str = "Scaled since";
 /// Of something that stands out, where there is nothing left of the side below it.
 const NOTHING_BELOW: &str = "Changed since";
@@ -24,57 +32,88 @@ pub fn find(
     assemblies: &Assemblies,
 ) -> Result<Option<Hole>, Unchangeable> {
     // Of all that was stretched there is no telling what is at that point, but they may all be alike.
-    let holes = assemblies.holes(spot.body);
-    let mut stretched = holes.iter().filter(|hole| hole.is_stretched).peekable();
-    let are_raised = stretched.peek().is_some() && stretched.all(|hole| hole.is_raised);
-    let mut is_raised = are_raised;
-    let found = found_at(spot, bodies, assemblies, &mut is_raised);
-    found.map_err(|reason| Unchangeable { reason, is_raised })
+    let holes = assemblies.holes(spot.body).iter();
+    let mut stretched = holes
+        .filter(|hole| hole.is_stretched)
+        .map(HoleMade::feature);
+    let first = stretched.next();
+    let mut of = first
+        .filter(|first| stretched.all(|other| other == *first))
+        .unwrap_or_default();
+    let found = found_at(spot, bodies, assemblies, &mut of);
+    found.map_err(|reason| Unchangeable { reason, of })
 }
 
-/// The same with only the reason, and whether what was found there stands out.
+/// The same with only the reason, and what it was that was found there.
 fn found_at(
     HoleSpot { body, at, look }: HoleSpot,
     bodies: &Bodies,
     assemblies: &Assemblies,
-    is_raised: &mut bool,
+    of: &mut Feature,
 ) -> Outcome<Option<Hole>> {
+    let holes = assemblies.holes(body);
+    // That is all of the body then, whatever became of its sides since.
+    let piece = holes.iter().find(|hole| hole.is_piece);
+    let piece = piece.filter(|_| !assemblies.is_merged(body));
+    let is_piece = |hole: &HoleMade| piece.is_some_and(|piece| ptr::eq(piece, hole));
     let mut is_stretched = false;
-    for hole in assemblies.holes(body).iter().rev() {
+    for hole in holes.iter().rev().filter(|hole| !is_piece(hole)) {
         // The surface of what stands out is that of the body, and round a hole it is the other way round.
         let look = if hole.is_raised { -look } else { look };
         if hole.is_stretched {
             is_stretched = true;
         } else if hole.removed.shape()?.is_met_at(at, look, STRAY) {
-            *is_raised = hole.is_raised;
+            *of = hole.feature();
             let mut found = about(body, hole, at, assemblies)?;
-            if hole.is_raised {
-                let whole = bodies.get(&body).ok_or(NOTHING_BELOW)?;
-                found.base = Some(base_of(whole, hole, assemblies.holes(body))?);
-            }
+            found.base = match hole.feature() {
+                Feature::Hole => None,
+                Feature::Raised => Some(base_of(body, hole, bodies, assemblies)?),
+                Feature::Piece => Some(base_of_piece(body, hole, bodies, assemblies)?),
+            };
             return Ok(Some(found));
         }
     }
     let mut own: Vec<_> = assemblies
         .all_holes()
-        .filter(|(_, hole)| hole.cutter == body && hole.is_first && !hole.is_copy)
+        .filter(|(_, hole)| hole.cutter == body && hole.is_first && !hole.is_copy && !hole.is_piece)
         .collect();
     own.sort_by_key(|(body, hole)| (hole.cut.0, *body));
-    match own.last() {
-        Some((_, hole)) if hole.is_stretched => Err(STRETCHED.into()),
-        Some((of, hole)) => about(*of, hole, at, assemblies).map(Some),
-        None if is_stretched => Err(STRETCHED.into()),
-        None => Ok(None),
+    if let Some((within, hole)) = own.last() {
+        *of = Feature::Hole;
+        return if hole.is_stretched {
+            Err(STRETCHED.into())
+        } else {
+            about(*within, hole, at, assemblies).map(Some)
+        };
     }
+    if let Some(piece) = piece {
+        *of = Feature::Piece;
+        let mut found = about(body, piece, at, assemblies)?;
+        if piece.is_stretched {
+            return Err(STRETCHED.into());
+        }
+        found.base = Some(base_of_piece(body, piece, bodies, assemblies)?);
+        return Ok(Some(found));
+    }
+    if is_stretched {
+        return Err(STRETCHED.into());
+    }
+    if assemblies.is_plain_piece(body) {
+        *of = Feature::Piece;
+        return Err(HAS_SIZES.into());
+    }
+    Ok(None)
 }
 
 /// What there is to say of a hole that was found at some point of its body, or near that.
 fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) -> Outcome<Hole> {
+    let of_same_cut = |other: &HoleMade| other.cut == hole.cut;
     if hole.is_copy {
-        return Err(A_COPY.into());
+        let mut all = assemblies.all_holes();
+        let has_original = all.any(|(_, own)| of_same_cut(own) && !own.is_copy);
+        return Err(if has_original { A_COPY } else { NO_ORIGINAL }.into());
     }
     let cutter = Body::new(hole.removed.cutter())?;
-    let of_same_cut = |other: &HoleMade| other.cut == hole.cut;
     let others = assemblies.all_holes();
     let others = others.filter(|(other, own)| *other != body && of_same_cut(own));
     let mut others: Vec<_> = others.map(|(body, _)| body).collect();
@@ -89,7 +128,11 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
     let row = row.filter(|away| away.length() > STRAY).collect();
 
     let is_cut = |board: &BoardOf| sites.iter().any(|site| is_of(site, board));
-    let mut boards = assemblies.boards(body)?;
+    // What a piece was drawn on says nothing of the piece itself.
+    let mut boards = match hole.is_piece {
+        true => Vec::new(),
+        false => assemblies.boards(body)?,
+    };
     boards.retain(is_cut);
     let distance = |board: &BoardOf| {
         let distances = board.shapes.iter().map(|shape| shape.distance_to(near));
@@ -120,12 +163,20 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
         board: board.map(|board| board.named),
         base: None,
         opens: None,
+        is_piece: hole.is_piece,
     })
 }
 
 /// A body without what stands out of it here, nor any others that came of the same cut.
-fn base_of(whole: &Body, raised: &HoleMade, all: &[HoleMade]) -> Outcome<Base> {
-    let same = all
+fn base_of(
+    body: BodyId,
+    raised: &HoleMade,
+    bodies: &Bodies,
+    assemblies: &Assemblies,
+) -> Outcome<Base> {
+    let whole = bodies.get(&body).ok_or(NOTHING_BELOW)?;
+    let same = assemblies
+        .holes(body)
         .iter()
         .filter(|own| own.cut == raised.cut && own.is_copy == raised.is_copy);
     let same = same.map(|own| own.removed.shape());
@@ -147,6 +198,47 @@ fn base_of(whole: &Body, raised: &HoleMade, all: &[HoleMade]) -> Outcome<Base> {
         mesh: left.mesh.clone(),
         contact: left.contact.clone(),
         side,
+        is_loose: false,
+    })
+}
+
+/// What a piece was drawn on if it still stands on that, or else a stand-in.
+fn base_of_piece(
+    body: BodyId,
+    piece: &HoleMade,
+    bodies: &Bodies,
+    assemblies: &Assemblies,
+) -> Outcome<Base> {
+    if assemblies.is_merged(body)
+        && let Ok(base) = base_of(body, piece, bodies, assemblies)
+    {
+        return Ok(base);
+    }
+    let own = piece.removed.shape()?;
+    let host = piece.sites.first();
+    let host = host.and_then(|site| bodies.get(&assemblies.whole_with(site.body)));
+    if let Some(host) = host
+        && let Some((side, _)) = host.shape.side_under(&own)
+        && Shape::fit(&[&host.shape, &own])? == Fit::Touching
+    {
+        return Ok(Base {
+            mesh: host.mesh.clone(),
+            contact: host.contact.clone(),
+            side,
+            is_loose: false,
+        });
+    }
+    let own = Body::new(own)?;
+    let OwnBox { frame, reach, .. } = OwnBox::of(&own.mesh, &own.contact);
+    let height = reach[1].z - reach[0].z;
+    let under = own.shape.moved_by(-frame.direction(Axis::Z) * height)?;
+    let (side, _) = under.side_under(&own.shape).ok_or(NOTHING_BELOW)?;
+    let under = Body::new(under)?;
+    Ok(Base {
+        mesh: under.mesh.clone(),
+        contact: under.contact.clone(),
+        side,
+        is_loose: true,
     })
 }
 
@@ -192,6 +284,7 @@ pub fn opening(made: &HoleMade, shapes: Vec<Shape>) -> Option<Base> {
         mesh: left.mesh.clone(),
         contact: left.contact.clone(),
         side,
+        is_loose: false,
     })
 }
 
@@ -319,7 +412,7 @@ mod tests {
     fn of_hole(reason: &str) -> Unchangeable {
         Unchangeable {
             reason: reason.into(),
-            is_raised: false,
+            of: Feature::Hole,
         }
     }
 
@@ -452,6 +545,7 @@ mod tests {
                 beside: Vec::new(),
                 base: None,
                 opens: None,
+                is_piece: false,
             },
             edit,
         );

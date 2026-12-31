@@ -8,8 +8,8 @@ use glam::{DMat3, DVec3};
 
 use super::cutting;
 use super::protocol::{
-    Board, BoardRef, BodyId, Boolean, CutOut, CutSite, Fit, KernelCommand, Merged, Names, PartId,
-    PartOf, Reshape, StepId,
+    Board, BoardRef, BodyId, Boolean, CutOut, CutSite, Feature, Fit, KernelCommand, Merged, Names,
+    PartId, PartOf, Reshape, StepId,
 };
 use super::roundings::Roundings;
 use super::shape::{Outcome, Shape};
@@ -341,11 +341,21 @@ pub struct HoleMade {
     pub is_stretched: bool,
     /// Whether it stands out of the body, so that nothing was cut at all.
     pub is_raised: bool,
+    /// Whether it was a body of its own then, which may have been merged into this one since.
+    pub is_piece: bool,
     /// The same as in a [`Hole`](super::protocol::Hole).
     pub figure: Option<Figure>,
 }
 
 impl HoleMade {
+    pub fn feature(&self) -> Feature {
+        match (self.is_piece, self.is_raised) {
+            (true, _) => Feature::Piece,
+            (false, true) => Feature::Raised,
+            (false, false) => Feature::Hole,
+        }
+    }
+
     /// What was cut out or added, where that was at the time.
     pub fn as_made(&self) -> Outcome<Shape> {
         self.removed.cutter.shape.duplicate(self.place)
@@ -437,6 +447,11 @@ pub struct Assemblies {
     points: HashMap<StepId, DVec3>,
     /// How long each change of length left what is between the shapes that stand out.
     lengths: HashMap<StepId, f64>,
+    /// How far up each step took its body to put that on the floor.
+    lifts: HashMap<StepId, f64>,
+    /// The bodies that were drawn on another one as something with no corners of its own to move, along
+    /// with their copies.
+    plain_pieces: HashSet<BodyId>,
     pub roundings: Roundings,
     pub names: Names,
 }
@@ -476,6 +491,9 @@ impl Assemblies {
                 if let Some(original) = self.all.get(&of) {
                     self.all.insert(body, original.copied(motion));
                 }
+                if self.plain_pieces.contains(&of) {
+                    self.plain_pieces.insert(body);
+                }
             }
             return;
         }
@@ -493,8 +511,12 @@ impl Assemblies {
                 tools,
                 operation,
             } => self.join(step, [body].into_iter().chain(tools), from, *operation),
-            // That is a body of its own, with nothing to it yet.
-            KernelCommand::CutWith(cut) if cut.adds_body() => {}
+            // Any other body of its own gets another size like all the rest.
+            KernelCommand::CutWith(cut)
+                if cut.adds_body() && !matches!(cut.figure(), Some(Figure::Outline(_))) =>
+            {
+                self.plain_pieces.insert(cut.cutter);
+            }
             KernelCommand::CutWith(cut) => {
                 let was = |wanted| {
                     let mut bodies = command.numbers().zip(from);
@@ -512,13 +534,18 @@ impl Assemblies {
                     motion: Motion::shift(by),
                 });
                 let removed: Vec<_> = removed.collect();
+                if cut.adds_body() {
+                    let piece = self.all.entry(cut.cutter).or_default();
+                    return piece.note(&removed[..1], (step, cut), &cut.from);
+                }
                 for (body, made) in command.numbers().zip(from).skip(1) {
                     // What it is cut from is as large as it was before.
                     let whole = self.piece(step, body, made);
-                    let assembly = self.all.entry(body).or_insert_with(|| Assembly {
-                        boards: whole.into_iter().collect(),
-                        ..Assembly::default()
-                    });
+                    let assembly = self.all.entry(body).or_default();
+                    if assembly.boards.is_empty() {
+                        assembly.boards.extend(whole);
+                        assembly.is_resized = false;
+                    }
                     assembly.take_up(&removed, (step, cut), body);
                 }
                 if cut.clearance.is_none() {
@@ -526,7 +553,10 @@ impl Assemblies {
                 } else if let Some(assembly) = self.all.get_mut(&cut.cutter) {
                     for Reshape { by, sizes, .. } in &cut.reshaped {
                         assembly.shift(*by);
-                        assembly.is_resized |= !sizes.is_empty();
+                        if !sizes.is_empty() {
+                            assembly.is_resized = true;
+                            assembly.stretch_piece();
+                        }
                     }
                 }
             }
@@ -552,6 +582,12 @@ impl Assemblies {
                 let pivot = rotation.pivot_on(&before.mesh, &before.contact);
                 self.points.insert(step, at_first(pivot));
                 self.pivots.insert(step, pivot - before.contact.middle());
+                let motion = Motion::of(command, before);
+                let lift = motion.map(|motion| (motion.apply(pivot) - pivot).z);
+                self.lifts.extend(lift.map(|lift| (step, lift)));
+            }
+            KernelCommand::SnapToFloor { .. } => {
+                self.lifts.insert(step, before.contact.to_floor().z);
             }
             KernelCommand::MirrorBody { mirror, .. } => {
                 let mut on = before.contact.middle();
@@ -707,6 +743,11 @@ impl Assemblies {
         self.lengths.get(&step).copied()
     }
 
+    /// How far up a step took its body to put that on the floor.
+    pub fn lift(&self, step: StepId) -> Option<f64> {
+        self.lifts.get(&step).copied()
+    }
+
     /// What was cut out of a body or stands out of it, latest last.
     pub fn holes(&self, body: BodyId) -> &[HoleMade] {
         self.all.get(&body).map_or(&[], |own| &own.holes)
@@ -718,6 +759,22 @@ impl Assemblies {
         all.flat_map(|(&body, own)| own.holes.iter().map(move |hole| (body, hole)))
     }
 
+    /// Whether all of a body was drawn on another one, but not corner by corner.
+    pub fn is_plain_piece(&self, body: BodyId) -> bool {
+        self.plain_pieces.contains(&body) && !self.is_merged(body)
+    }
+
+    /// The body that another one went into, unless that is still one of its own.
+    pub fn whole_with(&self, board: BodyId) -> BodyId {
+        let mut all = self.all.iter();
+        // Copies of that have the same boards, but no parts with an edit of their own.
+        let whole = all.find(|(_, own)| {
+            let mut parts = own.parts.iter();
+            own.boards.len() > 1 && parts.any(|part| part.id.body == board)
+        });
+        whole.map_or(board, |(whole, _)| *whole)
+    }
+
     /// Whether a body was merged from several.
     pub fn is_merged(&self, body: BodyId) -> bool {
         let assembly = self.all.get(&body);
@@ -726,7 +783,9 @@ impl Assemblies {
 
     /// What there is to say of them all.
     pub fn described(&self) -> HashMap<BodyId, Merged> {
-        let described = self.all.iter().map(|(&body, assembly)| {
+        // A piece that nothing has been done to is a body like any other.
+        let all = self.all.iter().filter(|(_, own)| !own.boards.is_empty());
+        let described = all.map(|(&body, assembly)| {
             let merged = Merged {
                 parts: assembly.parts.iter().map(Piece::described).collect(),
                 is_resized: assembly.is_resized,
@@ -794,12 +853,17 @@ impl Assembly {
                 part.made = Rc::clone(&piece.made);
             }
         }
+        self.note(removed, (step, cut), &sites);
+    }
+
+    /// Takes note of the holes or shapes that came of a cut.
+    fn note(&mut self, removed: &[Removed], (step, cut): (StepId, &CutOut), sites: &[CutSite]) {
         let holes = removed.iter().enumerate();
         self.holes.extend(holes.map(|(nth, removed)| HoleMade {
             cut: step,
             cutter: cut.cutter,
             clearance: cut.clearance,
-            sites: sites.clone(),
+            sites: sites.to_vec(),
             // It has not gone anywhere since.
             place: removed.motion.by,
             removed: removed.clone(),
@@ -807,6 +871,7 @@ impl Assembly {
             is_copy: false,
             is_stretched: false,
             is_raised: cut.is_raised(),
+            is_piece: cut.adds_body(),
             figure: cut.figure(),
         }));
     }
@@ -830,6 +895,16 @@ impl Assembly {
         }
     }
 
+    /// Takes note of this being another size, if it is a piece that was drawn, with nothing else to it.
+    fn stretch_piece(&mut self) {
+        if self.boards.len() < 2 {
+            let mut holes = self.holes.iter_mut();
+            if let Some(piece) = holes.find(|hole| hole.is_piece) {
+                piece.is_stretched = true;
+            }
+        }
+    }
+
     /// Goes along with an edit of the merged body, which was like `before` until then, other than by
     /// going wherever that goes.
     fn follow(&mut self, command: &KernelCommand, before: &Body) {
@@ -844,6 +919,7 @@ impl Assembly {
             }
             KernelCommand::ResizeBody { size, .. } => {
                 self.is_resized = true;
+                self.stretch_piece();
                 if matches!(size, Size::Stretched(..)) {
                     self.stretch();
                 }
@@ -853,7 +929,10 @@ impl Assembly {
                         .for_each(|hole| hole.follow_side(&side));
                 }
             }
-            KernelCommand::MitreEnd { .. } => self.is_resized = true,
+            KernelCommand::MitreEnd { .. } => {
+                self.is_resized = true;
+                self.stretch_piece();
+            }
             KernelCommand::ScaleBody { .. } | KernelCommand::SlopeBody { .. } => {
                 self.is_resized = true;
                 self.stretch();

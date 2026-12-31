@@ -1296,6 +1296,7 @@ mod tests {
             beside: Vec::new(),
             base: None,
             opens: None,
+            is_piece: false,
             figure: None,
         }
     }

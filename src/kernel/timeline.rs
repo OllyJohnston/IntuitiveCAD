@@ -174,28 +174,33 @@ impl Timeline {
 
     /// The later edits of anything that came of what a cut was made in, which may go by how large that is
     /// or by how it balances.
-    pub fn since(&self, cut: StepId) -> Vec<StepId> {
+    pub fn since(&self, cut: StepId) -> Vec<&Step> {
         let mut since = Vec::new();
         let mut touched = HashSet::new();
         let later = self.in_effect().skip_while(|step| step.id != cut);
-        for Step { id, command, .. } in later {
+        for step in later {
+            let Step { id, command, .. } = step;
             if let Some((of, copies)) = command.copies() {
                 if touched.contains(&of) {
                     touched.extend(copies.into_iter().map(|(body, _)| body));
-                    since.push(*id);
+                    since.push(step);
                 }
                 continue;
             }
             match command {
+                KernelCommand::CutWith(own) if *id == cut && own.adds_body() => {
+                    touched.insert(own.cutter);
+                }
                 KernelCommand::CutWith(own) if *id == cut || touched.contains(&own.cutter) => {
                     touched.extend(own.from.iter().map(|site| site.body));
                 }
                 KernelCommand::RotateBody { body, .. }
                 | KernelCommand::MirrorBody { body, .. }
                 | KernelCommand::ResizeBody { body, .. }
+                | KernelCommand::SnapToFloor { body }
                     if touched.contains(body) =>
                 {
-                    since.push(*id);
+                    since.push(step);
                 }
                 KernelCommand::BooleanOp { body, .. }
                     if command.numbers().any(|used| touched.contains(&used)) =>
@@ -222,6 +227,11 @@ impl Timeline {
     /// Whether a cut has something stand out instead of taking anything out.
     pub fn is_raised(&self, cut: StepId) -> bool {
         self.cut_made_by(cut).is_some_and(CutOut::is_raised)
+    }
+
+    /// Whether what a cut was made with became a body of its own instead.
+    pub fn adds_body(&self, cut: StepId) -> bool {
+        self.cut_made_by(cut).is_some_and(CutOut::adds_body)
     }
 
     fn cut_made_by(&self, step: StepId) -> Option<&CutOut> {
@@ -307,6 +317,10 @@ impl Timeline {
             let mut bodies: Vec<_> = sites.iter().map(|site| site.body).collect();
             bodies.dedup();
             return bodies;
+        }
+        if self.adds_body(*cut) {
+            // What it was drawn on is not changed at all.
+            return Vec::new();
         }
         let cut = self.steps.iter().find(|step| step.id == *cut);
         cut.map_or_else(Vec::new, |step| step.command.cut())

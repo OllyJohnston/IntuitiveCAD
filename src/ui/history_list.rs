@@ -407,7 +407,10 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         }
         KernelCommand::ChangeHole(change) => {
             let of = listed(&row.others);
-            let what = if row.is_raised {
+            let what = if row.is_raised && of.is_empty() {
+                // A piece of its own is not on anything.
+                format!("shape of {name}")
+            } else if row.is_raised {
                 format!("shape on {of}")
             } else {
                 format!("hole in {of}")
@@ -857,6 +860,11 @@ mod tests {
                 "Change shape on Rail"
             ]
         );
+        let corners = HoleEdit::Reshape(Reshape::default());
+        let corners = KernelCommand::ChangeHole(HoleChange::new(StepId(0), BodyId(6), corners));
+        let mut piece = row(0, corners, RowState::InEffect);
+        (piece.name, piece.is_raised) = ("shape 1".into(), true);
+        assert_eq!(describe(&piece, UNIT)[0], "Change shape of shape 1");
         let merged = |tools: &[&str]| combined(Boolean::Union, tools);
         assert_eq!(merged(&["box 2"]), "Merge into box 1 | with box 2");
         let three = ["box 2", "cylinder 1", "box 3"];

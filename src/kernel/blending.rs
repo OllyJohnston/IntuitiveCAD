@@ -538,6 +538,7 @@ mod tests {
                 degrees: 70.0,
                 pivot: None,
                 held: None,
+                lifted: None,
             },
             shape.solid.center(),
         );
@@ -561,6 +562,7 @@ mod tests {
                         degrees,
                         pivot: None,
                         held: None,
+                        lifted: None,
                     },
                     shape.solid.center(),
                 );
@@ -606,6 +608,7 @@ mod tests {
             degrees: 130.0,
             pivot: None,
             held: None,
+            lifted: None,
         };
         let turned = slotted
             .rotated(turn, slotted.solid.center())
@@ -655,6 +658,7 @@ mod tests {
             degrees: 30.0,
             pivot: None,
             held: None,
+            lifted: None,
         };
         let by = DVec3::new(7.0, -90.0, 3.0);
         let turned = shape.rotated(turn, shape.solid.center()).expect("turned");

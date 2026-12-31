@@ -5,7 +5,7 @@ use glam::{DVec2, DVec3};
 
 use super::{Kind, Manner, Sketching, State};
 use crate::digging::{asked_of, side_of};
-use crate::kernel::protocol::{Hole, HoleEdit, KernelCommand, Reshape, Retraced};
+use crate::kernel::protocol::{Feature, Hole, HoleEdit, KernelCommand, Reshape, Retraced};
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size};
 use crate::viewport::drawing::{Figure, Pull};
@@ -48,6 +48,8 @@ pub enum Changing {
     Hole,
     /// Something that stands out, this high up.
     Shape(Height),
+    /// The same for something that is a piece of its own.
+    Piece(Height),
 }
 
 impl Sketching {
@@ -121,6 +123,7 @@ impl Sketching {
             let foot = -own.frame.direction(Axis::Y);
             drawn.foot = DVec2::new(foot.dot(u), foot.dot(v));
         }
+        drawn.is_separate = hole.is_piece;
         drawn.measure_from_nearest();
         drawn.look_behind();
         // Whatever goes right through stays that where it is thicker.
@@ -143,12 +146,18 @@ impl Sketching {
 
     /// The same in a few words, for saying so.
     pub fn changing(&self) -> Option<Changing> {
-        self.changed()?;
-        if self.is_out() {
-            self.height().map(Changing::Shape)
-        } else {
-            Some(Changing::Hole)
+        match self.changed()?.feature() {
+            Feature::Hole => Some(Changing::Hole),
+            Feature::Raised => self.height().map(Changing::Shape),
+            Feature::Piece => self.height().map(Changing::Piece),
         }
+    }
+
+    /// Whether it is a piece that stands nowhere near where it was drawn, so that there is nothing to
+    /// measure from.
+    pub(super) fn is_loose(&self) -> bool {
+        let base = self.changed().and_then(|hole| hole.base.as_ref());
+        base.is_some_and(|base| base.is_loose)
     }
 
     /// Whether what there is to change can be like this.
@@ -249,7 +258,7 @@ impl Sketching {
             by: hole.turn.transpose() * by,
             sizes,
             polygon,
-            traced,
+            traced: traced.map(Box::new),
             ..Reshape::default()
         };
         Some(asked_of(hole, HoleEdit::Reshape(reshape)))
@@ -338,6 +347,7 @@ mod tests {
 
     const MM: LengthUnit = LengthUnit::Millimetre;
     const RAIL: BodyId = BodyId(0);
+    const PIECE: BodyId = BodyId(8);
     const SIZE: DVec3 = DVec3::new(120.0, 80.0, 18.0);
 
     /// A rail 100 above the floor with a shape on its end that is 20 out, 25 from one edge and 9 up.
@@ -835,6 +845,112 @@ mod tests {
             }
             let mut modeler = rail_with(hook(), pull, [bigger.clone()]);
             assert_eq!(find(&mut modeler, 0).err().as_deref(), Some("Scaled since"));
+        }
+    }
+
+    /// A hook that was drawn on the end of the rail as a piece of its own, and what became of it.
+    fn piece(later: impl IntoIterator<Item = KernelCommand>) -> (Modeler, Hole) {
+        let mut modeler = rail(hook(), []);
+        carry_out(&mut modeler, KernelCommand::Undo);
+        let drawing = Drawing {
+            ways: [DVec3::Y, DVec3::Z, DVec3::X],
+            middle: DVec3::new(120.0, 25.0, 109.0),
+            figure: hook(),
+            pull: Pull::By(20.0),
+        };
+        let shape = KernelCommand::CutWith(CutOut {
+            cutter: PIECE,
+            from: vec![CutSite {
+                body: RAIL,
+                board: None,
+            }],
+            clearance: None,
+            drawn: Some(drawing.into()),
+            is_separate: true,
+            reshaped: Vec::new(),
+            rows: Vec::new(),
+        });
+        for edit in [shape].into_iter().chain(later) {
+            carry_out(&mut modeler, edit);
+        }
+        let hole = piece_in(&mut modeler);
+        (modeler, hole)
+    }
+
+    fn piece_in(modeler: &mut Modeler) -> Hole {
+        let spot = HoleSpot {
+            body: PIECE,
+            at: modeler.body(PIECE).expect("there").contact.middle(),
+            look: DVec3::Z,
+        };
+        match modeler.execute(KernelCommand::FindHole(spot)) {
+            KernelResult::HoleFound(_, Ok(Some(found))) => *found,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_piece_has_the_same_handles_wherever_it_has_gone_but_no_distances_from_nothing() {
+        let turn = |axis, degrees| KernelCommand::RotateBody {
+            body: PIECE,
+            rotation: Rotation::new(axis, degrees, None).expect("a turn"),
+        };
+        let flip = KernelCommand::MirrorBody {
+            body: PIECE,
+            copy: None,
+            mirror: Mirror {
+                axis: Axis::Y,
+                by: 0.0,
+            },
+        };
+        let away = KernelCommand::MoveBody {
+            body: PIECE,
+            by: DVec3::new(60.0, 0.0, 0.0),
+        };
+        let down = KernelCommand::SnapToFloor { body: PIECE };
+        for (later, is_loose) in [
+            (vec![], false),
+            (vec![away.clone()], true),
+            (
+                vec![away, turn(Axis::Y, 60.0), flip, down, turn(Axis::X, 90.0)],
+                true,
+            ),
+        ] {
+            let what = format!("{later:?}");
+            let (mut modeler, hole) = piece(later);
+            let mut drawn = Sketching::change(&hole, false).expect("a side");
+            drawn.look(3.0, false);
+            assert_eq!(drawn.command(), None, "{what}");
+            assert!(matches!(drawn.changing(), Some(Changing::Piece(_))));
+            assert!(drawn.is_separate && drawn.growth().is_none());
+            let count = if is_loose { 0 } else { 2 };
+            assert_eq!(drawn.numbers().len(), count, "{what}");
+            assert_eq!(drawn.measures().len(), count, "{what}");
+            assert_eq!(drawn.paper(5.0).is_empty(), is_loose);
+            assert_eq!(drawn.paper_edges().is_empty(), is_loose);
+            assert_eq!(drawn.centred().is_empty(), is_loose);
+
+            let before = drawn.traced().expect("one");
+            let outwards = (before.corner(1) - before.corner(0)).normalize() * 6.0;
+            drag(&mut drawn, before.corner(1), before.corner(1) + outwards);
+            drawn.let_go(false);
+            drawn.set_depth(25.0);
+            let shown = drawn.traced().expect("one");
+            let [low, high] = drawn.state.shape.expect("one");
+            let middle = drawn.side.place(low.midpoint(high), 12.5);
+            carry_out(&mut modeler, drawn.command().expect("changed"));
+            let volume = modeler.body(PIECE).expect("there").shape.solid.volume();
+            let expected = shown.area().abs() * 25.0;
+            assert!(
+                (volume - expected).abs() < 1e-2,
+                "{what}: {volume} {expected}"
+            );
+            let again = piece_in(&mut modeler);
+            assert!(middle_of(&again).abs_diff_eq(middle, 1e-3), "{what}");
+            // It starts from there the next time.
+            let drawn = Sketching::change(&again, false).expect("a side");
+            assert_eq!(drawn.command(), None, "{what}");
+            assert!((drawn.traced().expect("one").area() - shown.area()).abs() < 1e-3);
         }
     }
 

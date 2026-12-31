@@ -320,11 +320,12 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
 fn rotated(body: &Body, rotation: Rotation) -> Outcome<Shape> {
     let pivot = rotation.pivot_on(&body.mesh, &body.contact);
     let turned = body.shape.rotated(rotation, pivot)?;
-    if !rotation.is_kept_on_floor(&body.contact) {
+    if rotation.lifted.is_none() && !rotation.is_kept_on_floor(&body.contact) {
         return Ok(turned);
     }
     let turned = Body::new(turned)?;
-    turned.shape.moved_by(turned.contact.to_floor())
+    let lift = rotation.lift(&body.contact, turned.contact.bounds);
+    turned.shape.moved_by(DVec3::Z * lift)
 }
 
 /// Puts what an edit made among the other bodies.
@@ -408,6 +409,7 @@ mod tests {
             degrees,
             pivot,
             held: None,
+            lifted: None,
         })
     }
 

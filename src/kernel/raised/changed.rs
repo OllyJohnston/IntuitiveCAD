@@ -6,8 +6,8 @@ use glam::{DVec2, DVec3};
 
 use super::super::modeler::Modeler;
 use super::super::protocol::{
-    BodyId, Boolean, CutSite, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand, KernelResult,
-    Reshape, Unchangeable,
+    BodyId, Boolean, CutSite, Feature, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand,
+    KernelResult, Reshape, Unchangeable,
 };
 use super::tests::{
     COPY, LEG, NEXT, RAIL, SIZE, TENON, TOOL, VOLUME, WHOLE, assert_volume, board, do_all, draw,
@@ -85,7 +85,7 @@ fn longer(body: BodyId, length: f64) -> KernelCommand {
     }
 }
 
-fn turned(body: BodyId, axis: Axis, degrees: f64) -> KernelCommand {
+pub fn turned(body: BodyId, axis: Axis, degrees: f64) -> KernelCommand {
     KernelCommand::RotateBody {
         body,
         rotation: Rotation::new(axis, degrees, None).expect("a turn"),
@@ -101,7 +101,7 @@ fn mirrored(copy: Option<BodyId>, axis: Axis, by: f64) -> KernelCommand {
 }
 
 /// Every corner of a body, to the nearest hundredth.
-fn corners(modeler: &Modeler, body: BodyId) -> Vec<[i64; 3]> {
+pub fn corners(modeler: &Modeler, body: BodyId) -> Vec<[i64; 3]> {
     let edges = &modeler.body(body).expect("there").mesh.edges;
     let ends = edges.iter().flat_map(|edge| edge.ends);
     let ends = ends.map(|end| end.to_array().map(|at| (at * 100.0).round() as i64));
@@ -112,7 +112,7 @@ fn corners(modeler: &Modeler, body: BodyId) -> Vec<[i64; 3]> {
 }
 
 /// How many of these corners are no longer there.
-fn lost(before: &[[i64; 3]], after: &[[i64; 3]]) -> usize {
+pub fn lost(before: &[[i64; 3]], after: &[[i64; 3]]) -> usize {
     before.iter().filter(|at| !after.contains(at)).count()
 }
 
@@ -246,8 +246,8 @@ fn a_tenon_of_one_board_of_a_merged_body_changes_and_so_do_copies() {
     let in_copy = at_spot(&mut modeler, COPY, [150.0, 240.0, 9.0].into(), DVec3::X);
     let fixed = in_copy.expect_err("a copy");
     assert_eq!(
-        (&*fixed.reason, fixed.is_raised),
-        ("Change the original", true)
+        (&*fixed.reason, fixed.of),
+        ("Change the original", Feature::Raised)
     );
     let tenon = shape(&mut modeler, RAIL, TIP, DVec3::X);
     assert_eq!(tenon.board.as_ref().map(|(body, _)| *body), Some(RAIL));
@@ -715,7 +715,10 @@ fn what_was_stretched_along_with_the_rail_cannot_be_changed() {
     do_all(&mut modeler, [strip, longer(RAIL, 150.0)]);
     let found = at_spot(&mut modeler, RAIL, [105.0, 40.0, 23.0].into(), DVec3::Z);
     let fixed = found.expect_err("no longer as drawn");
-    assert_eq!((&*fixed.reason, fixed.is_raised), ("Scaled since", true));
+    assert_eq!(
+        (&*fixed.reason, fixed.of),
+        ("Scaled since", Feature::Raised)
+    );
 }
 
 #[test]

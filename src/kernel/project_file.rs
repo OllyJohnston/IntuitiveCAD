@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 25;
+const VERSION: u32 = 26;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -297,14 +297,24 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let piece = HoleChange {
+            lifts: vec![(StepId(4), 0.1 + 0.2), (StepId(17), -1.0 / 3.0)],
+            ..HoleChange::new(StepId(0), BODY, HoleEdit::Reshape(Reshape::default()))
+        };
+        let piece = KernelCommand::ChangeHole(piece);
+        twenty_fifth_edits().into_iter().chain([piece]).collect()
+    }
+
+    /// Those of the twenty-fifth version, in which a piece of its own kept its corners.
+    fn twenty_fifth_edits() -> Vec<KernelCommand> {
         let corners = [[0.1 + 0.2, -1.0 / 3.0], [40.0, 1e-7], [7.0, 30.1]];
         let outline = Traced::new(corners.map(DVec2::from));
         let changes = [false, true].map(|has_other_sides| {
             let reshape = HoleEdit::Reshape(Reshape {
-                traced: Some(Retraced {
+                traced: Some(Box::new(Retraced {
                     outline: outline.clone(),
                     has_other_sides,
-                }),
+                })),
                 ..Reshape::default()
             });
             KernelCommand::ChangeHole(HoleChange::new(StepId(0), BODY, reshape))
@@ -631,6 +641,7 @@ mod tests {
                 degrees: 36.869_897_645_844_02,
                 pivot,
                 held: None,
+                lifted: None,
             },
         };
         let merge = |operation| KernelCommand::BooleanOp {
@@ -774,7 +785,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 25] = [
+        let versions: [(&[u8], _); 26] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -835,7 +846,11 @@ mod tests {
                 include_bytes!("testdata/version_24.icad"),
                 twenty_fourth_edits(),
             ),
-            (include_bytes!("testdata/version_25.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_25.icad"),
+                twenty_fifth_edits(),
+            ),
+            (include_bytes!("testdata/version_26.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();
