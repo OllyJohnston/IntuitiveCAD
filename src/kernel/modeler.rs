@@ -12,13 +12,14 @@ use cadrum::{Solid, Tessellation};
 
 use glam::DVec3;
 
+use super::clashes;
 use super::cutting;
 use super::holes;
 use super::parts::{Assemblies, Edit};
 use super::project_file;
 use super::protocol::{
-    BodyId, CutOut, Found, HoleChange, HoleEdit, KernelCommand, KernelResult, Merged, PartId, Past,
-    SpareCommand, SpareNews, StepId, Tried, Updated,
+    BodyId, Clash, CutOut, Found, HoleChange, HoleEdit, KernelCommand, KernelResult, Merged,
+    PartId, Past, SpareCommand, SpareNews, StepId, Tried, Updated,
 };
 use super::raised;
 use super::shape::{Outcome, Shape, check_length, explain};
@@ -255,12 +256,17 @@ impl Modeler {
     /// Works out what an edit would make of its body.
     fn attempt(&self, edit: &KernelCommand) -> Outcome<Box<Tried>> {
         if let KernelCommand::CutWith(cut) = edit {
-            let work_out = if cut.is_raised() {
-                raised::shown
-            } else {
-                cutting::carry_out
-            };
-            let made = work_out(cut, &self.bodies, &self.assemblies).map_err(in_words)?;
+            if cut.is_raised() {
+                let shown = raised::shown(cut, &self.bodies, &self.assemblies);
+                let (host, body, shapes) = shown.map_err(in_words)?;
+                let others = self.bodies.iter().map(|(&id, body)| (id, &**body));
+                return Ok(Box::new(Tried {
+                    clashes: known(clashes::of(&shapes, others)),
+                    ..*tried(host, drafts([(host, &body)])?)?
+                }));
+            }
+            let made = cutting::carry_out(cut, &self.bodies, &self.assemblies);
+            let made = made.map_err(in_words)?;
             let whole = cut.from.first().ok_or(GONE)?.body;
             let made = made
                 .iter()
@@ -273,6 +279,7 @@ impl Modeler {
             mesh: made.mesh.clone(),
             contact: made.contact.clone(),
             others: Vec::new(),
+            clashes: Vec::new(),
         }))
     }
 
@@ -398,7 +405,34 @@ impl Modeler {
         if !made.iter().any(|(body, _)| *body == whole) {
             made.push((whole, built.bodies.get(&whole).ok_or(GONE)?));
         }
-        tried(whole, drafts(made)?)
+        Ok(Box::new(Tried {
+            clashes: known(self.clashes_in(&built, whole, part.merge)),
+            ..*tried(whole, drafts(made)?)?
+        }))
+    }
+
+    /// What the shapes that a step just carried out has standing out of a body run into.
+    fn clashes_in(&self, built: &Built, whole: BodyId, cut: StepId) -> Outcome<Vec<Clash>> {
+        let holes = built.assemblies.holes(whole).iter();
+        let raised = holes.filter(|hole| hole.is_raised && !hole.is_copy && !hole.is_stretched);
+        let (raised, beside): (Vec<_>, Vec<_>) = raised.partition(|hole| hole.cut == cut);
+        let Some(site) = raised.first().and_then(|raised| raised.sites.first()) else {
+            return Ok(Vec::new());
+        };
+        let shapes = raised.iter().map(|raised| raised.removed.shape());
+        let shapes: Vec<_> = shapes.collect::<Outcome<_>>()?;
+        let others = built.bodies.iter().filter(|(id, _)| **id != whole);
+        let mut found = clashes::of(&shapes, others.map(|(&id, body)| (id, &**body)))?;
+        let before = self.done.get(&cut).and_then(|done| {
+            let mut from = done.command.numbers().zip(&done.from);
+            from.find(|(body, _)| *body == site.body)?.1.as_ref()
+        });
+        let before = before.map(|before| &**before);
+        let since = beside.into_iter();
+        let since = since.filter(|other| self.timeline.is_later(other.cut, cut));
+        let since: Vec<_> = since.collect();
+        found.splice(0..0, clashes::with_own(&raised, whole, before, &since)?);
+        Ok(found)
     }
 
     /// Has a change to a hole say what later steps went by, for them to leave their bodies where they
@@ -660,6 +694,14 @@ impl Modeler {
     }
 }
 
+/// What a shape runs into as far as that is known, as it can be made anyway.
+fn known(clashes: Outcome<Vec<Clash>>) -> Vec<Clash> {
+    clashes.unwrap_or_else(|reason| {
+        log::warn!(reason; "What a shape runs into could not be found out");
+        Vec::new()
+    })
+}
+
 /// What there is to show of an edit to a body, given all that would be different.
 fn tried(whole: BodyId, mut made: Vec<(BodyId, Drawn)>) -> Outcome<Box<Tried>> {
     let at = made.iter().position(|(body, _)| *body == whole);
@@ -673,6 +715,7 @@ fn tried(whole: BodyId, mut made: Vec<(BodyId, Drawn)>) -> Outcome<Box<Tried>> {
         mesh,
         contact,
         others: others.collect(),
+        clashes: Vec::new(),
     }))
 }
 

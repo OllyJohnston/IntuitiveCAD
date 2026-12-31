@@ -1,6 +1,8 @@
 //! The strip above the toolbar while a shape is being drawn on a side of a body, or one that stands out
 //! is being changed.
 
+mod outline;
+
 use egui::{Button, Color32, Id, Rect, Response, RichText, Ui};
 
 use super::join_marks::{green, yellow};
@@ -12,13 +14,16 @@ use super::to_color;
 use crate::digging::Number;
 use crate::shape_maker::SIZE_LIMITS;
 use crate::sketching::changing::Height;
+use crate::sketching::outlining::{Pick, Told as Outlined, Tracing};
 use crate::sketching::{Behind, Growth, Kind, Manner, Sketching};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::slot::Slot;
 
 /// How wide the window has to be for everything about the longest sizes to go on one line.
-const WIDE: f32 = 960.0;
+const WIDE: f32 = 1000.0;
+/// Between one kind of shape and the next.
+const KIND_GAP: f32 = 4.0;
 
 fn strip_id() -> Id {
     Id::unique("draw strip")
@@ -45,6 +50,8 @@ pub struct Shown {
     pub is_merged: bool,
     pub manner: Manner,
     pub has_shape: bool,
+    /// All that there is to say of an outline while that is being drawn.
+    pub outline: Option<Outlined>,
     /// The slot that it is, if it is one.
     pub slot: Option<Slot>,
     /// The ways that it is in the middle.
@@ -65,6 +72,8 @@ pub struct Shown {
     /// Whether there is an arrow to drag, which there is not as seen from straight ahead.
     pub has_arrow: bool,
     pub refused: Option<String>,
+    /// What it runs into, which does not keep it from being possible.
+    pub clash: Option<String>,
     pub can_keep: bool,
 }
 
@@ -73,6 +82,11 @@ pub struct Shown {
 pub struct Entered {
     pub manner: Option<Manner>,
     pub typed: Option<(Number, f64)>,
+    /// The number that is being typed, whether or not it changes.
+    pub typing: Option<Number>,
+    /// What was typed of the next side of an outline, and whatever else is to be done to that.
+    pub laid: Option<Tracing>,
+    pub traced: Option<Tracing>,
     pub depth: Option<f64>,
     pub height: Option<f64>,
     pub is_out: Option<bool>,
@@ -84,13 +98,17 @@ pub struct Entered {
 }
 
 impl Entered {
-    /// Does what was asked for to what is being drawn.
-    pub fn draw(self, drawn: &mut Sketching) {
+    /// Does what was asked for to what is being drawn, and returns whether that is to be kept now.
+    pub fn draw(self, drawn: &mut Sketching) -> bool {
         if let Some(manner) = self.manner {
             drawn.set_manner(manner);
         }
+        drawn.note_typing(self.typing);
         if let Some((number, length)) = self.typed {
             drawn.set(number, length);
+        }
+        for asked in [self.laid, self.traced].into_iter().flatten() {
+            drawn.trace(asked);
         }
         if let Some(depth) = self.depth {
             drawn.set_depth(depth);
@@ -107,6 +125,8 @@ impl Entered {
         if self.goes_through {
             drawn.go_through();
         }
+        // What was typed right before may not be possible.
+        self.is_done && !(self.typed.is_some() && drawn.told().is_some_and(|told| told.is_refused))
     }
 }
 
@@ -119,7 +139,7 @@ pub fn show(
     unit: LengthUnit,
     enter: &mut bool,
 ) -> (Rect, Entered) {
-    let failure = shown.refused.as_deref();
+    let failure = shown.refused.as_deref().or(shown.clash.as_deref());
     strip::show(ctx, strip_id(), toolbar, failure, |ui, numbers| {
         let mut form = Form {
             shown,
@@ -132,12 +152,20 @@ pub fn show(
         let sizes = shown.values.iter().filter(is_size).count();
         let (sizes, distances) = shown.values.split_at(sizes);
         let is_wide = ui.ctx().content_rect().width() > WIDE;
+        let open = shown.outline.as_ref().filter(|outline| !outline.is_closed);
         ui.vertical(|ui| {
             ui.horizontal(|ui| form.tell(ui));
             ui.horizontal(|ui| {
                 form.manner(ui);
                 ui.add_space(PART_GAP);
-                form.group(ui, sizes);
+                match (open, &shown.outline) {
+                    (Some(open), _) => form.next_side(ui, open, enter),
+                    (None, Some(closed)) => {
+                        form.group(ui, sizes, enter);
+                        form.picked(ui, closed);
+                    }
+                    (None, None) => form.group(ui, sizes, enter),
+                }
                 if is_wide {
                     ui.add_space(PART_GAP);
                     form.look(ui);
@@ -148,6 +176,9 @@ pub fn show(
                     if !is_wide {
                         form.look(ui);
                         ui.add_space(PART_GAP);
+                        if let Some(open) = open {
+                            outline::tell_pulls(ui, open);
+                        }
                     }
                     if let Some(slot) = shown.slot {
                         ui.label(RichText::new(ends_of(slot, unit)).weak());
@@ -155,7 +186,12 @@ pub fn show(
                 });
             }
             ui.horizontal(|ui| {
-                form.group(ui, distances);
+                if let Some(open) = open {
+                    form.go_on(ui, open, enter);
+                    form.cancel(ui);
+                    return;
+                }
+                form.group(ui, distances, enter);
                 ui.add_space(PART_GAP);
                 match shown.height {
                     Some(height) => {
@@ -201,10 +237,19 @@ impl Form<'_> {
             ui.label(RichText::new("Click another board to cut that too").weak());
             ui.add_space(PART_GAP);
         }
+        if let Some(outline) = &shown.outline
+            && outline::tell(ui, outline)
+        {
+            return;
+        }
         match told(shown, self.unit) {
             Told::Result(words, color) => ui.colored_label(color, words),
             Told::Next(words) => ui.label(RichText::new(words).weak()),
         };
+        if let Some(outline) = &shown.outline {
+            ui.add_space(PART_GAP);
+            ui.label(RichText::new(outline::sides_of(outline)).weak());
+        }
         if shown.has_shape && shown.is_out && shown.height.is_none() {
             ui.add_space(PART_GAP);
             self.piece(ui);
@@ -261,11 +306,18 @@ impl Form<'_> {
                     "Polygon",
                     "With equal sides, such as for the head of a bolt.",
                 ),
+                (
+                    Kind::Outline,
+                    "Outline",
+                    "Corner by corner, with straight sides between them.",
+                ),
             ] {
                 let button = Button::selectable(manner.kind == kind, name);
                 if ui.add(button).on_hover_text(hint).clicked() {
                     chosen.kind = kind;
                 }
+                // They belong together.
+                ui.add_space(KIND_GAP - ui.spacing().item_spacing.x);
             }
             ui.add_space(PART_GAP);
         }
@@ -277,7 +329,7 @@ impl Form<'_> {
             }
             self.numbers.push(&response);
             self.boxes.push(response);
-        } else {
+        } else if manner.kind != Kind::Outline {
             chosen.from_middle = self.start(ui);
         }
         self.entered.manner = (chosen != manner).then_some(chosen);
@@ -301,8 +353,13 @@ impl Form<'_> {
     }
 
     /// Numbers with what they are in front of each kind.
-    fn group(&mut self, ui: &mut Ui, values: &[Value]) {
+    fn group(&mut self, ui: &mut Ui, values: &[Value], enter: &mut bool) {
         let mut group = None;
+        let picked = self
+            .shown
+            .outline
+            .as_ref()
+            .and_then(|outline| outline.picked);
         for value in values {
             let title = self.title_of(value.number);
             if group != Some(title) {
@@ -319,12 +376,22 @@ impl Form<'_> {
             let name = axis.map(|axis| ui.colored_label(to_color(axis.color()), axis.name()));
             let hint = self.hint_of(value.number);
             let (length, limits) = (value.length, value.limits);
-            let (mut response, typed) = self.number(ui, (length, limits), hint, false);
+            // Typing starts with what was chosen of an outline.
+            let is_first = match picked {
+                Some(Pick::Side(_)) => value.number == Number::Side,
+                Some(Pick::Corner(_)) => axis.is_some(),
+                None => false,
+            };
+            let is_to_type = is_first && takes_typing(ui, enter);
+            let (mut response, typed) = self.number(ui, (length, limits), hint, is_to_type);
             if let Some(name) = name {
                 response = response.labelled_by(name.id);
             }
             if let Some(length) = typed {
                 self.entered.typed = Some((value.number, length));
+            }
+            if response.has_focus() || response.lost_focus() {
+                self.entered.typing = Some(value.number);
             }
             self.note(response);
         }
@@ -432,7 +499,17 @@ impl Form<'_> {
     fn finish(&mut self, ui: &mut Ui) {
         ui.add_space(PART_GAP);
         let boxes: Vec<_> = self.boxes.iter().collect();
-        self.entered.is_done = strip::keep(ui, self.shown.can_keep, &boxes);
+        let is_typing = boxes
+            .iter()
+            .any(|number| number.has_focus() || number.lost_focus());
+        let outline = self.shown.outline.as_ref();
+        // Whoever typed something that is not possible would not have it left out without a word.
+        let is_refused = is_typing && outline.is_some_and(|outline| outline.is_refused);
+        self.entered.is_done = strip::keep(ui, self.shown.can_keep && !is_refused, &boxes);
+        self.cancel(ui);
+    }
+
+    fn cancel(&mut self, ui: &mut Ui) {
         let cancel = ui.add(Button::new("Cancel").min_size(BUTTON));
         self.entered.is_cancelled = cancel.on_hover_text("Escape does too.").clicked();
     }
@@ -441,10 +518,22 @@ impl Form<'_> {
         self.shown.manner.is_from_middle()
     }
 
+    fn is_outline(&self) -> bool {
+        self.shown.manner.kind == Kind::Outline
+    }
+
+    /// Whether distances are those of a corner of an outline.
+    fn is_corner(&self) -> bool {
+        let outline = self.shown.outline.as_ref();
+        outline.is_some_and(|outline| matches!(outline.picked, Some(Pick::Corner(_))))
+    }
+
     fn title_of(&self, number: Number) -> &'static str {
         match number {
             Number::Distance(_) if self.is_from_middle() => "Edge to middle",
+            Number::Distance(_) if self.is_corner() => "Edge to corner",
             Number::Distance(_) => "Edge to side",
+            Number::Side if self.is_outline() => "This side",
             Number::Diameter => "Ø",
             Number::Across | Number::Side => size_named(number, self.shown.manner.polygon(0.0))[0],
             _ => "Size",
@@ -456,6 +545,14 @@ impl Form<'_> {
             Number::Distance(_) if self.is_from_middle() => {
                 "From the edge that the line goes to, to the middle of the shape. Below 0 it is past \
                  that edge."
+            }
+            Number::Distance(_) if self.is_corner() => {
+                "From the edge that the line goes to, to the corner that is chosen. Below 0 that is past \
+                 the edge."
+            }
+            Number::Side if self.is_outline() => {
+                "How long the side is that is chosen. The end marked Held stays where it is, and no side \
+                 turns."
             }
             Number::Distance(_) => {
                 "From the edge that the line goes to, to the near side of the shape. Below 0 that is \
@@ -562,8 +659,11 @@ mod tests {
     use crate::ui::SMALLEST_WINDOW;
     use crate::ui::test_support::Screen;
 
+    pub(super) const CLASH: &str = "Overlaps A slat with a long name, another part of A side with a \
+        long name and 12 others. You can still keep it.";
+
     /// The most that there ever is to show.
-    fn shown() -> Shown {
+    pub(super) fn shown() -> Shown {
         let value = |number, length| Value {
             number,
             length,
@@ -576,6 +676,7 @@ mod tests {
             also: Some("Cuts Middle shelf as well".into()),
             manner: Manner::default(),
             has_shape: true,
+            outline: None,
             slot: None,
             centred: vec![Axis::Y, Axis::Z],
             behind: Behind::Leaves(6.0),
@@ -594,6 +695,7 @@ mod tests {
             can_go_through: true,
             has_arrow: true,
             refused: None,
+            clash: None,
             can_keep: true,
         }
     }
@@ -667,6 +769,7 @@ mod tests {
             also: None,
             behind: Behind::Untouched,
             is_out: true,
+            clash: Some(CLASH.into()),
             ..shown()
         };
         let growths = [
@@ -725,6 +828,10 @@ mod tests {
         }
         rig.with(|screen, ui| screen.frame(vec![Event::Text("9".into())], ui));
         assert_eq!(rig.shown.depth, 9.0);
+        // Being in the way of something is said while typing goes on, and does not keep it from being kept.
+        rig.shown.clash = Some("Overlaps Fence. You can still keep it.".into());
+        rig.with(|screen, ui| screen.settle(ui));
+        assert!(rig.screen.shows("Overlaps Fence. You can still keep it."));
         rig.with(|screen, ui| screen.press(Key::Enter, ui));
         assert_eq!(
             rig.entered.iter().filter(|entered| entered.is_done).count(),

@@ -2,6 +2,7 @@
 
 pub mod angle_marks;
 pub mod body_menu;
+pub mod clash_marks;
 pub mod compass;
 mod counter;
 pub mod cut_list;
@@ -46,6 +47,7 @@ pub mod swatches;
 mod test_support;
 mod tool_button;
 pub mod toolbar;
+pub mod trace_marks;
 pub mod turn_rings;
 pub mod workspace_panel;
 

@@ -14,13 +14,14 @@ const TICK: f32 = 5.0;
 /// Between two labels, in points.
 const LABEL_GAP: f32 = 2.0;
 
-/// Draws the lines and their numbers, and returns the space that those take up.
+/// Draws the lines and their numbers in the `room`, clear of what was there `before`, and returns the
+/// space that those take up.
 pub fn show(
     ctx: &egui::Context,
     Seen { camera, viewport }: Seen<'_>,
     measures: &[Measure],
     unit: LengthUnit,
-    room: Rect,
+    (room, before): (Rect, &[Rect]),
 ) -> Vec<Rect> {
     let painter = ctx.layer_painter(LayerId::background());
     let seen = measures.iter().filter_map(|measure| {
@@ -56,22 +57,32 @@ pub fn show(
             return (label, Vec2::DOWN);
         };
         let out = (to - from).normalized();
-        let space = Rect::from_center_size(past(to, out, label.space.size()), label.space.size());
-        label.space = space.translate(shift_into(room, space));
+        place_past(&mut label, to, out, room);
         (label, out)
     });
     // None of the lines may go across a label.
     let labels: Vec<_> = labels.collect();
-    let mut taken: Vec<Rect> = Vec::new();
+    let mut taken = before.to_vec();
     for (mut label, out) in labels {
         // Two short ones can end up in one place.
-        if let Some(other) = taken.iter().find(|other| other.intersects(label.space)) {
-            let away = clear_of(*other, label.space, out);
-            label.space = label.space.translate(away);
-        }
+        keep_clear(&mut label, out, &taken);
         taken.push(label.show(ctx));
     }
-    taken
+    taken.split_off(before.len())
+}
+
+/// Puts a label further `out` than a place.
+pub(super) fn place_past(label: &mut DragLabel, from: Pos2, out: Vec2, room: Rect) {
+    let size = label.space.size();
+    let space = Rect::from_center_size(past(from, out, size), size);
+    label.space = space.translate(shift_into(room, space));
+}
+
+/// Moves a label on `out` if it is over one that is there already.
+pub(super) fn keep_clear(label: &mut DragLabel, out: Vec2, taken: &[Rect]) {
+    if let Some(other) = taken.iter().find(|other| other.intersects(label.space)) {
+        label.space = label.space.translate(clear_of(*other, label.space, out));
+    }
 }
 
 /// Half way along a line, a little towards its start, where the label is clear of the hole.

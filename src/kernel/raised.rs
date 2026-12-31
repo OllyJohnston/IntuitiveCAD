@@ -2,6 +2,7 @@
 //! object of their own.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use super::cutting::cutter_of;
 use super::parts::Assemblies;
@@ -25,7 +26,7 @@ pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made
         // It was taken off again.
         return Ok(vec![(cut.cutter, None)]);
     }
-    let (host, Raised { shape, joined }) = raise(cut, bodies, assemblies)?;
+    let (host, Raised { shape, joined, .. }) = raise(cut, bodies, assemblies)?;
     Ok(if cut.adds_body() {
         vec![(cut.cutter, Some(Body::left(shape, HashSet::new())))]
     } else {
@@ -35,15 +36,21 @@ pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made
 }
 
 /// What to show while that is tried out: the body with what was drawn on it, whether or not they are
-/// to be one.
-pub fn shown(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
-    let (host, Raised { joined, .. }) = raise(cut, bodies, assemblies)?;
-    Ok(vec![(host, Some(Body::left(joined, HashSet::new())))])
+/// to be one, and all that was drawn.
+pub fn shown(
+    cut: &CutOut,
+    bodies: &Bodies,
+    assemblies: &Assemblies,
+) -> Result<(BodyId, Rc<Body>, Vec<Shape>), Trouble> {
+    let (host, Raised { joined, shapes, .. }) = raise(cut, bodies, assemblies)?;
+    Ok((host, Body::left(joined, HashSet::new()), shapes))
 }
 
 struct Raised {
     /// What was drawn, looking like what it is on.
     shape: Shape,
+    /// That and all that was repeated from it.
+    shapes: Vec<Shape>,
     /// What it is on together with that, and all that was repeated from it.
     joined: Shape,
 }
@@ -80,7 +87,11 @@ fn join_all(
         holding(&on, repeated)?.ok_or(NOT_ALL_ON_IT)?;
     }
     let joined = join(host, &shapes)?;
-    Ok(Raised { shape, joined })
+    Ok(Raised {
+        shape,
+        shapes,
+        joined,
+    })
 }
 
 /// A piece of its own, of the same as what it is on. Any grain goes along its longest side, as nobody
@@ -127,10 +138,10 @@ fn join(host: &Body, raised: &[Shape]) -> Outcome<Shape> {
 }
 
 #[cfg(test)]
-mod changed;
+pub mod changed;
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::f64::consts::PI;
 
     use glam::{DVec3, Vec3};
@@ -362,7 +373,7 @@ mod tests {
         let flush = Figure::Rectangle([40.0, 18.0]);
         for woods in [[Material::Oak; 2], [Material::Oak, Material::Pine]] {
             let mut modeler = rail(0.0);
-            let tenon = draw(TOOL, on_end(&modeler, flush, 30.0), WHOLE, false);
+            let tenon = draw(TOOL, on_end(&modeler, flush.clone(), 30.0), WHOLE, false);
             do_all(&mut modeler, [board(LEG, -DVec3::X * SIZE.x)]);
             let coats = [RAIL, LEG].into_iter().zip(woods);
             let coats = coats.map(|(body, material)| {
@@ -448,7 +459,7 @@ mod tests {
         let mut modeler = joined();
         let drawing = on_end(&modeler, TENON, 30.0);
         let planks = found(&mut modeler, RAIL).planks;
-        let on = |index: usize| draw(TOOL, drawing, planks[index].site, false);
+        let on = |index: usize| draw(TOOL, drawing.clone(), planks[index].site, false);
         assert_eq!(
             refusal(&mut modeler, on(1)),
             NOT_ON_IT,
@@ -651,7 +662,7 @@ mod tests {
             let drawing = on_top(at, figure, out);
             refusal(&mut modeler, draw(TOOL, drawing, WHOLE, false))
         };
-        assert_eq!(refused([150.0, 40.0, 18.0], circle, 5.0), NOT_ON_IT);
+        assert_eq!(refused([150.0, 40.0, 18.0], circle.clone(), 5.0), NOT_ON_IT);
         // Only along an edge.
         let beside = Figure::Rectangle([20.0, 20.0]);
         assert_eq!(refused([130.0, 40.0, 18.0], beside, 5.0), NOT_ON_IT);
@@ -668,7 +679,7 @@ mod tests {
             figure: Figure::Rectangle([4.0, 4.0]),
             pull: Pull::By(3.0),
         };
-        do_all(&mut modeler, [draw(COPY, side, WHOLE, false)]);
+        do_all(&mut modeler, [draw(COPY, side.clone(), WHOLE, false)]);
         let again = draw(BodyId(10), side, WHOLE, false);
         assert_eq!(refusal(&mut modeler, again), NOTHING_NEW);
     }

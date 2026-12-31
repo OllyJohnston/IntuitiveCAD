@@ -1,5 +1,6 @@
 //! The end of a list of lengths, where one that is not listed can be typed or dragged.
 
+use std::cell::Cell;
 use std::ops::RangeInclusive;
 
 use egui::{CursorIcon, DragValue, Response, Stroke, Ui, Vec2};
@@ -68,6 +69,59 @@ pub fn degrees(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
 /// is finished.
 pub fn corner(ui: &mut Ui, shown: f64) -> (Response, Option<f64>) {
     typed(ui, shown, -MOST_DEGREES..=MOST_DEGREES, &Corner)
+}
+
+/// What was typed over a number that goes with something else for as long as nothing is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Typed {
+    Number(f64),
+    /// All of it was erased.
+    Nothing,
+}
+
+/// How long something is that goes with the pointer until its length is typed.
+pub fn following(
+    ui: &mut Ui,
+    shown: f64,
+    limits: (f64, f64),
+    unit: LengthUnit,
+) -> (Response, Option<Typed>) {
+    typed_over(ui, shown, limits, &In(unit))
+}
+
+/// How wide a corner is, in degrees, that goes with the pointer until that is typed.
+pub fn following_corner(ui: &mut Ui, shown: f64) -> (Response, Option<Typed>) {
+    typed_over(ui, shown, (0.0, 360.0), &Corner)
+}
+
+fn typed_over(
+    ui: &mut Ui,
+    shown: f64,
+    limits: (f64, f64),
+    kind: &impl Kind,
+) -> (Response, Option<Typed>) {
+    let range = limits.0.min(0.0)..=limits.1;
+    let (number, entered, edited) = number_read(ui, shown, range, kind, Edit::Live);
+    let usable = entered.filter(|entered| entered.length >= limits.0);
+    let typed = match edited.filter(|_| number.has_focus()) {
+        Some(true) => Some(Typed::Nothing),
+        // Typing 0.5 starts with 0, which is no length at all, but no longer goes with anything.
+        Some(false) => Some(Typed::Number(
+            usable.map_or(shown, |entered| entered.length),
+        )),
+        None => {
+            let new = usable.filter(|entered| entered.is_new);
+            new.map(|entered| Typed::Number(entered.length))
+        }
+    };
+    (number, typed)
+}
+
+/// The number that a text stands for, with spaces between its digits or a minus sign from a document.
+fn read(text: &str) -> Option<f64> {
+    let digits = text.chars().filter(|letter| !letter.is_whitespace());
+    let plain = digits.map(|letter| if letter == '−' { '-' } else { letter });
+    plain.collect::<String>().parse().ok()
 }
 
 /// A length that nobody has typed yet, with its `name` in its place. It takes effect once it is
@@ -277,6 +331,19 @@ fn number(
     kind: &impl Kind,
     edit: Edit,
 ) -> (Response, Option<Entered>) {
+    let (number, entered, _) = number_read(ui, shown, range, kind, edit);
+    (number, entered)
+}
+
+/// The same, and whether what the box says was read again, and if so whether that is nothing.
+fn number_read(
+    ui: &mut Ui,
+    shown: f64,
+    range: RangeInclusive<f64>,
+    kind: &impl Kind,
+    edit: Edit,
+) -> (Response, Option<Entered>, Option<bool>) {
+    let edited = Cell::new(None);
     let scale = kind.one();
     let drag_rate = if edit == Edit::Typed { 0.0 } else { DRAG_RATE };
     let mut entered = None;
@@ -294,8 +361,12 @@ fn number(
     .range(range.start() / scale..=range.end() / scale)
     .clamp_existing_to_range(false)
     .custom_formatter(|value, _| kind.figure(value * scale))
+    .custom_parser(|text| {
+        edited.set(Some(text.trim().is_empty()));
+        read(text)
+    })
     .suffix(kind.suffix())
     .update_while_editing(edit == Edit::Live);
     let response = ui.add(number);
-    (response, entered)
+    (response, entered, edited.get())
 }

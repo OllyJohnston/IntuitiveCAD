@@ -26,6 +26,7 @@ use crate::viewport::polygon::{Polygon, within};
 use crate::viewport::side::Side;
 use crate::viewport::sizes::Sizes;
 use crate::viewport::slot::Slot;
+use crate::viewport::traced::{Traced, ends_of};
 
 /// Lengths closer together than this many millimetres are the same. Meshes are in single precision.
 const CLOSE: f64 = 1e-3;
@@ -198,6 +199,9 @@ pub struct Digging {
     /// What it is like, if it was drawn as a polygon. What it reaches is then a square about its middle,
     /// as wide as that is across.
     polygon: Option<Polygon>,
+    /// What it is like along the ways that it does not go, about its middle, if it was drawn corner by
+    /// corner.
+    traced: Option<Traced>,
     /// Whether it stands out, rather than being a hole.
     is_raised: bool,
     /// The edges of the cutter, with 0 to 1 for as far as it reaches.
@@ -239,6 +243,8 @@ impl Digging {
         });
         let clearance = hole.clearance.unwrap_or_default();
         let room = [now[0] - clearance, now[1] + clearance];
+        let into = own.iter().position(|(own, _)| *own == Axis::Z);
+        let is_drawn = hole.is_slot() || hole.is_traced() || polygon.is_some();
         let ways = [0, 1, 2].map(|way| {
             if is_raised {
                 // Out of the side, and wherever it goes on that.
@@ -248,10 +254,14 @@ impl Digging {
                     Way::Between
                 };
             }
+            if hole.is_traced() && host.is_some() && Some(way) != into {
+                // Where it goes over an edge, it is still measured from there.
+                return Way::Between;
+            }
             let is_open = End::ALL.map(|end| match host {
                 Some(host) => outside(room, end, way) + CLOSE >= outside(host, end, way),
                 // It goes in one way and comes out that way only.
-                None if (hole.is_slot() || polygon.is_some()) && own[way].0 != Axis::Z => false,
+                None if is_drawn && own[way].0 != Axis::Z => false,
                 None => !has_wall(mesh, frame, room, (way, end)),
             });
             match is_open {
@@ -291,7 +301,16 @@ impl Digging {
         let size = now[1] - now[0];
         let share = |point| (frame.to_own(point) - now[0]) / size;
         let edges = hole.mesh.pieces_of(Part::Whole);
-        let edges = edges.map(|ends| ends.map(share)).collect();
+        let edges: Vec<_> = edges.map(|ends| ends.map(share)).collect();
+        let traced = into.filter(|_| hole.is_traced()).and_then(|into| {
+            let end = edges.iter();
+            let end = end.filter(|ends| ends.iter().all(|share: &DVec3| share[into] < 0.5));
+            let at = |share: DVec3| {
+                let off = (share - 0.5) * size;
+                DVec2::from(ways_across(into).map(|way| off[way]))
+            };
+            Traced::round(end.map(|ends| ends.map(at)))
+        });
         Self {
             hole: Box::new(hole),
             frame,
@@ -306,6 +325,7 @@ impl Digging {
             now,
             clearance,
             polygon,
+            traced,
             is_raised,
             edges,
             held: None,
@@ -352,6 +372,11 @@ impl Digging {
         self.set(Number::Across, polygon.across);
     }
 
+    /// Which way what was drawn goes in or out.
+    fn way_in(&self) -> Option<usize> {
+        self.own.iter().position(|(own, _)| *own == Axis::Z)
+    }
+
     /// The slot that it is, if it is one.
     pub fn slot(&self) -> Option<Slot> {
         self.slot_across().map(|(_, slot)| slot)
@@ -359,9 +384,7 @@ impl Digging {
 
     /// The same, after the two ways that it lies across.
     fn slot_across(&self) -> Option<([usize; 2], Slot)> {
-        let into = self.own.iter().position(|(own, _)| *own == Axis::Z);
-        let into = into.filter(|_| self.hole.is_slot())?;
-        let across = [(into + 1) % 3, (into + 2) % 3];
+        let across = ways_across(self.way_in().filter(|_| self.hole.is_slot())?);
         let size = self.now[1] - self.now[0];
         Some((across, Slot::of(across.map(|way| size[way]).into())))
     }
@@ -399,7 +422,11 @@ impl Digging {
         }
         numbers.extend(named(Number::Size, &|way| {
             let far = self.nearest[way].opposite();
-            is_between(way) && !is_across(way) && self.can_move[way][far as usize]
+            // The sides of an outline are what they were drawn as.
+            self.traced.is_none()
+                && is_between(way)
+                && !is_across(way)
+                && self.can_move[way][far as usize]
         }));
         numbers.extend(named(Number::Depth, &|way| match self.ways[way] {
             Way::Into(open) => {
@@ -708,6 +735,10 @@ impl Digging {
                 }
                 let radius = self.length(Number::Diameter) / 2.0;
                 about != open || off.reject_from_normalized(DVec3::AXES[about]).length() <= radius
+            })
+            && self.traced_across().is_none_or(|(across, traced)| {
+                let off = inside - self.now[0].midpoint(self.now[1]);
+                across.contains(&open) || traced.has(across.map(|way| off[way]).into())
             });
         is_in.then_some((across, at))
     }
@@ -865,6 +896,7 @@ impl Digging {
             self.frame.to_world(at)
         };
         let made_anew = self.slot_edges().or_else(|| self.polygon_edges());
+        let made_anew = made_anew.or_else(|| self.traced_edges());
         let edges = made_anew.unwrap_or_else(|| self.edges.clone());
         edges.into_iter().map(move |ends| (ends, ends.map(place)))
     }
@@ -872,21 +904,39 @@ impl Digging {
     /// Those of a slot, which stays round at its ends whatever its size.
     fn slot_edges(&self) -> Option<Vec<[DVec3; 2]>> {
         let (across, slot) = self.slot_across()?;
-        Some(self.edges_of(across, &slot.ring(ROUND), &slot.corners()))
+        Some(self.edges_of(across, &closed(&slot.ring(ROUND)), &slot.corners()))
     }
 
     /// Those of a polygon, which can have more sides by now. Its sides end where the object does.
     fn polygon_edges(&self) -> Option<Vec<[DVec3; 2]>> {
         let (across, corners) = self.polygon_across()?;
-        let corners = match self.host.filter(|_| !self.is_raised) {
-            Some(host) => {
-                let middle = self.now[0].midpoint(self.now[1]);
-                let room = host.map(|end| DVec2::from(across.map(|way| (end - middle)[way])));
-                within(room, corners)
-            }
+        let corners = match self.host_across(across) {
+            Some(room) => within(room, corners),
             None => corners,
         };
-        Some(self.edges_of(across, &corners, &corners))
+        Some(self.edges_of(across, &closed(&corners), &corners))
+    }
+
+    /// Those of an outline, whose sides end where the object does as well.
+    fn traced_edges(&self) -> Option<Vec<[DVec3; 2]>> {
+        let (across, traced) = self.traced_across()?;
+        let lines = match self.host_across(across) {
+            Some(room) => traced.round_within(room),
+            None => traced.sides().collect(),
+        };
+        Some(self.edges_of(across, &lines, &ends_of(&lines)))
+    }
+
+    /// The ways that an outline lies across, and what it is like there.
+    fn traced_across(&self) -> Option<([usize; 2], &Traced)> {
+        Some((ways_across(self.way_in()?), self.traced.as_ref()?))
+    }
+
+    /// How far what a hole is in reaches from the middle of that, these ways.
+    fn host_across(&self, across: [usize; 2]) -> Option<[DVec2; 2]> {
+        let host = self.host.filter(|_| !self.is_raised)?;
+        let middle = self.now[0].midpoint(self.now[1]);
+        Some(host.map(|end| DVec2::from(across.map(|way| (end - middle)[way]))))
     }
 
     /// The ways that a polygon lies across, and where its corners are from its middle.
@@ -899,9 +949,14 @@ impl Digging {
         Some((across, corners.collect()))
     }
 
-    /// Those round both of its ends and between them, given the ways that it lies across and the places
-    /// about its middle where they are.
-    fn edges_of(&self, across: [usize; 2], ring: &[DVec2], corners: &[DVec2]) -> Vec<[DVec3; 2]> {
+    /// Those round both of its ends and between them, given the ways that it lies across, and the lines
+    /// and the places about its middle where they are.
+    fn edges_of(
+        &self,
+        across: [usize; 2],
+        round: &[[DVec2; 2]],
+        corners: &[DVec2],
+    ) -> Vec<[DVec3; 2]> {
         let size = DVec2::from(across.map(|way| (self.now[1] - self.now[0])[way]));
         let place = |at: DVec2, end: f64| {
             let mut share = DVec3::splat(end);
@@ -911,9 +966,8 @@ impl Digging {
             share
         };
         let rims = [0.0, 1.0].into_iter().flat_map(|end| {
-            let next = ring.iter().cycle().skip(1);
-            let lines = ring.iter().zip(next);
-            lines.map(move |(from, to)| [place(*from, end), place(*to, end)])
+            let lines = round.iter();
+            lines.map(move |ends| ends.map(|at| place(at, end)))
         });
         let down = corners.iter();
         let down = down.map(|at| [0.0, 1.0].map(|end| place(*at, end)));
@@ -964,6 +1018,20 @@ impl Digging {
         });
         measures.collect()
     }
+}
+
+/// The two ways other than this, in the order in which turning from one to the next goes round it.
+fn ways_across(into: usize) -> [usize; 2] {
+    [(into + 1) % 3, (into + 2) % 3]
+}
+
+/// Lines from each of these places to the next, and back to the first.
+fn closed(ring: &[DVec2]) -> Vec<[DVec2; 2]> {
+    let next = ring.iter().cycle().skip(1);
+    ring.iter()
+        .zip(next)
+        .map(|(from, to)| [*from, *to])
+        .collect()
 }
 
 /// What is being done to a hole.
@@ -1213,6 +1281,7 @@ mod tests {
             sites: Vec::new(),
             others: Vec::new(),
             row: Vec::new(),
+            place: DVec3::ZERO,
             clearance,
             turn: DMat3::IDENTITY,
             mesh,
@@ -1485,6 +1554,11 @@ mod tests {
     }
 
     fn asked(drilling: &Drilling) -> (u32, DVec3) {
+        let row = command_row(drilling);
+        (row.more, row.by)
+    }
+
+    fn command_row(drilling: &Drilling) -> crate::kernel::protocol::HoleRow {
         let KernelCommand::ChangePart { edit, .. } = drilling.command() else {
             panic!("{:?}", drilling.command());
         };
@@ -1492,7 +1566,7 @@ mod tests {
             KernelCommand::ChangeHole(HoleChange {
                 edit: HoleEdit::Repeat(row),
                 ..
-            }) => (row.more, row.by),
+            }) => row,
             other => panic!("{other:?}"),
         }
     }
@@ -1554,13 +1628,16 @@ mod tests {
     }
 
     #[test]
-    fn holes_that_belong_together_are_repeated_and_change_together() {
+    fn holes_that_belong_together_change_together_and_can_be_repeated_together() {
         let mut digging = drilled(-5.0);
         digging.hole.row = vec![DVec3::X * -30.0, DVec3::X * -60.0];
         let one = count(&digging.shape_outline(EYE));
         assert_eq!(count(&digging.outline(EYE)), one.map(|lines| 3 * lines));
         let mut row = repeated(digging);
-        assert_eq!((row.together(), row.row().most()), (3, 33));
+        assert!(!row.takes_all(), "only if that is chosen");
+        row.set_takes_all(true, UNIT);
+        assert_eq!((row.takes_all(), row.all()), (true, Some(3)));
+        assert_eq!((row.row().most(), command_row(&row).only), (33, None));
         assert_eq!(count(&row.outline(EYE)), one.map(|lines| 2 * 3 * lines));
         // Side by side with 80 across from the outside of one to the outside of the other.
         row.set_along(Axis::X);
@@ -1568,6 +1645,35 @@ mod tests {
         assert_eq!(row.fit(), Fit::Closed);
         row.set_along(Axis::Y);
         assert_eq!(row.fit(), Fit::Apart);
+    }
+
+    #[test]
+    fn only_the_hole_that_was_pointed_at_is_repeated_and_not_onto_the_others() {
+        let mut digging = drilled(-5.0);
+        let one = count(&digging.shape_outline(EYE));
+        digging.hole.row = vec![DVec3::X * -30.0, DVec3::X * -60.0];
+        digging.hole.place = DVec3::X * 60.0;
+        let mut row = repeated(digging);
+        assert_eq!(command_row(&row).only, Some(DVec3::X * 60.0));
+        // There is more room to the left, but that is where the others are.
+        assert_eq!(asked(&row).1.x, 0.0);
+        assert!(asked(&row).1.y > 0.0);
+        assert_eq!((row.all(), row.row().most()), (Some(3), 98));
+        row.row_mut().set_number(2);
+        assert_eq!(count(&row.outline(EYE)), one);
+        assert_eq!(row.fit(), Fit::Apart);
+        row.set_along(Axis::X);
+        for (is_back, gap, fit) in [
+            (false, 25.0, Fit::Apart),
+            (true, 25.0, Fit::Overlapping),
+            (true, 90.0, Fit::Apart),
+        ] {
+            row.row_mut().set_gap(gap);
+            if is_back != (asked(&row).1.x < 0.0) {
+                row.row_mut().turn_round();
+            }
+            assert_eq!(row.fit(), fit, "{gap} {is_back}");
+        }
     }
 
     #[test]

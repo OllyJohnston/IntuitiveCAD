@@ -275,10 +275,10 @@ impl CutOut {
     /// What the cutter was drawn as, if it was. Of what is made anew for another size, only a polygon
     /// goes by later changes.
     pub fn figure(&self) -> Option<Figure> {
-        let drawn = self.drawn.as_deref()?.figure;
+        let drawn = &self.drawn.as_deref()?.figure;
         let mut later = self.reshaped.iter().rev();
         let later = later.find_map(|reshape| reshape.polygon);
-        Some(later.map_or(drawn, Figure::Polygon))
+        Some(later.map_or_else(|| drawn.clone(), Figure::Polygon))
     }
 
     /// Whether this leaves what it is on as it was, and makes another body of what was drawn.
@@ -286,12 +286,12 @@ impl CutOut {
         self.is_raised() && self.is_separate
     }
 
-    /// How far each hole is from the first, which comes first itself. All that there is by then is in
-    /// each of the rows, other than what would be where there is one already.
+    /// How far each hole is from the first, which comes first itself. Each of the rows is of one of them
+    /// or of all that there are by then, but for what would be where there is one already.
     pub fn places(&self) -> Vec<DVec3> {
         let mut places = vec![DVec3::ZERO];
-        for HoleRow { more, by } in &self.rows {
-            let before = places.clone();
+        for HoleRow { more, by, only } in &self.rows {
+            let before = only.map_or_else(|| places.clone(), |only| vec![only]);
             for count in 1..=*more {
                 for place in &before {
                     let next = *place + *by * f64::from(count);
@@ -367,6 +367,10 @@ pub struct HoleRow {
     pub more: u32,
     /// From each to the next, as things stood when they were cut.
     pub by: DVec3,
+    /// Which one to repeat, by how far that is from the first in the same way. Without this it is all
+    /// that there are by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<DVec3>,
 }
 
 /// How to have a hole somewhere else or of another size, by what makes it.
@@ -629,7 +633,7 @@ impl KernelCommand {
             Self::CreateCylinder { .. } => Some("cylinder"),
             Self::CreatePrism { .. } => Some("shape"),
             Self::CutWith(cut) => {
-                let figure = cut.drawn.as_ref()?.figure;
+                let figure = &cut.drawn.as_ref()?.figure;
                 Some(match figure {
                     Figure::Rectangle(_) if cut.adds_body() => "box",
                     Figure::Circle { .. } if cut.adds_body() => "cylinder",
@@ -898,6 +902,8 @@ pub struct Hole {
     pub others: Vec<BodyId>,
     /// How far the other holes that were repeated from the same one are from this one now.
     pub row: Vec<DVec3>,
+    /// How far this one was from the first of them when they were cut.
+    pub place: DVec3,
     /// The same as in a [`CutOut`].
     pub clearance: Option<f64>,
     /// How the body has been turned since.
@@ -919,10 +925,17 @@ impl Hole {
         matches!(self.figure, Some(Figure::Slot(_)))
     }
 
+    /// Whether it was drawn corner by corner.
+    pub fn is_traced(&self) -> bool {
+        matches!(self.figure, Some(Figure::Outline(_)))
+    }
+
     pub fn polygon(&self) -> Option<Polygon> {
-        match self.figure? {
-            Figure::Polygon(polygon) => Some(polygon),
-            Figure::Rectangle(_) | Figure::Circle { .. } | Figure::Slot(_) => None,
+        match self.figure.as_ref()? {
+            Figure::Polygon(polygon) => Some(*polygon),
+            Figure::Rectangle(_) | Figure::Circle { .. } | Figure::Slot(_) | Figure::Outline(_) => {
+                None
+            }
         }
     }
 
@@ -961,6 +974,17 @@ pub struct Tried {
     pub contact: FloorContact,
     /// Whatever else would change along with it.
     pub others: Vec<Updated>,
+    /// What a shape that stands out would run into. That does not make it impossible.
+    pub clashes: Vec<Clash>,
+}
+
+/// Where a shape that stands out would be in the same place as something else.
+#[derive(Clone, Debug)]
+pub struct Clash {
+    /// Which may be what it stands on.
+    pub body: BodyId,
+    /// The room that both would take up, in as many pieces as that is.
+    pub shared: Vec<Mesh>,
 }
 
 #[derive(Clone, Debug)]

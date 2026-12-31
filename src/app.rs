@@ -31,8 +31,8 @@ use crate::edging::Edging;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{
-    Answer, Bite, BodyId, Hole, HoleEdit, HoleSpot, KernelCommand, KernelResult, Names, PartId,
-    Past, SpareCommand, Tried, Updated,
+    Answer, Bite, BodyId, Clash, Hole, HoleEdit, HoleSpot, KernelCommand, KernelResult, Names,
+    PartId, Past, SpareCommand, Tried, Updated,
 };
 use crate::kernel::worker::Kernel;
 use crate::merger::Merger;
@@ -55,6 +55,7 @@ use crate::trials::{Trial, Trials};
 use crate::ui;
 use crate::ui::angle_marks::{corners_shown, light_corner};
 use crate::ui::body_menu::{BodyMenu, Choice, Hollow, Overlap, Side, Spot, Target};
+use crate::ui::clash_marks;
 use crate::ui::compass::{self, ViewStatus};
 use crate::ui::cut_strip::{Cut, Cutting};
 use crate::ui::drag_label::DragLabel;
@@ -76,6 +77,7 @@ use crate::ui::{
     cut_list, cut_outline, cut_strip, draw_strip, edge_marks, edge_numbers, floor_tags,
     history_list, hole_strip, measure_lines, merge_strip, mirror_strip, mitre_marks, move_arrows,
     move_strip, notices, repeat_strip, shape_strip, size_handles, stats_readout, toolbar,
+    trace_marks,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -391,6 +393,8 @@ struct Session {
     image: Option<MirrorImage>,
     /// The bodies shown as that would leave them.
     dug: Vec<BodyId>,
+    /// What that would run into.
+    clashes: Vec<Clash>,
     /// The body that is about to be made of what was drawn, to select once it is there.
     drawn_out: Option<BodyId>,
     trials: Trials,
@@ -496,6 +500,7 @@ impl Session {
             repeated: None,
             image: None,
             dug: Vec::new(),
+            clashes: Vec::new(),
             drawn_out: None,
             trials: Trials::default(),
             support: Support::default(),
@@ -940,13 +945,18 @@ impl Session {
             let is_lost = matches!(event, WindowEvent::Focused(false));
             if let Some(drawn) = drawn_on(&mut self.digging) {
                 if !was_carrying && !is_lost {
-                    drawn.click();
+                    self.enter_sizes |= drawn.click();
                 } else if drawn.is_starting() && !is_lost {
                     // How deep is what comes next.
                     self.enter_sizes = true;
                 }
             }
             self.let_go(!was_carrying || is_lost);
+        }
+        let is_let_go = was_held && !self.navigator.is_button_held();
+        if is_let_go && drawn_on(&mut self.digging).is_some_and(|drawn| drawn.has_next_side()) {
+            // Turning the view has ended the typing, which goes on from there.
+            self.enter_sizes = true;
         }
         if self.navigator.is_button_held() && !was_held {
             // Movement keys must not type into a text field that was being edited.
@@ -1097,6 +1107,20 @@ impl Session {
             let depth = camera.sight_to(side.place(at, 0.0)).length();
             let pixel = depth * millimetres_per_pixel_at_unit_depth(viewport);
             drawn.look(reach * pixel, is_swapped);
+        }
+    }
+
+    /// Has the next side of an outline follow the pointer, unless that is on a panel or turns the view.
+    fn aim_drawing(&mut self) {
+        let cursor = self.navigator.cursor();
+        let is_elsewhere = ui::owns_cursor(self.egui.egui_ctx(), cursor);
+        if is_elsewhere || self.navigator.is_dragging() {
+            return;
+        }
+        let ray = self.navigator.camera().ray(cursor, self.viewport());
+        let (snap, unit) = (self.snap(), self.setup.sheet.unit);
+        if let Some(drawn) = drawn_on(&mut self.digging) {
+            drawn.aim(ray, snap, unit);
         }
     }
 
@@ -1361,6 +1385,9 @@ impl Session {
     /// Has the kernel work out what is to be shown now, if only that can.
     fn follow_trials(&mut self) {
         let wanted = self.wanted_trial();
+        if wanted.is_none() {
+            self.clashes.clear();
+        }
         if wanted.is_none() && self.digging.is_some() && !self.dug.is_empty() {
             // It is back to how it was.
             fill_in(
@@ -1407,6 +1434,7 @@ impl Session {
         match made {
             Ok(mut tried) => {
                 self.mover.forget_failure();
+                self.clashes = mem::take(&mut tried.clashes);
                 let device = &self.gpu.device;
                 let upload = |mesh: &Mesh| GpuMesh::upload(device, mesh);
                 if matches!(trial, Trial::Hole(..)) {
@@ -1422,11 +1450,11 @@ impl Session {
                         contact,
                     } in others
                     {
-                        let others = Vec::new();
                         let tried = Tried {
                             mesh,
                             contact,
-                            others,
+                            others: Vec::new(),
+                            clashes: Vec::new(),
                         };
                         self.bodies.show_tried(body, Vec::new(), tried, upload);
                     }
@@ -1436,6 +1464,7 @@ impl Session {
             }
             Err(reason) => {
                 self.mover.refuse(body, &reason);
+                self.clashes.clear();
                 if drawn_on(&mut self.digging).is_some() {
                     // What was possible last is somewhere else.
                     fill_in(
@@ -1665,6 +1694,8 @@ impl Session {
         self.follow_edging();
         self.follow_digging();
         self.follow_repeating();
+        self.look_at_drawing();
+        self.aim_drawing();
         let ctx = self.egui.egui_ctx().clone();
         self.update_focus(&ctx, size.as_dvec2());
 
@@ -1839,12 +1870,19 @@ impl Session {
                 let trial = hole_trial(work);
                 let is_refused = trial.is_some_and(|trial| self.trials.has_refused(&trial));
                 let refused = (self.mover.failure(body), !is_refused);
+                let clash = clash_told(&self.clashes, body, &self.past.names);
                 let enter = &mut self.enter_sizes;
                 match work {
                     HoleWork::Repeating(drilling) => {
-                        let shown = drilled_on(drilling, &self.past.names, refused);
+                        let shown = repeat_strip::Shown {
+                            clash,
+                            ..drilled_on(drilling, &self.past.names, refused)
+                        };
                         let (space, entered) = repeat_strip::show(ctx, bar, &shown, unit, enter);
                         strip = space;
+                        if let Some(takes_all) = entered.takes_all {
+                            drilling.set_takes_all(takes_all, unit);
+                        }
                         if let Some(along) = entered.along {
                             drilling.set_along(along);
                         }
@@ -1861,16 +1899,16 @@ impl Session {
                             arrow.and_then(|tip| handles::arrow_from(camera, viewport, tip, scale));
                         let shown = draw_strip::Shown {
                             has_arrow: arrow.is_some(),
+                            clash,
                             ..drawn_in(drawn, &self.past.names, refused)
                         };
                         let (space, entered) = draw_strip::show(ctx, bar, &shown, unit, enter);
                         strip = space;
-                        entered.draw(drawn);
+                        is_edit_done = entered.draw(drawn);
                         if drawn.changed().is_none() {
                             self.manner = drawn.manner();
                         }
                         faced = entered.looks_straight.then(|| drawn.facing());
-                        is_edit_done = entered.is_done;
                         if entered.is_cancelled {
                             self.selection.end_edit();
                         }
@@ -2422,6 +2460,7 @@ impl Session {
                 cut_outline::show(ctx, camera, viewport, gone);
             }
             if let Some(work) = &self.digging {
+                clash_marks::show(ctx, seen, &self.clashes);
                 cut_outline::show_holes(ctx, camera, viewport, &work.outline(camera.eye()));
                 let scale = f64::from(ctx.pixels_per_point());
                 let tip = work.tip(camera.eye());
@@ -2439,8 +2478,24 @@ impl Session {
                         * camera.sight_to(tip).length()
                         * millimetres_per_pixel_at_unit_depth(viewport)
                 });
+                let mut labels = Vec::new();
+                if let HoleWork::Drawing(drawn) = work {
+                    let ray = camera.ray(self.navigator.cursor(), viewport);
+                    let is_free = hovered.is_some() && !work.is_held() && !is_on_arrow;
+                    let touched = drawn.touched(ray).filter(|_| is_free);
+                    let lit = touched.map_or_else(Vec::new, |touch| drawn.lit(touch));
+                    let marks = drawn.marks();
+                    labels = trace_marks::show(ctx, seen, &marks, &lit, unit, room);
+                }
                 let measures = work.measures(camera.eye(), beside);
-                taken.extend(measure_lines::show(ctx, seen, &measures, unit, room));
+                labels.extend(measure_lines::show(
+                    ctx,
+                    seen,
+                    &measures,
+                    unit,
+                    (room, &labels),
+                ));
+                taken.extend(labels);
                 if work.is_held() {
                     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 } else if hovered.is_some() {
@@ -2464,7 +2519,7 @@ impl Session {
                 let lit = arrow.filter(|_| is_lit).map(|arrow| arrow.axis);
                 taken.extend(move_arrows::show(ctx, arrow.as_slice(), lit, None));
                 let measures = row.measures(camera.eye(), beside);
-                taken.extend(measure_lines::show(ctx, seen, &measures, unit, room));
+                taken.extend(measure_lines::show(ctx, seen, &measures, unit, (room, &[])));
                 if let Some(arrow) = arrow.filter(|_| !notes.is_empty()) {
                     taken.push(move_arrows::show_notes(ctx, &arrow, &notes, room));
                 }
@@ -3761,7 +3816,7 @@ fn drawing_touched(work: &HoleWork, seen: Seen<'_>, cursor: DVec2) -> Option<egu
     let Seen { camera, viewport } = seen;
     Some(match drawn.touched(camera.ray(cursor, viewport))? {
         Touch::Blank => egui::CursorIcon::Crosshair,
-        Touch::Shape => egui::CursorIcon::Grab,
+        Touch::Shape | Touch::Edge(_) => egui::CursorIcon::Grab,
         Touch::Corner(at, middle) => {
             let off = camera.pixel_of(at, viewport)? - camera.pixel_of(middle, viewport)?;
             if off.x * off.y > 0.0 {
@@ -3877,6 +3932,7 @@ fn drawn_in(
         is_merged,
         manner: drawn.manner(),
         has_shape: drawn.has_shape(),
+        outline: drawn.told(),
         slot: drawn.slot(),
         centred: drawn.centred(),
         behind: drawn.behind(),
@@ -3889,10 +3945,33 @@ fn drawn_in(
         depth_limits: drawn.depth_limits(),
         can_go_through: drawn.can_go_through(),
         has_arrow: false,
+        clash: None,
         refused: refused.map(str::to_owned),
         // One that is there already can stay as it is.
         can_keep: can_keep && (changed.is_some() || drawn.command().is_some()),
     }
+}
+
+/// How many things in the way of a shape to name before it is only said how many more there are.
+const MOST_CLASHES: usize = 3;
+
+/// What a shape that stands out of a body runs into, if there is anything.
+fn clash_told(clashes: &[Clash], on: BodyId, names: &Names) -> Option<String> {
+    let bodies = clashes.iter().map(|clash| clash.body);
+    let named = bodies.map(|body| {
+        let name = titled(names, body);
+        if body == on {
+            format!("another part of {name}")
+        } else {
+            name
+        }
+    });
+    let mut named: Vec<_> = named.collect();
+    if named.len() > MOST_CLASHES {
+        let others = named.split_off(MOST_CLASHES - 1).len();
+        named.push(format!("{others} others"));
+    }
+    (!named.is_empty()).then(|| format!("Overlaps {}. You can still keep it.", ui::listed(&named)))
 }
 
 /// How a row that is not there yet is shown.
@@ -3952,7 +4031,8 @@ fn drilled_on(
 ) -> repeat_strip::Shown {
     let (hole, row) = (drilling.digging().hole(), drilling.row());
     let others = changes_too(hole, names).map(|others| format!("Changes {others} as well"));
-    let together = u32::try_from(drilling.together()).unwrap_or(u32::MAX);
+    let all = drilling.all();
+    let together = all.filter(|_| drilling.takes_all()).unwrap_or(1);
     let stays = hole.clearance.map(|_| titled(names, hole.cutter));
     let stays = stays.map(|stays| format!("{stays} stays in the first"));
     let also: Vec<_> = others.into_iter().chain(stays).collect();
@@ -3962,6 +4042,7 @@ fn drilled_on(
         } else {
             repeat_strip::Of::Holes(together)
         },
+        all,
         name: hole_in(hole, names),
         also: (!also.is_empty()).then(|| also.join(", and ")),
         along: drilling.along(),
@@ -3985,6 +4066,7 @@ fn lined_up(row: &Repeating, names: &Names) -> repeat_strip::Shown {
 fn laid_out(row: &Repeating) -> repeat_strip::Shown {
     repeat_strip::Shown {
         of: repeat_strip::Of::Bodies,
+        all: None,
         name: String::new(),
         also: None,
         number: row.number(),
@@ -4001,6 +4083,7 @@ fn laid_out(row: &Repeating) -> repeat_strip::Shown {
         },
         fit: row.fit(),
         objection: row.objection().map(str::to_owned),
+        clash: None,
         can_keep: row.objection().is_none(),
     }
 }

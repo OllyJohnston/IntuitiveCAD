@@ -24,6 +24,7 @@ use crate::viewport::mirror::Mirror;
 use crate::viewport::polygon::Polygon;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::side::Side;
+use crate::viewport::traced::Traced;
 
 fn at_spot(modeler: &mut Modeler, body: BodyId, at: DVec3, look: DVec3) -> Found {
     let spot = HoleSpot { body, at, look };
@@ -35,7 +36,7 @@ fn at_spot(modeler: &mut Modeler, body: BodyId, at: DVec3, look: DVec3) -> Found
 
 type Found = Result<Option<Box<Hole>>, Unchangeable>;
 
-fn shape(modeler: &mut Modeler, body: BodyId, at: [f64; 3], look: DVec3) -> Hole {
+pub fn shape(modeler: &mut Modeler, body: BodyId, at: [f64; 3], look: DVec3) -> Hole {
     let found = at_spot(modeler, body, at.into(), look);
     let shape = *found.expect("known").expect("one");
     assert!(shape.base.is_some(), "it stands out");
@@ -208,7 +209,11 @@ fn blocks_can_be_repeated_and_all_of_them_change_together() {
     do_all(&mut modeler, [block]);
     let row = |more| {
         let by = DVec3::X * 25.0;
-        HoleEdit::Repeat(HoleRow { more, by })
+        HoleEdit::Repeat(HoleRow {
+            more,
+            by,
+            only: None,
+        })
     };
     let first = shape(&mut modeler, RAIL, [20.0, 20.0, 23.0], DVec3::Z);
     let refused = refusal(&mut modeler, asked_of(&first, row(6)));
@@ -368,6 +373,7 @@ fn a_slot_that_stands_out_becomes_a_circle_and_a_slot_again_and_is_repeated_and_
     let row = HoleEdit::Repeat(HoleRow {
         more: 2,
         by: DVec3::Y * 15.0,
+        only: None,
     });
     do_all(&mut modeler, [asked_of(&found, row)]);
     assert_volume(&modeler, VOLUME + 3.0 * area([24.0, 10.0]) * 5.0);
@@ -393,7 +399,7 @@ fn a_polygon_that_stands_out_goes_by_its_own_foot_however_its_board_was_turned_o
         let mut modeler = rail(0.0);
         let first = polygon(3, 12.0, false);
         let drawing = on_end(&modeler, Figure::Polygon(first), 5.0);
-        do_all(&mut modeler, [draw(TOOL, drawing, WHOLE, false)]);
+        do_all(&mut modeler, [draw(TOOL, drawing.clone(), WHOLE, false)]);
         assert_volume(&modeler, VOLUME + first.area() * 5.0);
         let flipped = is_mirrored.then(|| mirrored(None, Axis::Z, 0.0));
         do_all(&mut modeler, flipped);
@@ -443,6 +449,7 @@ fn a_polygon_that_stands_out_goes_by_its_own_foot_however_its_board_was_turned_o
         let row = HoleEdit::Repeat(HoleRow {
             more: 2,
             by: DVec3::Y * 15.0,
+            only: None,
         });
         let last = polygon(6, 10.0, false).area() * 8.0;
         do_all(&mut modeler, [asked_of(&found, row)]);
@@ -459,6 +466,96 @@ fn a_polygon_that_stands_out_goes_by_its_own_foot_however_its_board_was_turned_o
         let found = look(&mut modeler);
         do_all(&mut modeler, [removed(&found)]);
         assert_volume(&modeler, VOLUME);
+    }
+}
+
+/// An L with a slope, which is not the same the other way round either way.
+fn traced() -> Traced {
+    let corners = [
+        [-9.0, -5.0],
+        [9.0, -5.0],
+        [9.0, -1.0],
+        [-1.0, -1.0],
+        [-5.0, 5.0],
+        [-9.0, 5.0],
+    ];
+    Traced::new(corners.map(DVec2::from))
+}
+
+#[test]
+fn an_outline_that_stands_out_moves_with_its_board_and_is_repeated_and_removed() {
+    let area = traced().area();
+    for is_mirrored in [false, true] {
+        let mut modeler = rail(0.0);
+        let drawing = on_end(&modeler, Figure::Outline(traced()), 5.0);
+        do_all(&mut modeler, [draw(TOOL, drawing, WHOLE, false)]);
+        assert_volume(&modeler, VOLUME + area * 5.0);
+        let flipped = is_mirrored.then(|| mirrored(None, Axis::Z, 0.0));
+        do_all(&mut modeler, flipped);
+        do_all(&mut modeler, [turned(RAIL, Axis::X, 90.0)]);
+        // On its longer leg.
+        let look = |modeler: &mut Modeler| {
+            let own = modeler.holes_of(RAIL)[0].removed.cutter().own_box();
+            let [min, max] = own.reach;
+            let at = own
+                .frame
+                .to_world(DVec3::new(min.x + 1.0, min.y + 1.0, max.z));
+            shape(modeler, RAIL, at.to_array(), own.frame.direction(Axis::Z))
+        };
+        let found = look(&mut modeler);
+        assert!(found.is_traced());
+        let deeper = HoleEdit::Reshape(Reshape {
+            sizes: vec![(Size::Along(Axis::Z, End::Max), 8.0)],
+            ..Reshape::default()
+        });
+        do_all(&mut modeler, [asked_of(&found, deeper)]);
+        assert_volume(&modeler, VOLUME + area * 8.0);
+        let row = HoleEdit::Repeat(HoleRow {
+            more: 1,
+            by: DVec3::Y * 20.0 + DVec3::Z,
+            only: None,
+        });
+        let found = look(&mut modeler);
+        do_all(&mut modeler, [asked_of(&found, row)]);
+        assert_volume(&modeler, VOLUME + 2.0 * area * 8.0);
+        let found = look(&mut modeler);
+        do_all(&mut modeler, [removed(&found)]);
+        assert_volume(&modeler, VOLUME);
+    }
+}
+
+#[test]
+fn a_separate_piece_with_an_outline_of_its_own_takes_the_rectangle_round_that() {
+    let slanted = [[-80.0, -50.0], [80.0, -50.0], [30.0, 50.0], [-80.0, 50.0]];
+    for outline in [
+        Traced::new(slanted.map(DVec2::from)),
+        Traced::new(
+            traced()
+                .corners
+                .iter()
+                .map(|at| *at * 10.0)
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        let mut modeler = rail(0.0);
+        let size = outline.bounds()[1] - outline.bounds()[0];
+        let volume = outline.area() * 18.0;
+        let piece = on_top([60.0, 40.0, 18.0], Figure::Outline(outline), 18.0);
+        do_all(&mut modeler, [draw(TOOL, piece, WHOLE, true)]);
+        assert_eq!(pieces(&modeler, TOOL), [[size.x, size.y, 18.0]]);
+        let made = modeler.body(TOOL).expect("there").shape.solid.volume();
+        assert!((made - volume).abs() < 1e-3);
+        // Thicker, it is still the same all round.
+        let thicker = KernelCommand::ResizeBody {
+            body: TOOL,
+            size: Size::Along(Axis::Z, End::Max),
+            called: Axis::Z,
+            length: 36.0,
+            keeps_raised: true,
+        };
+        do_all(&mut modeler, [thicker]);
+        let made = modeler.body(TOOL).expect("there").shape.solid.volume();
+        assert!((made - 2.0 * volume).abs() < 1e-3);
     }
 }
 
@@ -511,7 +608,7 @@ fn holes_in_a_separate_slot_are_still_found_once_that_is_wider_and_longer() {
     // In the middle of one round end, and halfway between both.
     let holes = [(BodyId(20), 85.0), (BodyId(21), 60.0)];
     for (cutter, x) in holes {
-        let drill = on_top([x, 40.0, 30.0], round, -12.0);
+        let drill = on_top([x, 40.0, 30.0], round.clone(), -12.0);
         do_all(&mut modeler, [draw(cutter, drill, on_link, false)]);
     }
     let size = |axis, length| KernelCommand::ResizeBody {

@@ -372,13 +372,14 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                 ..
             },
         ) => {
-            let across = match drawing.figure {
+            let across = match &drawing.figure {
                 Figure::Rectangle([one, other]) | Figure::Slot([one, other]) => {
-                    let sides = [one.max(other), one.min(other)].map(|side| unit.figure(side));
+                    let sides = [one.max(*other), one.min(*other)].map(|side| unit.figure(side));
                     format!("{} {}", sides.join(" × "), unit.symbol())
                 }
                 Figure::Circle { radius } => format!("Ø {}", unit.describe(2.0 * radius)),
-                Figure::Polygon(polygon) => described(polygon, unit),
+                Figure::Polygon(polygon) => described(*polygon, unit),
+                Figure::Outline(outline) => format!("{} sides", outline.plain().count()),
             };
             let depth = match drawing.pull {
                 Pull::By(out) if out > 0.0 => format!("{} out", unit.describe(out)),
@@ -416,7 +417,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
                     [format!("Remove shape from {of}"), name.to_owned()]
                 }
                 HoleEdit::Remove(_) => [format!("Remove {what}"), format!("cut by {name}")],
-                HoleEdit::Repeat(HoleRow { more, by }) => {
+                HoleEdit::Repeat(HoleRow { more, by, .. }) => {
                     [format!("Repeat {what}"), makes_more(*more, *by, unit)]
                 }
                 HoleEdit::Reshape(reshape) => {
@@ -510,7 +511,7 @@ pub(super) fn capitalised(words: &str) -> String {
 #[cfg(test)]
 mod tests {
     use egui::{Key, Pos2, Shape, pos2, vec2};
-    use glam::{DVec3, Vec3};
+    use glam::{DVec2, DVec3, Vec3};
 
     use super::*;
     use crate::kernel::protocol::{HoleChange, Reshape};
@@ -522,6 +523,7 @@ mod tests {
     use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
+    use crate::viewport::traced::Traced;
     use crate::viewport::wedge::Slope;
 
     const UNIT: LengthUnit = LengthUnit::Millimetre;
@@ -820,6 +822,7 @@ mod tests {
         let more = HoleEdit::Repeat(HoleRow {
             more: 4,
             by: DVec3::Z * 32.0,
+            only: None,
         });
         let repeated = KernelCommand::ChangeHole(HoleChange::new(StepId(0), BodyId(6), more));
         let mut repeated = row(0, repeated, RowState::InEffect);
@@ -841,6 +844,7 @@ mod tests {
             HoleEdit::Repeat(HoleRow {
                 more: 4,
                 by: DVec3::Z,
+                only: None,
             }),
             HoleEdit::Remove(Vec::new()),
             HoleEdit::Reshape(Reshape::default()),
@@ -918,6 +922,19 @@ mod tests {
         let nut = drawn(Figure::Polygon(polygon(6, 40.0)), Pull::By(-12.0));
         let told = "6 sides, 40 mm flat to flat, 12 mm deep";
         assert_eq!(nut, format!("Cut box 1 into box 2 | {told}"));
+        // The one in the middle of a side is not a corner.
+        let corners = [
+            [0.0, 0.0],
+            [20.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 30.0],
+            [0.0, 60.0],
+        ];
+        let outline = || Figure::Outline(Traced::new(corners.map(DVec2::from)));
+        let notch = drawn(outline(), Pull::By(-10.0));
+        assert_eq!(notch, "Cut box 1 into box 2 | 4 sides, 10 mm deep");
+        let shelf = drawn_as(true, outline(), Pull::By(18.0));
+        assert_eq!(shelf, "Add box 1 on box 2 | 4 sides, 18 mm out");
         let sides = HoleEdit::Reshape(Reshape {
             polygon: Some(polygon(5, 30.0)),
             ..Reshape::default()

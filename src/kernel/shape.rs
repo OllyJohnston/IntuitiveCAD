@@ -21,6 +21,7 @@ use crate::viewport::rotation::Rotation;
 use crate::viewport::slot::Slot;
 use crate::viewport::stretch::Stretch;
 use crate::viewport::timber::{Reseat, TOO_SHORT, Timber};
+use crate::viewport::traced::{Fault, Traced};
 
 /// The smallest and largest lengths, in millimetres, that the library can be trusted with.
 const LENGTHS: RangeInclusive<f64> = 1e-3..=1e7;
@@ -109,6 +110,21 @@ impl Shape {
         let mut shape = Self::prism(&corners, DVec3::Z * height, color)?;
         shape.names.polygon = Some(polygon);
         Ok(shape)
+    }
+
+    /// A flat piece with straight sides from each corner to the next, moved by `foot`.
+    pub fn traced(outline: &Traced, foot: DVec3, height: f64, color: Vec3) -> Outcome<Self> {
+        let least = *LENGTHS.start();
+        // Checked first, as the library stops the whole program if it cannot do this.
+        match outline.fault(least) {
+            Some(Fault::Crosses { .. }) => return Err("Two of its sides cross.".into()),
+            Some(Fault::Short(_)) => return Err("One of its sides is too short.".into()),
+            Some(Fault::Open) => return Err("An outline takes at least three corners.".into()),
+            None => {}
+        }
+        let outline = outline.plain().anticlockwise();
+        let corners = outline.corners.iter().map(|at| foot + at.extend(0.0));
+        Self::prism(&corners.collect::<Vec<_>>(), DVec3::Z * height, color)
     }
 
     pub fn prism(outline: &[DVec3], sweep: DVec3, color: Vec3) -> Outcome<Self> {

@@ -330,6 +330,8 @@ pub struct HoleMade {
     pub clearance: Option<f64>,
     pub sites: Vec<CutSite>,
     pub removed: Removed,
+    /// How far from what made it that was when it was cut.
+    pub place: DVec3,
     /// Whether it is where what made it was, and not one that was repeated from that.
     pub is_first: bool,
     /// Whether it is only a copy of the hole that was made.
@@ -343,6 +345,17 @@ pub struct HoleMade {
 }
 
 impl HoleMade {
+    /// What was cut out or added, where that was at the time.
+    pub fn as_made(&self) -> Outcome<Shape> {
+        self.removed.cutter.shape.duplicate(self.place)
+    }
+
+    /// Something that was there at the time, gone along with this since.
+    pub fn as_it_went(&self, there: &Shape) -> Shape {
+        let Motion { turn, by } = Motion::shift(-self.place).then(self.removed.motion);
+        there.carried(turn, by)
+    }
+
     /// Goes along with one side of a body moving, or with what stands out there.
     fn follow_side(&mut self, side: &MovedSide) {
         let vertices = self.removed.cutter.mesh.vertices.iter();
@@ -760,6 +773,8 @@ impl Assembly {
             cutter: cut.cutter,
             clearance: cut.clearance,
             sites: sites.clone(),
+            // It has not gone anywhere since.
+            place: removed.motion.by,
             removed: removed.clone(),
             is_first: nth == 0,
             is_copy: false,

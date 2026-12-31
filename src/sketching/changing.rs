@@ -9,7 +9,9 @@ use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size};
 use crate::viewport::drawing::Pull;
 use crate::viewport::frame::OwnBox;
+use crate::viewport::picking::Part;
 use crate::viewport::side::Side;
+use crate::viewport::traced::Traced;
 
 /// Less than anybody would type, but more than what is lost by working things out.
 const NOTHING: f64 = 1e-7;
@@ -50,6 +52,8 @@ impl Sketching {
             Kind::Slot
         } else if hole.polygon().is_some() {
             Kind::Polygon
+        } else if hole.is_traced() {
+            Kind::Outline
         } else {
             Kind::Rectangle
         };
@@ -69,6 +73,15 @@ impl Sketching {
         };
         let middle = side.lay(middle);
         let shape = [middle - half, middle + half];
+        // Round its foot, about the middle of that.
+        let traced = hole.is_traced().then(|| {
+            let is_foot =
+                |point: &DVec3| own.frame.to_own(*point).z < own.reach[0].z + size.z / 2.0;
+            let edges = hole.mesh.pieces_of(Part::Whole);
+            let edges = edges.filter(|ends| ends.iter().all(is_foot));
+            Traced::round(edges.map(|ends| ends.map(|end| side.lay(end) - middle)))
+        });
+        let traced = traced.flatten();
         let out = size.z;
         let mut manner = Manner {
             kind,
@@ -84,6 +97,7 @@ impl Sketching {
         let mut drawn = Self::start(ids, side, whole, near, manner);
         drawn.state = State {
             shape: Some(shape),
+            traced,
             pull: out,
             is_out: true,
             ..drawn.state
@@ -168,7 +182,7 @@ impl Sketching {
                 }
             }
             Kind::Circle if is_wider => sizes.push((Size::Diameter(Axis::Z), after.x)),
-            Kind::Circle => {}
+            Kind::Circle | Kind::Outline => {}
             Kind::Polygon => {
                 let now = hole.polygon().and_then(|old| {
                     let across = if is_wider { after.x } else { old.across };
@@ -330,6 +344,19 @@ mod tests {
         has_point_down: false,
     });
 
+    /// Something like a hook around its middle, which nothing turns or flips onto itself.
+    fn hook() -> Figure {
+        let corners = [
+            [-7., -6.],
+            [7., -6.],
+            [7., 4.],
+            [4., 6.],
+            [4., 1.],
+            [-7., 1.],
+        ];
+        Figure::Outline(Traced::new(corners.map(DVec2::from)))
+    }
+
     #[test]
     fn every_number_of_a_shape_can_be_typed() {
         let mut modeler = rail(BLOCK, []);
@@ -379,7 +406,13 @@ mod tests {
             vec![turn(Axis::X, 30.0), turn(Axis::Z, 45.0), flip(Axis::Z)],
         ];
         for later in laters {
-            for figure in [BLOCK, Figure::Circle { radius: 4.0 }, SLOT, TRIANGLE] {
+            for figure in [
+                BLOCK,
+                Figure::Circle { radius: 4.0 },
+                SLOT,
+                TRIANGLE,
+                hook(),
+            ] {
                 let what = format!("{figure:?} {later:?}");
                 let mut modeler = rail(figure, later.clone());
                 let mut drawn = started(&mut modeler);
@@ -395,7 +428,12 @@ mod tests {
                 let is = middle_of(&made);
                 assert!(is.abs_diff_eq(expected, 1e-3), "{what}: {is} {expected}");
                 let again = started(&mut modeler);
-                assert!((again.length(first) - 12.0).abs() < 1e-3, "{what}");
+                // A distance may be measured from the other edge by now.
+                let is_size = !matches!(first, Number::Distance(_));
+                assert!(
+                    !is_size || (again.length(first) - 12.0).abs() < 1e-3,
+                    "{what}"
+                );
                 assert!((again.depth() - 31.0).abs() < 1e-3, "{what}");
             }
         }
@@ -443,6 +481,53 @@ mod tests {
                 let shown: Vec<_> = shown.into_iter().copied().collect();
                 assert!(corners.iter().all(|at| has(&shown, *at)), "{what}");
             }
+        }
+    }
+
+    #[test]
+    fn an_outline_keeps_its_corners_wherever_it_is_moved_to() {
+        let turn = |axis, degrees| KernelCommand::RotateBody {
+            body: RAIL,
+            rotation: Rotation::new(axis, degrees, None).expect("a turn"),
+        };
+        let flip = |axis| KernelCommand::MirrorBody {
+            body: RAIL,
+            copy: None,
+            mirror: Mirror { axis, by: 0.0 },
+        };
+        let laters = [
+            vec![],
+            vec![flip(Axis::Y)],
+            vec![flip(Axis::Z), turn(Axis::X, 30.0)],
+            vec![turn(Axis::Z, 45.0), flip(Axis::X), turn(Axis::Y, 20.0)],
+        ];
+        for later in laters {
+            let mut modeler = rail(hook(), later.clone());
+            let mut drawn = started(&mut modeler);
+            assert_eq!(drawn.manner().kind, Kind::Outline);
+            assert_eq!(drawn.told(), None, "its corners stay as they are");
+            let numbers = drawn.numbers();
+            assert_eq!(numbers.len(), 2, "{numbers:?}");
+            let at = |drawn: &Sketching| drawn.length(numbers[0]);
+            let to = at(&drawn) + 6.0;
+            drawn.set(numbers[0], to);
+            assert!((at(&drawn) - to).abs() < 1e-6);
+            drawn.set_depth(12.0);
+            let shown = drawn.outline(DVec3::X * 900.0);
+            let shown: Vec<_> = shown
+                .foot
+                .into_iter()
+                .chain(shown.inside)
+                .flatten()
+                .collect();
+            carry_out(&mut modeler, drawn.command().expect("changed"));
+            let made = found(&mut modeler);
+            let corners = made.mesh.vertices.iter();
+            let corners: Vec<_> = corners.map(|corner| corner.position.as_dvec3()).collect();
+            let has =
+                |all: &[DVec3], one: DVec3| all.iter().any(|other| other.abs_diff_eq(one, 1e-3));
+            assert!(shown.iter().all(|at| has(&corners, *at)), "{later:?}");
+            assert!(corners.iter().all(|at| has(&shown, *at)), "{later:?}");
         }
     }
 
@@ -496,8 +581,17 @@ mod tests {
         };
         // On its edge, and with the shape sloping up and down.
         let turns = [(Axis::X, 45.0), (Axis::Y, -30.0), (Axis::Y, 30.0)];
-        let figures = [BLOCK, Figure::Circle { radius: 4.0 }, SLOT, TRIANGLE];
-        for (figure, turn) in figures.iter().flat_map(|on| turns.map(|turn| (*on, turn))) {
+        let figures = [
+            BLOCK,
+            Figure::Circle { radius: 4.0 },
+            SLOT,
+            TRIANGLE,
+            hook(),
+        ];
+        for (figure, turn) in figures
+            .iter()
+            .flat_map(|on| turns.map(|turn| (on.clone(), turn)))
+        {
             let mut modeler = rail(figure, [turned(turn)]);
             let mut drawn = started(&mut modeler);
             let lowest = shape_of(&modeler)[0].z;
@@ -601,5 +695,19 @@ mod tests {
         assert!((volume - expected).abs() < 1e-3, "{volume}");
         let shown = started(&mut modeler).outline(DVec3::X * 500.0);
         assert_eq!(shown.foot.len(), 12, "all three of them");
+
+        // Once more, of only the one that was pointed at.
+        let hole = found(&mut modeler);
+        let made = modeler.body(RAIL).expect("there");
+        let mut row = Drilling::start(hole, &made.mesh, &made.contact, MM);
+        row.set_along(Axis::Z);
+        row.row_mut().set_number(2);
+        row.row_mut().set_gap(6.0);
+        let shown = row.outline(DVec3::X * 500.0);
+        assert_eq!(shown.foot.len(), 4);
+        carry_out(&mut modeler, row.command());
+        let volume = modeler.body(RAIL).expect("there").shape.solid.volume();
+        let expected = SIZE.element_product() + 4.0 * 10.0 * 6.0 * 20.0;
+        assert!((volume - expected).abs() < 1e-3, "{volume}");
     }
 }

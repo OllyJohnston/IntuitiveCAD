@@ -60,6 +60,8 @@ impl Of {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
     pub of: Of,
+    /// How many belong together, if there is a choice between one and all of them.
+    pub all: Option<u32>,
     /// What the body is called, or what the hole is in.
     pub name: String,
     /// What else changes with it, if anything does.
@@ -74,6 +76,8 @@ pub struct Shown {
     pub overall: Value,
     pub fit: Fit,
     pub objection: Option<String>,
+    /// What it runs into, which does not keep it from being possible.
+    pub clash: Option<String>,
     /// Whether it can be kept, as that reason may be about what was asked for before.
     pub can_keep: bool,
 }
@@ -81,6 +85,7 @@ pub struct Shown {
 /// What was clicked or typed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Entered {
+    pub takes_all: Option<bool>,
     pub number: Option<u32>,
     pub along: Option<Axis>,
     pub turns_round: bool,
@@ -121,22 +126,27 @@ pub fn show(
         ctx,
         strip_id(),
         toolbar,
-        shown.objection.as_deref(),
+        shown.objection.as_deref().or(shown.clash.as_deref()),
         |ui, numbers| {
             ui.vertical(|ui| {
-                ui.horizontal(|ui| tell(ui, shown));
+                let takes_all = ui.horizontal(|ui| tell(ui, shown)).inner;
                 if let Some(also) = &shown.also {
                     ui.label(also);
                 }
                 let row = ui.horizontal(|ui| fill_in(ui, numbers, shown, unit, enter));
-                row.inner
+                Entered {
+                    takes_all,
+                    ..row.inner
+                }
             })
             .inner
         },
     )
 }
 
-fn tell(ui: &mut Ui, shown: &Shown) {
+/// Says what is being repeated, and returns whether that is to be all that belong together if that was
+/// chosen just now.
+fn tell(ui: &mut Ui, shown: &Shown) -> Option<bool> {
     let title = match shown.of {
         Of::Bodies => format!("Repeat {}", shown.name),
         Of::Holes(1) => format!("Repeat hole in {}", shown.name),
@@ -146,6 +156,11 @@ fn tell(ui: &mut Ui, shown: &Shown) {
     };
     ui.strong(title);
     ui.add_space(PART_GAP);
+    let chosen = shown.all.and_then(|all| {
+        let chosen = one_or_all(ui, shown.of, all);
+        ui.add_space(PART_GAP);
+        chosen
+    });
     if shown.of.together() > 1 {
         let more = copies(shown.number) * shown.of.together();
         ui.label(format!("Makes {more} more"));
@@ -157,6 +172,32 @@ fn tell(ui: &mut Ui, shown: &Shown) {
         _ => "Drag the last ones",
     };
     ui.label(RichText::new(hint).weak());
+    chosen
+}
+
+/// The choice between the one that was pointed at and all that belong together with it.
+fn one_or_all(ui: &mut Ui, of: Of, all: u32) -> Option<bool> {
+    let is_all = of.together() > 1;
+    let one = of.one();
+    let mut chosen = None;
+    for (takes_all, name, hint) in [
+        (
+            false,
+            "Just this one".to_owned(),
+            format!("Only the {one} that you clicked."),
+        ),
+        (
+            true,
+            format!("All {all}"),
+            format!("The whole row that this {one} is one of."),
+        ),
+    ] {
+        let button = ui.add(Button::selectable(is_all == takes_all, name));
+        if button.on_hover_text(hint).clicked() && is_all != takes_all {
+            chosen = Some(takes_all);
+        }
+    }
+    chosen
 }
 
 /// How many are new in a row of so many, of which one is there already.
@@ -300,11 +341,15 @@ mod tests {
 
     use super::*;
     use crate::ui::SMALLEST_WINDOW;
+
+    const CLASH: &str = "Overlaps A slat with a long name, another part of A side with a long name \
+        and 12 others. You can still keep it.";
     use crate::ui::test_support::Screen;
 
     fn shown() -> Shown {
         Shown {
             of: Of::Bodies,
+            all: None,
             name: "A slat with a long name".into(),
             also: None,
             number: 3,
@@ -321,6 +366,7 @@ mod tests {
             },
             fit: Fit::Overlapping,
             objection: None,
+            clash: None,
             can_keep: true,
         }
     }
@@ -481,14 +527,16 @@ mod tests {
     #[test]
     fn a_row_of_holes_is_measured_between_middles_and_cannot_go_along_the_hole() {
         let mut rig = Rig::new();
-        rig.shown.of = Of::Holes(4);
+        (rig.shown.of, rig.shown.all) = (Of::Holes(4), Some(4));
         rig.shown.also =
             Some("Changes A side with a long name as well, and A dowel stays in the first".into());
         rig.shown.ways = vec![Axis::X, Axis::Y];
+        rig.shown.clash = Some(CLASH.into());
         rig.with(|screen, ui| screen.settle(ui));
         let window = Rect::from_min_size(pos2(0.0, 0.0), SMALLEST_WINDOW);
         assert!(window.contains_rect(rig.space), "{}", rig.space);
         for words in [
+            CLASH,
             "Repeat 4 holes in A slat with a long name",
             "Makes 8 more",
             "Changes A side with a long name as well, and A dowel stays in the first",
@@ -498,6 +546,18 @@ mod tests {
         }
         assert!(!rig.screen.shows("Gap"));
         rig.with(|screen, ui| screen.click("Z", 0, ui));
+        rig.with(|screen, ui| screen.click("All 4", 0, ui));
         assert_eq!(rig.entered, []);
+        rig.with(|screen, ui| screen.click("Just this one", 0, ui));
+        let one = Entered {
+            takes_all: Some(false),
+            ..Entered::default()
+        };
+        assert_eq!(rig.entered, [one]);
+        rig.shown.of = Of::Holes(1);
+        rig.with(|screen, ui| screen.settle(ui));
+        assert!(rig.screen.shows("Repeat hole in A slat with a long name"));
+        rig.with(|screen, ui| screen.click("All 4", 0, ui));
+        assert_eq!(rig.entered[1].takes_all, Some(true));
     }
 }

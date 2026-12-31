@@ -43,5 +43,6 @@ pub mod targets;
 pub mod test_scene;
 pub mod timber;
 pub mod touch;
+pub mod traced;
 pub mod triangle_tree;
 pub mod wedge;

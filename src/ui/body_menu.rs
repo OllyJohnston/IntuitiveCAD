@@ -348,7 +348,7 @@ fn rows(
         Hollow::On(..) => true,
         Hollow::Unsure | Hollow::NoHole | Hollow::In(..) => false,
     };
-    // How many belong together, as whatever is done to one of them is done to the others.
+    // How many belong together, as changing or removing one of them does that to the others.
     let (together, aside) = match hollow {
         Hollow::Unsure => (None, String::new()),
         Hollow::NoHole => (None, "Not a hole".to_owned()),
@@ -358,12 +358,18 @@ fn rows(
         Hollow::In(name, together) => (Some(together), format!("All {together} in {name}")),
         Hollow::On(name, together) => (Some(together), format!("All {together} on {name}")),
     };
+    let one = match hollow {
+        Hollow::In(name, _) => format!("In {name}"),
+        Hollow::On(name, _) => format!("On {name}"),
+        _ => aside.clone(),
+    };
     let [change, repeat, remove] = if is_raised { SHAPE_ROWS } else { HOLE_ROWS };
     row(together.map(|_| Choice::ChangeHole), change, &aside);
     if together.is_some_and(|together| together > drilling::MOST) {
         row(None, repeat, "Too many already");
     } else {
-        row(together.map(|_| Choice::RepeatHole), repeat, &aside);
+        // Of those only the one that is there, unless all are chosen then.
+        row(together.map(|_| Choice::RepeatHole), repeat, &one);
     }
     row(together.map(|_| Choice::RemoveHole), remove, &aside);
     if let Some(face) = face.filter(|_| is_end) {
@@ -876,8 +882,8 @@ mod tests {
             }
         }
         for (hollow, repeat, aside) in [
-            (Hollow::In("Top", 60), "Repeat hole", "All 60 in Top"),
-            (Hollow::On("Rail", 60), "Repeat shape", "All 60 on Rail"),
+            (Hollow::In("Top", 100), "Repeat hole", "All 100 in Top"),
+            (Hollow::On("Rail", 100), "Repeat shape", "All 100 on Rail"),
         ] {
             let mut rig = Rig::opened_at(AT);
             rig.hollow = hollow;

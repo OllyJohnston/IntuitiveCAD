@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 22;
+const VERSION: u32 = 24;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -197,6 +197,7 @@ mod tests {
     use crate::viewport::polygon::Polygon;
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
+    use crate::viewport::traced::Traced;
     use crate::viewport::wedge::Slope;
 
     const BODY: BodyId = BodyId(3);
@@ -296,6 +297,30 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let row = HoleRow {
+            more: 2,
+            by: DVec3::Y,
+            only: Some(DVec3::new(-1.0 / 7.0, 0.0, 1e-9)),
+        };
+        let repeat = HoleChange::new(StepId(0), BODY, HoleEdit::Repeat(row));
+        let repeat = KernelCommand::ChangeHole(repeat);
+        twenty_third_edits().into_iter().chain([repeat]).collect()
+    }
+
+    /// Those of the twenty-third version, in which a hole was only repeated along with its whole row.
+    fn twenty_third_edits() -> Vec<KernelCommand> {
+        let corners = [[0.1 + 0.2, -1.0 / 3.0], [40.0, 1e-7], [7.0, 30.1]];
+        let outline = Traced::new(corners.map(DVec2::from));
+        let shapes = [
+            (Figure::Outline(outline.clone()), Pull::Through, false),
+            (Figure::Outline(outline), Pull::By(0.1 + 0.2), true),
+        ];
+        let outlines = drawn_edits(BodyId(16), &shapes);
+        twenty_second_edits().into_iter().chain(outlines).collect()
+    }
+
+    /// Those of the twenty-second version, in which nothing could be drawn corner by corner.
+    fn twenty_second_edits() -> Vec<KernelCommand> {
         let polygon = |sides, has_point_down| Polygon {
             sides,
             across: 0.1 + 0.2,
@@ -381,7 +406,7 @@ mod tests {
 
     fn drawn_edits(cutter: BodyId, shapes: &[(Figure, Pull, bool)]) -> Vec<KernelCommand> {
         let odd = DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7);
-        let drawn = shapes.iter().map(|&(figure, pull, is_separate)| {
+        let drawn = shapes.iter().map(|(figure, pull, is_separate)| {
             KernelCommand::CutWith(CutOut {
                 cutter,
                 from: vec![CutSite {
@@ -393,12 +418,12 @@ mod tests {
                     Drawing {
                         ways: [DVec3::Y, DVec3::X, DVec3::NEG_Z],
                         middle: odd,
-                        figure,
-                        pull,
+                        figure: figure.clone(),
+                        pull: *pull,
                     }
                     .into(),
                 ),
-                is_separate,
+                is_separate: *is_separate,
                 reshaped: Vec::new(),
                 rows: Vec::new(),
             })
@@ -411,6 +436,7 @@ mod tests {
         let row = HoleRow {
             more: 4,
             by: DVec3::new(0.1 + 0.2, -1.0 / 3.0, 1e-7),
+            only: None,
         };
         let repeat = HoleChange::new(StepId(0), BODY, HoleEdit::Repeat(row));
         let repeat = KernelCommand::ChangeHole(repeat);
@@ -731,7 +757,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 22] = [
+        let versions: [(&[u8], _); 24] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -780,7 +806,15 @@ mod tests {
                 include_bytes!("testdata/version_21.icad"),
                 twenty_first_edits(),
             ),
-            (include_bytes!("testdata/version_22.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_22.icad"),
+                twenty_second_edits(),
+            ),
+            (
+                include_bytes!("testdata/version_23.icad"),
+                twenty_third_edits(),
+            ),
+            (include_bytes!("testdata/version_24.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

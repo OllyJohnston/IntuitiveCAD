@@ -95,7 +95,7 @@ pub fn cutter_of<'a>(
             tool.map_err(Trouble::Failed)?
         }
     };
-    let figure = cut.drawn.as_ref().map(|drawing| drawing.figure);
+    let figure = cut.drawn.as_ref().map(|drawing| drawing.figure.clone());
     reshaped(&cutter, &cut.reshaped, figure).map_err(Trouble::Failed)
 }
 
@@ -142,7 +142,7 @@ fn reshaped(
                 cutter = Body::new(polygon_of(&cutter, [*polygon, after], sizes)?)?;
                 *polygon = after;
             }
-            Some(Figure::Rectangle(_) | Figure::Circle { .. }) | None => {
+            Some(Figure::Rectangle(_) | Figure::Circle { .. } | Figure::Outline(_)) | None => {
                 for &(size, length) in sizes {
                     cutter = Body::new(resized(&cutter, size, length)?)?;
                 }

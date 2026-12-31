@@ -110,9 +110,10 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
         beside: boards.into_iter().map(|board| board.named).collect(),
         others,
         row,
+        place: hole.place,
         clearance: hole.clearance,
         turn: hole.removed.turn(),
-        figure: hole.figure,
+        figure: hole.figure.clone(),
         mesh: cutter.mesh.clone(),
         contact: cutter.contact.clone(),
         around: around.collect::<Result<_, _>>().map_err(explain)?,
@@ -292,7 +293,11 @@ mod tests {
     }
 
     fn repeated(more: u32, by: DVec3) -> HoleEdit {
-        HoleEdit::Repeat(HoleRow { more, by })
+        HoleEdit::Repeat(HoleRow {
+            more,
+            by,
+            only: None,
+        })
     }
 
     fn moved(by: DVec3) -> HoleEdit {
@@ -386,9 +391,10 @@ mod tests {
                 sites: Vec::new(),
                 others: Vec::new(),
                 row: Vec::new(),
+                place: DVec3::ZERO,
                 clearance: None,
                 turn: own.removed.turn(),
-                figure: own.figure,
+                figure: own.figure.clone(),
                 mesh: Mesh::default(),
                 contact: modeler.body(body).expect("there").contact.clone(),
                 around: Vec::new(),
@@ -752,6 +758,40 @@ mod tests {
             volume(&modeler, FIRST),
             whole - 4.0 * PI * radius.powi(2) * 18.0,
         );
+    }
+
+    #[test]
+    fn only_the_hole_that_was_pointed_at_is_repeated_however_its_board_lies_by_now() {
+        for turned in [false, true] {
+            let mut modeler = drilled(-5.0, 45.0);
+            let on = hole(&mut modeler, FIRST, [40.0, 25.0, 9.0], -DVec3::X);
+            do_all(&mut modeler, [change(&on, repeated(2, DVec3::X * 30.0))]);
+            // The one in the middle, whose copy is above it.
+            let mut at = [70.0, 25.0, 9.0];
+            let mut look = -DVec3::X;
+            if turned {
+                do_all(&mut modeler, [turn(FIRST, Axis::Z)]);
+                let first = modeler.holes_of(FIRST);
+                let middle = first[1].removed.cutter().solid.center();
+                look = -DVec3::Y;
+                at = (middle.with_z(9.0) - look * 10.0).to_array();
+            }
+            let middle = hole(&mut modeler, FIRST, at, look);
+            assert!(middle.place.abs_diff_eq(DVec3::X * 30.0, 1e-9));
+            let row = HoleRow {
+                more: 1,
+                by: DVec3::Y * 30.0,
+                only: Some(middle.place),
+            };
+            do_all(&mut modeler, [change(&middle, HoleEdit::Repeat(row))]);
+            for body in [FIRST, SECOND] {
+                assert_close(volume(&modeler, body), BOARD.element_product() - 4.0 * HOLE);
+            }
+            let holes = modeler.holes_of(FIRST).iter();
+            let places: Vec<_> = holes.map(|hole| hole.place).collect();
+            let expected = [[0.0, 0.0], [30.0, 0.0], [60.0, 0.0], [30.0, 30.0]];
+            assert_eq!(places, expected.map(|[x, y]| DVec3::new(x, y, 0.0)));
+        }
     }
 
     #[test]

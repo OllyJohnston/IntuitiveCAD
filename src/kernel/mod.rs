@@ -4,6 +4,7 @@
 //! that it waits for.
 
 mod blending;
+mod clashes;
 mod cutting;
 mod distance;
 mod drawn;

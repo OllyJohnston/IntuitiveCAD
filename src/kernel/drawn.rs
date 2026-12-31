@@ -30,14 +30,15 @@ pub fn tool(drawing: &Drawing, from: &[&Shape]) -> Outcome<Shape> {
         let half = DVec3::new(x, y, 0.0) / 2.0;
         [foot - half, foot + half + DVec3::Z * height]
     };
-    let own = match drawing.figure {
+    let own = match &drawing.figure {
         Figure::Rectangle(size) => {
-            let [min, max] = around(size);
+            let [min, max] = around(*size);
             Shape::cuboid(min, max - min, color)?
         }
-        Figure::Circle { radius } => Shape::cylinder(foot, DVec3::Z * height, radius, color)?,
-        Figure::Slot(size) => Shape::slot(around(size), color)?,
-        Figure::Polygon(polygon) => Shape::polygon(polygon, foot, height, color)?,
+        Figure::Circle { radius } => Shape::cylinder(foot, DVec3::Z * height, *radius, color)?,
+        Figure::Slot(size) => Shape::slot(around(*size), color)?,
+        Figure::Polygon(polygon) => Shape::polygon(*polygon, foot, height, color)?,
+        Figure::Outline(outline) => Shape::traced(outline, foot, height, color)?,
     };
     Ok(own.carried(turn, middle))
 }
@@ -114,6 +115,7 @@ mod tests {
     use crate::viewport::picking::Ray;
     use crate::viewport::polygon::Polygon;
     use crate::viewport::rotation::Rotation;
+    use crate::viewport::traced::Traced;
 
     const FIRST: BodyId = BodyId(0);
     const SECOND: BodyId = BodyId(1);
@@ -225,7 +227,7 @@ mod tests {
             // As single precision may have it, which must not leave a skin over the hole.
             let low = Drawing {
                 middle: drawing.middle - drawing.ways[2] * 4e-6,
-                ..drawing
+                ..drawing.clone()
             };
             let edit = cut(low, WHOLE);
             let tried = modeler.execute(KernelCommand::Try(edit.clone().into()));
@@ -257,6 +259,7 @@ mod tests {
             let row = HoleEdit::Repeat(HoleRow {
                 more: 1,
                 by: x * 45.0,
+                only: None,
             });
             let gone = HoleEdit::Remove(hole.sites.clone());
             let moved = HoleEdit::Reshape(Reshape {
@@ -314,7 +317,7 @@ mod tests {
             let off = DVec3::new(-15.3, 4.1, 0.0);
             let figure = Figure::Slot([40.0, 12.0]);
             let drawing = on_top(&modeler, off, figure, Pull::By(-7.5));
-            do_all(&mut modeler, [cut(drawing, WHOLE)]);
+            do_all(&mut modeler, [cut(drawing.clone(), WHOLE)]);
             assert_taken(&modeler, whole, area([40.0, 12.0]) * 7.5);
             let look = |modeler: &mut Modeler| {
                 let own = modeler.holes_of(FIRST)[0].removed.cutter().own_box();
@@ -343,6 +346,7 @@ mod tests {
             let row = HoleEdit::Repeat(HoleRow {
                 more: 1,
                 by: drawing.ways[1] * -20.0,
+                only: None,
             });
             let gone = HoleEdit::Remove(hole.sites.clone());
             for (edit, count) in [(row, 2.0), (gone, 0.0)] {
@@ -384,7 +388,7 @@ mod tests {
                 let [x, y, out] = drawing.ways;
                 drawing.ways = [-x, -y, out];
             }
-            do_all(&mut modeler, [cut(drawing, WHOLE)]);
+            do_all(&mut modeler, [cut(drawing.clone(), WHOLE)]);
             do_all(&mut modeler, later.clone());
             let (digging, own) = started(&mut modeler);
             let numbers = digging.numbers();
@@ -468,7 +472,7 @@ mod tests {
                 let mut drawing = on_top(&modeler, DVec3::ZERO, figure, Pull::By(-7.5));
                 let [x, y, out] = drawing.ways;
                 drawing.ways = [x * reverse, y * reverse, out];
-                do_all(&mut modeler, [cut(drawing, WHOLE)]);
+                do_all(&mut modeler, [cut(drawing.clone(), WHOLE)]);
                 let (mut digging, own) = started(&mut modeler);
                 let numbers = digging.numbers();
                 // Its middle is still on the board, but not all of the rest.
@@ -513,6 +517,191 @@ mod tests {
         own.middle() + own.frame.direction(Axis::Z) * 900.0
     }
 
+    /// What is left of a rectangle without one of its corners, about the middle of that.
+    fn stepped() -> Traced {
+        let corners = [
+            [-30.0, -20.0],
+            [30.0, -20.0],
+            [30.0, 0.0],
+            [-10.0, 0.0],
+            [-10.0, 20.0],
+            [-30.0, 20.0],
+        ];
+        Traced::new(corners.map(DVec2::from))
+    }
+
+    /// Changing the outline that was cut first, taken hold of at a corner that is well inside of it.
+    fn started_outline(modeler: &mut Modeler, inside: DVec2) -> (Digging, OwnBox) {
+        let own = modeler.holes_of(FIRST)[0].removed.cutter().own_box();
+        let middle = own.reach[0].midpoint(own.reach[1]).truncate();
+        let bottom = (middle + inside).extend(own.reach[0].z);
+        let out = own.frame.direction(Axis::Z);
+        let hole = hole_at(modeler, own.frame.to_world(bottom), out).expect("a hole");
+        let body = modeler.body(FIRST).expect("there");
+        (Digging::start(hole, &body.mesh, &body.contact), own)
+    }
+
+    #[test]
+    fn an_outline_is_cut_whichever_way_round_it_was_drawn_and_changed_just_as_shown() {
+        let turn = |axis, degrees| KernelCommand::RotateBody {
+            body: FIRST,
+            rotation: Rotation::new(axis, degrees, None).expect("a turn"),
+        };
+        let flip = |axis| KernelCommand::MirrorBody {
+            body: FIRST,
+            copy: None,
+            mirror: Mirror { axis, by: 0.0 },
+        };
+        let laters = [
+            vec![],
+            vec![turn(Axis::Z, 90.0)],
+            vec![flip(Axis::Y)],
+            vec![turn(Axis::Z, 90.0), flip(Axis::X), turn(Axis::X, 90.0)],
+            vec![turn(Axis::X, 30.0), flip(Axis::Z), turn(Axis::Z, 45.0)],
+        ];
+        let whole = BOARD.element_product();
+        let area = 60.0 * 20.0 + 20.0 * 20.0;
+        for (index, later) in laters.into_iter().enumerate() {
+            let mut modeler = boards(0.0);
+            let mut outline = stepped();
+            if index % 2 == 0 {
+                outline.corners.reverse();
+            }
+            // One more that changes nothing.
+            let outline = outline.split(1);
+            let figure = Figure::Outline(outline);
+            let off = DVec3::new(-15.3, -4.1, 0.0);
+            let drawing = on_top(&modeler, off, figure, Pull::By(-7.5));
+            do_all(&mut modeler, [cut(drawing.clone(), WHOLE)]);
+            assert_taken(&modeler, whole, area * 7.5);
+            for (x, y, expected) in [(25.0, -5.0, true), (25.0, 5.0, false), (-15.0, 15.0, true)] {
+                assert_eq!(
+                    is_open(&modeler, &drawing, DVec3::new(x, y, -7.0)),
+                    expected
+                );
+            }
+            do_all(&mut modeler, later.clone());
+
+            // The bottom of it reaches less far in one corner, wherever that has got to.
+            let at = DVec2::new(-20.0, -10.0);
+            let (mut digging, own) = started_outline(&mut modeler, at);
+            let numbers = digging.numbers();
+            let is = |digging: &Digging, number| (digging.length(number) * 1e4).round() / 1e4;
+            let mut lengths = numbers.iter().map(|number| is(&digging, *number));
+            let mut lengths = [(); 3].map(|()| lengths.next().expect("three numbers"));
+            lengths[..2].sort_by(f64::total_cmp);
+            assert_eq!(lengths, [14.7, 15.9, 7.5], "{later:?}");
+            assert_eq!(numbers.len(), 3);
+            assert_eq!(digging.command(), None);
+            let middle = own.reach[0].midpoint(own.reach[1]);
+            let look = own.frame.direction(Axis::Z);
+            let above = |x: f64, y: f64| Ray {
+                origin: own
+                    .frame
+                    .to_world(DVec3::new(middle.x + x, middle.y + y, 0.0))
+                    + look * 100.0,
+                direction: -look,
+            };
+            assert!(
+                digging.grip_under(above(25.0, -10.0)).is_some(),
+                "{later:?}"
+            );
+            assert!(digging.grip_under(above(25.0, 10.0)).is_none(), "{later:?}");
+
+            let is_level = |number: &&Number| matches!(number, Number::Distance(_));
+            // First only somewhere else, then deeper, and then over the edge.
+            for (to, depth) in [(9.0, 7.5), (9.0, 11.0), (-8.0, 11.0)] {
+                digging.set(numbers[0], to);
+                digging.set(numbers[2], depth);
+                let shown = digging.outline(digging_eye(&own));
+                do_all(&mut modeler, [digging.command().expect("changed")]);
+                assert_shown(&modeler, &shown, &format!("{to} {depth} {later:?}"));
+                let (again, _) = started_outline(&mut modeler, at);
+                assert_eq!(numbers.iter().filter(is_level).count(), 2);
+                assert_eq!(again.numbers(), numbers, "{to} {later:?}");
+                assert_eq!(
+                    [is(&again, numbers[0]), is(&again, numbers[2])],
+                    [to, depth]
+                );
+                assert_eq!(again.command(), None);
+                digging = again;
+            }
+            let hole = digging.hole().clone();
+            let gone = HoleEdit::Remove(hole.sites.clone());
+            do_all(&mut modeler, [digging::asked_of(&hole, gone)]);
+            assert_taken(&modeler, whole, 0.0);
+        }
+    }
+
+    #[test]
+    fn a_notch_flush_with_the_edges_leaves_no_skin() {
+        let whole = BOARD.element_product();
+        for pull in [Pull::Through, Pull::By(-7.5)] {
+            let deep = if pull == Pull::Through { 18.0 } else { 7.5 };
+            let mut modeler = boards(0.0);
+            // In the corner of the board, as single precision has that.
+            let near = |at: f64| f64::from(at as f32);
+            let figure = Figure::Outline(stepped());
+            let mut drawing = on_top(&modeler, DVec3::ZERO, figure, pull);
+            drawing.middle = DVec3::new(
+                near(MIN.x) + 30.0,
+                near(MIN.y) + 20.0,
+                near(MIN.z + BOARD.z),
+            );
+            do_all(&mut modeler, [cut(drawing, WHOLE)]);
+            let left = whole - volume(&modeler);
+            assert!((left - 1600.0 * deep).abs() < 0.01, "{left}");
+            let body = modeler.body(FIRST).expect("there");
+            let faces = body.shape.solid.iter_face().count();
+            // Two sides of the notch are along the edges, and four are new.
+            assert_eq!(faces, if pull == Pull::Through { 10 } else { 11 });
+            let (digging, own) = started_outline(&mut modeler, DVec2::new(-20.0, -10.0));
+            let numbers = digging.numbers();
+            assert_eq!(digging.is_through(), pull == Pull::Through);
+            assert_eq!(numbers.len(), if digging.is_through() { 2 } else { 3 });
+            let shown = digging.outline(digging_eye(&own));
+            assert_eq!(shown.opening.len(), 6);
+            let edge = MIN.truncate();
+            let is_on_edge = |at: &DVec3| (at.truncate() - edge).min_element().abs() < 1e-4;
+            let on_edge = shown
+                .opening
+                .iter()
+                .filter(|ends| ends.iter().all(is_on_edge));
+            assert_eq!(on_edge.count(), 2);
+            let gone = HoleEdit::Remove(digging.hole().sites.clone());
+            do_all(&mut modeler, [digging::asked_of(digging.hole(), gone)]);
+            assert_taken(&modeler, whole, 0.0);
+        }
+    }
+
+    #[test]
+    fn what_goes_round_nothing_is_refused_with_the_reason() {
+        let mut modeler = boards(0.0);
+        let cases = [
+            (
+                vec![[0.0, 0.0], [20.0, 0.0]],
+                "An outline takes at least three corners.",
+            ),
+            (
+                vec![[0.0, 0.0], [20.0, 0.0], [0.0, 10.0], [20.0, 10.0]],
+                "Two of its sides cross.",
+            ),
+            (
+                vec![[0.0, 0.0], [20.0, 0.0], [20.0, 0.0001], [0.0, 10.0]],
+                "One of its sides is too short.",
+            ),
+        ];
+        for (corners, reason) in cases {
+            let corners = corners.into_iter().map(DVec2::from);
+            let figure = Figure::Outline(Traced::new(corners.collect::<Vec<_>>()));
+            let drawing = on_top(&modeler, DVec3::ZERO, figure, Pull::By(-5.0));
+            match modeler.execute(cut(drawing, WHOLE)) {
+                KernelResult::KernelError { message, .. } => assert_eq!(message, reason),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn a_polygon_cut_in_keeps_its_middle_whatever_becomes_of_it() {
         let whole = BOARD.element_product();
@@ -526,7 +715,7 @@ mod tests {
             let off = DVec3::new(-15.3, 4.1, 0.0);
             let first = polygon(3, 30.0, false);
             let drawing = on_top(&modeler, off, Figure::Polygon(first), Pull::By(-7.5));
-            do_all(&mut modeler, [cut(drawing, WHOLE)]);
+            do_all(&mut modeler, [cut(drawing.clone(), WHOLE)]);
             assert_taken(&modeler, whole, first.area() * 7.5);
             // Its foot is 10 mm from its middle, and the point opposite 20 mm.
             let places = [(-9.9, true), (-10.1, false), (19.8, true), (20.1, false)];
@@ -559,6 +748,7 @@ mod tests {
             let row = HoleEdit::Repeat(HoleRow {
                 more: 1,
                 by: drawing.ways[0] * 40.0,
+                only: None,
             });
             let area = hole.polygon().expect("still one").area();
             // Then both change together, and go together.
@@ -594,13 +784,13 @@ mod tests {
             (over, Pull::Through, PI * 50.0 * 18.0),
             (over, Pull::By(-6.0), PI * 50.0 * 6.0),
         ] {
-            let drawing = on_top(&modeler, off, circle, pull);
-            do_all(&mut modeler, [cut(drawing, WHOLE)]);
+            let drawing = on_top(&modeler, off, circle.clone(), pull);
+            do_all(&mut modeler, [cut(drawing.clone(), WHOLE)]);
             assert_taken(&modeler, whole, taken);
             do_all(&mut modeler, [KernelCommand::Undo]);
         }
         let refused = |modeler: &mut Modeler, off, pull| {
-            let drawing = on_top(modeler, off, circle, pull);
+            let drawing = on_top(modeler, off, circle.clone(), pull);
             match modeler.execute(cut(drawing, WHOLE)) {
                 KernelResult::KernelError { body, message, .. } => (body, message),
                 other => panic!("{other:?}"),
@@ -651,10 +841,10 @@ mod tests {
         let named: Vec<_> = planks.iter().map(|plank| plank.named.0).collect();
         assert_eq!(named, [FIRST, SECOND]);
         let whole = 2.0 * BOARD.element_product();
-        do_all(&mut modeler, [cut(drawing, planks[0].site)]);
+        do_all(&mut modeler, [cut(drawing.clone(), planks[0].site)]);
         assert_taken(&modeler, whole, PI * 50.0 * 18.0);
         do_all(&mut modeler, [KernelCommand::Undo]);
-        let KernelCommand::CutWith(mut both) = cut(drawing, planks[0].site) else {
+        let KernelCommand::CutWith(mut both) = cut(drawing.clone(), planks[0].site) else {
             unreachable!()
         };
         both.from.push(planks[1].site);

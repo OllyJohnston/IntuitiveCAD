@@ -567,9 +567,14 @@ mod tests {
         ];
         let round = Figure::Circle { radius: 4.0 };
         let holes = (5..).zip(holes);
-        all.extend(
-            holes.map(|(cutter, x)| draw(BodyId(cutter), BODY, [*x, 0.0, 22.0], (round, -15.0))),
-        );
+        all.extend(holes.map(|(cutter, x)| {
+            draw(
+                BodyId(cutter),
+                BODY,
+                [*x, 0.0, 22.0],
+                (round.clone(), -15.0),
+            )
+        }));
         all
     }
 

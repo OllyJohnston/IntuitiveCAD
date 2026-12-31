@@ -1,5 +1,7 @@
 //! Repeating a hole evenly spaced, from asking for that until it is kept or given up.
 
+use std::cmp::Ordering;
+
 use glam::DVec3;
 
 use super::{CLOSE, Digging, Outline, Way, asked_of, outside};
@@ -16,13 +18,17 @@ use crate::viewport::mesh::{Mesh, bounds_of};
 use crate::viewport::picking::Ray;
 
 /// How many holes there can be that belong together for there to be more of them.
-pub const MOST: usize = repeating::MOST as usize / 2;
+pub const MOST: usize = repeating::MOST as usize - 1;
 
-/// More holes like one, or like all that belong together with that. The ways are those of what it is
-/// in, as numbers from 0 to 2.
+/// More holes like one, or like all that belong together with that if so chosen. The ways are those of
+/// what it is in, as numbers from 0 to 2.
 #[derive(Clone, Debug)]
 pub struct Drilling {
     hole: Digging,
+    /// Whether all that belong together are repeated.
+    takes_all: bool,
+    /// How far the others are from this one, as those sides lie.
+    others: Vec<DVec3>,
     /// From the middle of each hole to the middle of the next, as those sides lie.
     row: Repeating,
     /// The middle of the hole.
@@ -36,7 +42,10 @@ pub struct Drilling {
 
 impl Drilling {
     pub fn start(hole: Hole, mesh: &Mesh, contact: &FloorContact, unit: LengthUnit) -> Self {
-        let hole = Digging::start(hole, mesh, contact);
+        Self::lay_out(Digging::start(hole, mesh, contact), false, unit)
+    }
+
+    fn lay_out(hole: Digging, takes_all: bool, unit: LengthUnit) -> Self {
         let (frame, reach) = hole.around;
         let (middle, half) = if hole.is_slanted() {
             let points = hole.shape_edges().flat_map(|(_, ends)| ends);
@@ -48,49 +57,67 @@ impl Drilling {
             (min.midpoint(max), (max - min) / 2.0)
         };
         let row = hole.hole.row.iter();
-        let others = row.map(|away| middle + frame.to_own(frame.to_world(DVec3::ZERO) + *away));
-        let all = bounds_of(others.chain([middle])).unwrap_or([middle; 2]);
+        let others = row.map(|away| frame.to_own(frame.to_world(DVec3::ZERO) + *away));
+        let others: Vec<_> = others.collect();
+        let more = others.iter().filter(|_| takes_all);
+        let middles = more.map(|away| middle + *away).chain([middle]);
+        let all = bounds_of(middles).unwrap_or([middle; 2]);
         let [min, max] = [all[0] - half, all[1] + half];
+        let size = max - min;
 
         let can_go = ways_to_go(&hole);
         let room = |way: usize, end| outside(reach, end, way) - outside([min, max], end, way);
-        let towards = |way: usize| {
-            if room(way, End::Min) > room(way, End::Max) + CLOSE {
-                End::Min
-            } else {
-                End::Max
-            }
+        // Whether one after it can be anywhere that way without being where there is one already.
+        let is_free = |way: usize, end| {
+            let is_ahead = |away: &DVec3| match end {
+                End::Min => away[way] < -CLOSE,
+                End::Max => away[way] > CLOSE,
+            };
+            let is_beside = |away: &DVec3| {
+                is_beside(*away, {
+                    let mut size = size;
+                    size[way] = f64::INFINITY;
+                    size
+                })
+            };
+            let is_taken = |away: &DVec3| is_ahead(away) && !is_beside(away);
+            takes_all
+                || others.is_empty()
+                || room(way, end) >= size[way] && !others.iter().any(is_taken)
         };
-        let most = |way: usize| room(way, towards(way));
         let ways = (0..3).filter(|way| can_go[*way]);
+        let ways = ways.flat_map(|way| [(way, End::Max), (way, End::Min)]);
         // The first of those that are as good.
-        let along = ways.reduce(|best, way| {
-            if most(way) > most(best) + CLOSE {
-                way
-            } else {
-                best
-            }
+        let best = ways.reduce(|best, next| {
+            let is_better = match is_free(next.0, next.1).cmp(&is_free(best.0, best.1)) {
+                Ordering::Equal => room(next.0, next.1) > room(best.0, best.1) + CLOSE,
+                other => other.is_gt(),
+            };
+            if is_better { next } else { best }
         });
-        let along = along.unwrap_or_default();
-        let number = u32::try_from(1 + hole.hole.row.len()).unwrap_or(repeating::MOST);
-        let is_backwards = towards(along) == End::Min;
+        let (along, towards) = best.unwrap_or((0, End::Max));
+        let most = room(along, towards);
+        let there = u32::try_from(others.len()).unwrap_or(repeating::MOST);
         let mut row = Repeating::of_points(
             hole.body(),
             middle,
-            (Axis::ALL[along], is_backwards),
-            repeating::MOST / number,
+            (Axis::ALL[along], towards == End::Min),
+            if takes_all {
+                repeating::MOST / (1 + there)
+            } else {
+                repeating::MOST.saturating_sub(there)
+            },
         );
         // As wide a space as there is hole, unless there is no room for that.
-        let size = max - min;
         let step = tidy(2.0 * size[along], unit);
-        if size[along] * f64::from(row.number() - 1) > most(along) {
+        if size[along] * f64::from(row.number() - 1) > most {
             // Then not even side by side, so one is as many as there may be room for.
             row.set_number(repeating::FEWEST);
         }
         let further = f64::from(row.number() - 1);
-        if step * further > most(along) {
+        if step * further > most {
             // As much between them as there is beyond the last one.
-            let left = most(along) - size[along] * further;
+            let left = most - size[along] * further;
             let between = left / (further + 1.0);
             let between = if between > CLOSE {
                 tidy(between, unit)
@@ -103,6 +130,8 @@ impl Drilling {
         }
         Self {
             hole,
+            takes_all,
+            others,
             row,
             middle,
             size,
@@ -115,9 +144,24 @@ impl Drilling {
         &self.hole
     }
 
-    /// How many are repeated at once.
-    pub fn together(&self) -> usize {
-        1 + self.hole.hole.row.len()
+    /// How many belong together, if there is a choice between one and all of them.
+    pub fn all(&self) -> Option<u32> {
+        let all = u32::try_from(1 + self.others.len()).ok()?;
+        (2..=repeating::MOST / repeating::FEWEST)
+            .contains(&all)
+            .then_some(all)
+    }
+
+    pub fn takes_all(&self) -> bool {
+        self.takes_all
+    }
+
+    /// Repeats all that belong together, or only the one that was chosen. That starts afresh, as they
+    /// take up another amount of room.
+    pub fn set_takes_all(&mut self, takes_all: bool, unit: LengthUnit) {
+        if takes_all != self.takes_all {
+            *self = Self::lay_out(self.hole.clone(), takes_all, unit);
+        }
     }
 
     /// From one middle to the next, and from the first to the last.
@@ -156,6 +200,13 @@ impl Drilling {
 
     /// How much there is between one and the next.
     pub fn fit(&self) -> Fit {
+        let is_where_one_is = |place: DVec3| {
+            let mut others = self.others.iter();
+            others.any(|away| !is_beside(place - *away, self.size))
+        };
+        if !self.takes_all && self.row.places().into_iter().any(is_where_one_is) {
+            return Fit::Overlapping;
+        }
         Fit::of(self.row.gap() - self.size[self.row.along() as usize])
     }
 
@@ -166,6 +217,7 @@ impl Drilling {
             more: self.row.number() - 1,
             // They were cut before that was turned.
             by: self.hole.hole.turn.transpose() * self.in_world(next),
+            only: (!self.takes_all && !self.others.is_empty()).then_some(self.hole.hole.place),
         };
         asked_of(&self.hole.hole, HoleEdit::Repeat(row))
     }
@@ -180,7 +232,12 @@ impl Drilling {
     pub fn outline(&self, eye: DVec3) -> Outline {
         let places = self.row.places().into_iter();
         let places = places.map(|place| self.in_world(place));
-        self.hole.outline(eye).at_each(places)
+        let repeated = if self.takes_all {
+            self.hole.outline(eye)
+        } else {
+            self.hole.shape_outline(eye)
+        };
+        repeated.at_each(places)
     }
 
     /// The middle of the hole on the side that it opens at towards a viewer, and the way that is.
@@ -268,6 +325,11 @@ impl Drilling {
         }
         vec![step, measure(2.0, self.row.last(), self.row.overall())]
     }
+}
+
+/// Whether two boxes of this size that are so far apart have none of their room in common.
+fn is_beside(away: DVec3, size: DVec3) -> bool {
+    away.abs().cmpgt(size - CLOSE).any()
 }
 
 /// The ways that take a hole somewhere else in what it is in, rather than further into that or on

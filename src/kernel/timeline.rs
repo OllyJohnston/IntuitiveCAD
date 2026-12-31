@@ -203,6 +203,12 @@ impl Timeline {
         since
     }
 
+    /// Whether an edit comes after another one, both of them in effect.
+    pub fn is_later(&self, step: StepId, than: StepId) -> bool {
+        let mut later = self.in_effect().skip_while(|own| own.id != than).skip(1);
+        later.any(|own| own.id == step)
+    }
+
     /// Whether what a cut was made with was only drawn, so that there never was a body of that.
     pub fn is_drawn(&self, cut: StepId) -> bool {
         self.cut_made_by(cut).is_some_and(|cut| cut.drawn.is_some())

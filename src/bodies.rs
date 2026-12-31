@@ -405,6 +405,7 @@ mod tests {
                 mesh: *mesh,
                 contact,
                 others: Vec::new(),
+                clashes: Vec::new(),
             }
         };
         let height = |mesh: &Mesh| mesh.vertices[2].position.z;
