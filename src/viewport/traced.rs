@@ -126,11 +126,15 @@ impl Traced {
         before.perp_dot(after).abs() < SAME_WAY && before.dot(after) > 0.0
     }
 
-    /// The same one with only those corners where it turns.
+    /// The numbers of those corners where it turns.
+    pub fn turns(&self) -> impl Iterator<Item = usize> {
+        (0..self.count()).filter(|corner| !self.is_straight_on(*corner))
+    }
+
+    /// The same one with only those.
     pub fn plain(&self) -> Self {
-        let turns = (0..self.count()).filter(|corner| !self.is_straight_on(*corner));
         Self {
-            corners: turns.map(|corner| self.corners[corner]).collect(),
+            corners: self.turns().map(|corner| self.corners[corner]).collect(),
         }
     }
 

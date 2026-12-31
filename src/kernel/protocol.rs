@@ -24,6 +24,7 @@ use crate::viewport::rotation::Rotation;
 use crate::viewport::sizes::{self, Listed};
 use crate::viewport::stock::Stock;
 use crate::viewport::timber::Mitre;
+use crate::viewport::traced::Traced;
 use crate::viewport::wedge::Slope;
 
 /// Holes closer together than this many millimetres are one and the same.
@@ -273,12 +274,11 @@ impl CutOut {
     }
 
     /// What the cutter was drawn as, if it was. Of what is made anew for another size, only a polygon
-    /// goes by later changes.
+    /// and an outline go by later changes.
     pub fn figure(&self) -> Option<Figure> {
         let drawn = &self.drawn.as_deref()?.figure;
-        let mut later = self.reshaped.iter().rev();
-        let later = later.find_map(|reshape| reshape.polygon);
-        Some(later.map_or_else(|| drawn.clone(), Figure::Polygon))
+        let later = self.reshaped.iter().rev().find_map(Reshape::figure);
+        Some(later.unwrap_or_else(|| drawn.clone()))
     }
 
     /// Whether this leaves what it is on as it was, and makes another body of what was drawn.
@@ -385,6 +385,33 @@ pub struct Reshape {
     /// What to make of one that was drawn as a polygon, whose middle stays in place.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polygon: Option<Polygon>,
+    /// The same for one that was drawn corner by corner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traced: Option<Retraced>,
+}
+
+impl Reshape {
+    /// What this makes of what was drawn, if that is something else than before.
+    fn figure(&self) -> Option<Figure> {
+        let traced = self.traced.as_ref();
+        let traced = traced.map(|traced| Figure::Outline(traced.outline.clone()));
+        self.polygon.map(Figure::Polygon).or(traced)
+    }
+
+    /// Whether the cutter gets another shape or size, rather than only going somewhere else.
+    pub fn is_remade(&self) -> bool {
+        !self.sizes.is_empty() || self.polygon.is_some() || self.traced.is_some()
+    }
+}
+
+/// Other corners for an outline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Retraced {
+    /// By the ways of what was drawn, about the middle of the box around it.
+    pub outline: Traced,
+    /// Whether any of its corners was not there before or is gone, so that its sides count differently.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub has_other_sides: bool,
 }
 
 /// Where to look for a hole.
@@ -917,6 +944,9 @@ pub struct Hole {
     pub around: Vec<Mesh>,
     /// What it stands on, if it is a shape that stands out rather than a hole.
     pub base: Option<Base>,
+    /// What it is in, if it was drawn corner by corner and there is still such a side level with where
+    /// it opens.
+    pub opens: Option<Base>,
 }
 
 impl Hole {
@@ -957,12 +987,12 @@ pub struct Unchangeable {
     pub is_raised: bool,
 }
 
-/// A body without some shape that stands out of it, nor any that were repeated from that.
+/// A body without some hole or shape that stands out of it, nor any that were repeated from that.
 #[derive(Clone, Debug)]
 pub struct Base {
     pub mesh: Mesh,
     pub contact: FloorContact,
-    /// The number of the side that the shape stands on.
+    /// The number of the side that the shape stands on or the hole opens at.
     pub side: u32,
 }
 

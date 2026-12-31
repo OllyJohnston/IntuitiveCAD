@@ -289,6 +289,7 @@ mod tests {
     use super::super::{Shown, Value, show};
     use super::*;
     use crate::digging::Number;
+    use crate::sketching::changing::{Changing, Height};
     use crate::sketching::tests::{MM, down_at, on_top};
     use crate::sketching::{Behind, Growth, Kind, Sketching};
     use crate::snap::Snap;
@@ -559,8 +560,17 @@ mod tests {
                 });
             }
         }
+        let height = Height {
+            above_floor: 1234.56,
+            can_change: true,
+        };
+        let changing = [
+            (true, Some(Changing::Shape(height))),
+            (false, Some(Changing::Hole)),
+        ];
+        let ways = [(false, None), (true, None)].into_iter().chain(changing);
         for outline in all {
-            for is_out in [false, true] {
+            for (is_out, changing) in ways.clone() {
                 let mut values = shown().values;
                 values.drain(..2);
                 if let Some(Pick::Side(_)) = outline.picked {
@@ -583,14 +593,15 @@ mod tests {
                     } else {
                         Vec::new()
                     },
-                    also: None,
+                    changing,
+                    also: changing.map(|_| "Changes all 10 shapes".into()),
                     is_out,
                     behind: if is_out {
                         Behind::Untouched
                     } else {
                         shown().behind
                     },
-                    growth: is_out.then_some(Growth::Sizes([1234.56; 3])),
+                    growth: (is_out && changing.is_none()).then_some(Growth::Sizes([1234.56; 3])),
                     centred: Vec::new(),
                     outline: Some(outline.clone()),
                     clash: is_out.then(|| CLASH.into()),

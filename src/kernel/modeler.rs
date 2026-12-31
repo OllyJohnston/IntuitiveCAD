@@ -18,10 +18,11 @@ use super::holes;
 use super::parts::{Assemblies, Edit};
 use super::project_file;
 use super::protocol::{
-    BodyId, Clash, CutOut, Found, HoleChange, HoleEdit, KernelCommand, KernelResult, Merged,
-    PartId, Past, SpareCommand, SpareNews, StepId, Tried, Updated,
+    Base, BodyId, Clash, CutOut, Found, Hole, HoleChange, HoleEdit, KernelCommand, KernelResult,
+    Merged, PartId, Past, SpareCommand, SpareNews, StepId, Tried, Updated,
 };
 use super::raised;
+use super::renumbered::{self, Sides};
 use super::shape::{Outcome, Shape, check_length, explain};
 use super::spares::Spares;
 use super::steps::{Bodies, Body, Drawn, Made, apply, drafts, draw, inputs, try_out, work_out};
@@ -45,6 +46,7 @@ const PRINT_DETAIL: Tessellation = Tessellation {
 };
 
 /// What came of a step the last time, and what it was worked out from.
+#[derive(Clone)]
 struct Done {
     /// The step as it was carried out, which for a cut depends on the changes to its holes.
     command: KernelCommand,
@@ -213,7 +215,13 @@ impl Modeler {
                 Ok(KernelResult::BoardsFound(body, boards))
             }
             KernelCommand::FindHole(spot) => {
-                let found = holes::find(spot, &self.bodies, &self.assemblies);
+                let mut found = holes::find(spot, &self.bodies, &self.assemblies);
+                if let Ok(Some(hole)) = &mut found
+                    && hole.is_traced()
+                    && hole.base.is_none()
+                {
+                    hole.opens = self.opened_by(hole);
+                }
                 Ok(KernelResult::HoleFound(
                     spot,
                     found.map(|hole| hole.map(Box::new)),
@@ -359,6 +367,7 @@ impl Modeler {
             step,
             command: &edit,
             from: &from,
+            made: &made,
         });
         self.merged = Arc::new(self.assemblies.described());
         let done = Done {
@@ -435,6 +444,36 @@ impl Modeler {
         Ok(found)
     }
 
+    /// What a hole is in as if that and all that were repeated from it had never been cut, with the side
+    /// that it opens at.
+    fn opened_by(&mut self, hole: &Hole) -> Option<Base> {
+        let whole = holes::uncut(
+            hole,
+            holes::made_as(hole, &self.assemblies)?,
+            &self.assemblies,
+        );
+        let whole = match whole {
+            Some(whole) => whole,
+            None => self.without(hole)?,
+        };
+        holes::opening(holes::made_as(hole, &self.assemblies)?, whole)
+    }
+
+    /// The same worked out by having everything done again, which takes much longer.
+    fn without(&mut self, hole: &Hole) -> Option<Vec<Shape>> {
+        let gone = HoleEdit::Remove(hole.sites.clone());
+        let mut change = HoleChange::new(hole.cut, hole.cutter, gone);
+        self.hold_later(&mut change);
+        let mut timeline = self.timeline.clone();
+        timeline.insert(KernelCommand::ChangeHole(change), Some(hole.cut));
+        // What is there for real must not have to be done again as well.
+        let done = self.done.clone();
+        // Whatever went by the hole itself is just left out.
+        let built = self.follow(&timeline);
+        self.done = done;
+        holes::boards_of(hole, built.bodies.get(&hole.body)?, &built.assemblies)
+    }
+
     /// Has a change to a hole say what later steps went by, for them to leave their bodies where they
     /// are.
     fn hold_later(&self, change: &mut HoleChange) {
@@ -477,6 +516,7 @@ impl Modeler {
             }
         }
         let is_hole = matches!(edit, KernelCommand::ChangeHole(_));
+        let sides = renumbered::sides_after(&edit, self.assemblies.holes(whole));
         let is_moved_hole = matches!(
             &edit,
             KernelCommand::ChangeHole(HoleChange {
@@ -493,7 +533,31 @@ impl Modeler {
             let mut steps = timeline.wanted().map(|step| step.id).filter(is_new);
             steps.find_map(|step| Some((step, built.troubles.get(&step).cloned()?)))
         };
+        let is_earlier = |of: StepId| [step, part.merge].contains(&of);
+        let counts_anew = match sides {
+            Sides::Same => false,
+            Sides::Moved => {
+                let now = &built.assemblies;
+                !self.assemblies.has_same_faces(part.merge, now)
+            }
+            Sides::Others => true,
+        };
+        let in_the_way = || {
+            let was = |step| self.done.get(&step).map_or(&[][..], |done| &done.from);
+            let is_same = |body, face| {
+                let now = &built.assemblies;
+                let is_same = || self.assemblies.has_same_face(part.merge, now, (body, face));
+                matches!(sides, Sides::Moved) && is_same()
+            };
+            renumbered::in_the_way(&timeline, part.merge, was, is_same)
+        };
+        let in_the_way = counts_anew.then(in_the_way).flatten();
         let refused = match trouble {
+            _ if in_the_way.is_some()
+                && trouble.as_ref().is_none_or(|(of, _)| !is_earlier(*of)) =>
+            {
+                in_the_way
+            }
             Some((of, Trouble::Failed(reason))) if is_hole && cutting::is_miss(&reason) => {
                 let missed = if of == part.merge {
                     MISSED
@@ -601,10 +665,12 @@ impl Modeler {
                     if let KernelCommand::ChangeHole(change) = command {
                         built.expect(step.id, change);
                     }
+                    let done = &self.done[&step.id];
                     built.assemblies.follow(&Edit {
                         step: step.id,
                         command,
-                        from: &self.done[&step.id].from,
+                        from: &done.from,
+                        made: done.made.as_deref().unwrap_or_default(),
                     });
                 }
                 Err(trouble) => {

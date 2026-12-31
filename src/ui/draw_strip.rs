@@ -1,5 +1,5 @@
-//! The strip above the toolbar while a shape is being drawn on a side of a body, or one that stands out
-//! is being changed.
+//! The strip above the toolbar while a shape is being drawn on a side of a body, or one that is there
+//! already is being changed.
 
 mod outline;
 
@@ -13,7 +13,7 @@ use super::strip::{self, BUTTON, Numbers, PART_GAP};
 use super::to_color;
 use crate::digging::Number;
 use crate::shape_maker::SIZE_LIMITS;
-use crate::sketching::changing::Height;
+use crate::sketching::changing::{Changing, Height};
 use crate::sketching::outlining::{Pick, Told as Outlined, Tracing};
 use crate::sketching::{Behind, Growth, Kind, Manner, Sketching};
 use crate::units::LengthUnit;
@@ -42,8 +42,8 @@ pub struct Value {
 pub struct Shown {
     /// What it is drawn on.
     pub body: String,
-    /// How high up it is, if it stands out there already and is only being changed.
-    pub height: Option<Height>,
+    /// What it is, if it is there already and only being changed.
+    pub changing: Option<Changing>,
     /// What else is cut or changed, if anything is.
     pub also: Option<String>,
     /// Whether that is one of several boards.
@@ -193,13 +193,13 @@ pub fn show(
                 }
                 form.group(ui, distances, enter);
                 ui.add_space(PART_GAP);
-                match shown.height {
-                    Some(height) => {
+                match shown.changing {
+                    Some(Changing::Shape(height)) => {
                         form.stand(ui, enter);
                         ui.add_space(PART_GAP);
                         form.height(ui, height);
                     }
-                    None => form.push(ui, enter),
+                    Some(Changing::Hole) | None => form.push(ui, enter),
                 }
                 form.finish(ui);
             });
@@ -225,8 +225,9 @@ impl Form<'_> {
 
     fn tell(&mut self, ui: &mut Ui) {
         let shown = self.shown;
-        ui.strong(match shown.height {
-            Some(_) => format!("Change shape on {}", shown.body),
+        ui.strong(match shown.changing {
+            Some(Changing::Hole) => format!("Change hole in {}", shown.body),
+            Some(Changing::Shape(_)) => format!("Change shape on {}", shown.body),
             None => format!("Draw on {}", shown.body),
         });
         ui.add_space(PART_GAP);
@@ -250,7 +251,7 @@ impl Form<'_> {
             ui.add_space(PART_GAP);
             ui.label(RichText::new(outline::sides_of(outline)).weak());
         }
-        if shown.has_shape && shown.is_out && shown.height.is_none() {
+        if shown.has_shape && shown.is_out && shown.changing.is_none() {
             ui.add_space(PART_GAP);
             self.piece(ui);
         }
@@ -292,7 +293,7 @@ impl Form<'_> {
     fn manner(&mut self, ui: &mut Ui) {
         let manner = self.shown.manner;
         let mut chosen = manner;
-        if self.shown.height.is_none() {
+        if self.shown.changing.is_none() {
             for (kind, name, hint) in [
                 (Kind::Rectangle, "Rectangle", "With square corners."),
                 (Kind::Circle, "Circle", "For a hole or a peg."),
@@ -462,10 +463,16 @@ impl Form<'_> {
             "How far it goes into the face. The arrow does that too."
         };
         let mut name = None;
-        for (is_out, way, hint) in [
+        let ways = [
             (false, "In", "Into the face, to cut a pocket or a hole."),
             (true, "Out", "Out of the face, to add a tenon or a tab."),
-        ] {
+        ];
+        // A hole that is there already stays one.
+        let is_new = shown.changing.is_none();
+        if !is_new {
+            name = Some(ui.label("In").on_hover_text(hint).id);
+        }
+        for (is_out, way, hint) in ways.into_iter().filter(|_| is_new) {
             let is_it = shown.is_out == is_out;
             let button = ui.add_enabled(shown.has_shape, Button::selectable(is_it, way));
             let button = button.on_hover_text(hint);
@@ -671,7 +678,7 @@ mod tests {
         };
         Shown {
             body: "Left side".into(),
-            height: None,
+            changing: None,
             is_merged: true,
             also: Some("Cuts Middle shelf as well".into()),
             manner: Manner::default(),
@@ -872,10 +879,10 @@ mod tests {
             ..polygon.clone()
         };
         let changed = Shown {
-            height: Some(Height {
+            changing: Some(Changing::Shape(Height {
                 above_floor: 1234.56,
                 can_change: true,
-            }),
+            })),
             ..long.clone()
         };
         for shown in [&long, &changed, &polygon] {
@@ -984,7 +991,7 @@ mod tests {
         };
         let shown = Shown {
             body: "Middle shelf divider".into(),
-            height: Some(height),
+            changing: Some(Changing::Shape(height)),
             also: Some("Changes all 10 shapes, in Left side as well".into()),
             is_out: true,
             behind: Behind::Untouched,
@@ -1018,12 +1025,31 @@ mod tests {
             ..height
         };
         let mut rig = Rig::new(Shown {
-            height: Some(level),
+            changing: Some(Changing::Shape(level)),
             ..shown
         });
         rig.with(|screen, ui| screen.press(Key::Tab, ui));
         rig.with(|screen, ui| screen.frame(vec![Event::Text("7".into())], ui));
         assert!(rig.entered.iter().all(|entered| entered.height.is_none()));
+    }
+
+    #[test]
+    fn a_hole_that_is_there_stays_one_and_can_still_go_right_through() {
+        let mut rig = Rig::new(Shown {
+            changing: Some(Changing::Hole),
+            also: Some("Changes all 3 holes".into()),
+            ..shown()
+        });
+        for words in ["Change hole in Left side", "Changes all 3 holes", "In"] {
+            assert!(rig.screen.shows(words), "{words}");
+        }
+        for words in ["Rectangle", "Outline", "Out", "Same piece", "Above floor"] {
+            assert!(!rig.screen.shows(words), "{words}");
+        }
+        rig.with(|screen, ui| screen.frame(vec![Event::Text("9".into())], ui));
+        assert_eq!(rig.shown.depth, 9.0);
+        rig.click("Right through");
+        assert!(rig.entered.pop().expect("asked for").goes_through);
     }
 
     #[test]

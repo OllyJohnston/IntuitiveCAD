@@ -183,7 +183,7 @@ impl Sketching {
 
     fn close_with(&mut self, traced: Traced) {
         let heart = traced.heart();
-        self.put(&traced);
+        self.put_first(&traced);
         self.measure_from_nearest();
         self.near = heart;
         self.choose_plank_at(heart);
@@ -201,6 +201,7 @@ impl Sketching {
             }
             (Tracing::AddCorner, Pick::Side(side)) => {
                 if self.remake(&traced, traced.split(side)) {
+                    self.state.origins.insert(side + 1, None);
                     self.pick(Some(Pick::Corner(side + 1)));
                 }
             }
@@ -208,6 +209,7 @@ impl Sketching {
                 let is_gone =
                     traced.count() > FEWEST && self.remake(&traced, traced.without(corner));
                 if is_gone {
+                    self.state.origins.remove(corner);
                     self.pick(None);
                 }
             }
@@ -258,6 +260,12 @@ impl Sketching {
         }
     }
 
+    /// Starts with an outline.
+    fn put_first(&mut self, traced: &Traced) {
+        self.put(traced);
+        self.state.origins = (0..traced.count()).map(Some).collect();
+    }
+
     fn put(&mut self, traced: &Traced) {
         let [min, max] = traced.bounds();
         self.state.shape = Some([min, max]);
@@ -296,9 +304,6 @@ impl Sketching {
 
     /// What there is to take hold of at a place, of an outline that can be changed.
     pub(super) fn edge_at(&self, at: DVec2, reach: f64) -> Option<Hold> {
-        if self.original.is_some() {
-            return None;
-        }
         let traced = self.traced()?;
         let is_near = |(_, off): &(usize, f64)| *off <= reach;
         let corner = traced.nearest_corner(at).filter(is_near);
@@ -385,14 +390,14 @@ impl Sketching {
             }
         });
         match corners {
-            Some(corners) => self.put(&Traced::new(corners)),
+            Some(corners) => self.put_first(&Traced::new(corners)),
             None => self.state.shape = None,
         }
     }
 
     /// What there is to say of an outline, if that is what is being drawn.
     pub fn told(&self) -> Option<Told> {
-        if self.manner.kind != Kind::Outline || self.original.is_some() {
+        if self.manner.kind != Kind::Outline {
             return None;
         }
         let Outlining {

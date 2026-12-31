@@ -8,8 +8,8 @@ use glam::{DVec2, DVec3};
 
 use self::row::Drilling;
 use crate::kernel::protocol::{
-    BodyId, Hole, HoleChange, HoleEdit, HoleSpot, KernelCommand, KernelResult, PartId, Reshape,
-    Unchangeable,
+    Base, BodyId, Hole, HoleChange, HoleEdit, HoleSpot, KernelCommand, KernelResult, PartId,
+    Reshape, Unchangeable,
 };
 use crate::shape_maker::SIZE_LIMITS;
 use crate::sketching::Sketching;
@@ -93,10 +93,14 @@ pub fn asked_of(hole: &Hole, edit: HoleEdit) -> KernelCommand {
     }
 }
 
-/// The side that something stands on, by the ways that it goes itself if it is not round, or none for a
-/// hole.
-pub fn side_below(shape: &Hole) -> Option<Side> {
-    let base = shape.base.as_ref()?;
+/// The side that something stands on, or none for a hole.
+fn side_below(shape: &Hole) -> Option<Side> {
+    side_of(shape, shape.base.as_ref()?)
+}
+
+/// The side that a shape stands on or a hole opens at, by the ways that it goes itself if it is not
+/// round.
+pub fn side_of(shape: &Hole, base: &Base) -> Option<Side> {
     let own = OwnBox::of(&shape.mesh, &shape.contact);
     let is_round = shape.round_about(&own).is_some();
     let ways = [Axis::X, Axis::Y].map(|axis| own.frame.direction(axis));
@@ -643,6 +647,7 @@ impl Digging {
             sizes,
             clearance,
             polygon,
+            traced: None,
         })
     }
 
@@ -1290,6 +1295,7 @@ mod tests {
             board: None,
             beside: Vec::new(),
             base: None,
+            opens: None,
             figure: None,
         }
     }

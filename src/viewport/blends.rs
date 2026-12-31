@@ -87,6 +87,11 @@ impl BlendRef {
     pub fn count(&self) -> usize {
         self.edges.len()
     }
+
+    /// Whether these are edges that were done like that.
+    pub fn is_of(&self, blending: &Blending) -> bool {
+        self.edges == blending.edges
+    }
 }
 
 /// Edges that were rounded or bevelled together, and what came of them.

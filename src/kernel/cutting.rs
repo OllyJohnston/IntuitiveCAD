@@ -25,6 +25,7 @@ use crate::viewport::picking::Part;
 use crate::viewport::polygon::Polygon;
 use crate::viewport::sizes::{Sizes, round_about};
 use crate::viewport::stock::Stock;
+use crate::viewport::traced::Traced;
 
 const GONE: &str = "That object is no longer there.";
 const BOARD_GONE: &str = "A part that it cuts is no longer there.";
@@ -135,12 +136,15 @@ fn reshaped(
     for reshape in changes {
         let Reshape { by, sizes, .. } = reshape;
         match &mut figure {
-            _ if sizes.is_empty() && reshape.polygon.is_none() => {}
+            _ if !reshape.is_remade() => {}
             Some(Figure::Slot(_)) => cutter = Body::new(slot_of(&cutter, sizes)?)?,
             Some(Figure::Polygon(polygon)) => {
                 let after = reshape.polygon.unwrap_or(*polygon);
                 cutter = Body::new(polygon_of(&cutter, [*polygon, after], sizes)?)?;
                 *polygon = after;
+            }
+            Some(Figure::Outline(_)) if let Some(after) = &reshape.traced => {
+                cutter = Body::new(traced_of(&cutter, &after.outline, sizes)?)?;
             }
             Some(Figure::Rectangle(_) | Figure::Circle { .. } | Figure::Outline(_)) | None => {
                 for &(size, length) in sizes {
@@ -181,6 +185,16 @@ fn polygon_of(
     let [min, max] = now.reach;
     let middle = min.truncate() - before.upright().bounds()[0];
     let shape = Shape::polygon(after, middle.extend(min.z), max.z - min.z, Vec3::ONE)?;
+    Ok(put_in(&shape, now.frame))
+}
+
+/// What an outline is to become, made anew about the same middle.
+fn traced_of(cutter: &Body, outline: &Traced, sizes: &[(Size, f64)]) -> Outcome<Shape> {
+    let now = box_with(cutter, sizes);
+    let [min, max] = now.reach;
+    let [low, high] = outline.bounds();
+    let foot = min.midpoint(max).truncate() - low.midpoint(high);
+    let shape = Shape::traced(outline, foot.extend(min.z), max.z - min.z, Vec3::ONE)?;
     Ok(put_in(&shape, now.frame))
 }
 

@@ -48,6 +48,7 @@ use crate::repeating::{self, Repeating};
 use crate::selection::{Edit, Selected, Selection};
 use crate::setup::Setup;
 use crate::shape_maker::{Outcome, Placed, ShapeMaker};
+use crate::sketching::changing::Changing;
 use crate::sketching::{Manner, Sketching, Touch};
 use crate::snap::Snap;
 use crate::support::{Support, without_marks};
@@ -2948,11 +2949,10 @@ impl Session {
 
     /// Starts moving a hole or a shape that stands out, or giving it another size.
     fn start_digging(&mut self, hole: Hole) {
-        if hole.base.is_some() {
-            match Sketching::change(hole, self.manner.from_middle) {
-                Some(drawn) => self.start_on_hole(HoleWork::Drawing(drawn.into())),
-                None => log::warn!("The side that a shape stands on could not be found"),
-            }
+        if let Some(drawn) = Sketching::change(&hole, self.manner.from_middle) {
+            self.start_on_hole(HoleWork::Drawing(drawn.into()));
+        } else if hole.base.is_some() {
+            log::warn!("The side that a shape stands on could not be found");
         } else if let Some(index) = self.bodies.index_of(hole.body) {
             let (mesh, contact) = self.bodies.standing_as_made(index);
             let digging = Digging::start(hole, mesh, contact);
@@ -3916,7 +3916,12 @@ fn drawn_in(
     let is_merged = on.is_some();
     let also = (!others.is_empty()).then(|| format!("Cuts {} as well", ui::listed(&others)));
     let changed = drawn.changed();
-    let also = also.or_else(|| changes_with(changed?, names, "shapes"));
+    let changing = drawn.changing();
+    let several = match changing {
+        Some(Changing::Hole) => "holes",
+        Some(Changing::Shape(_)) | None => "shapes",
+    };
+    let also = also.or_else(|| changes_with(changed?, names, several));
     let on = on.or_else(|| Some(hole_in(changed?, names)));
     let values = drawn.numbers().into_iter();
     let values = values.map(|number| draw_strip::Value {
@@ -3926,7 +3931,7 @@ fn drawn_in(
     });
     let wood = |material| Material::WOODS.contains(&material);
     draw_strip::Shown {
-        height: drawn.height().filter(|_| changed.is_some()),
+        changing,
         body: on.unwrap_or_else(|| titled(names, drawn.body())),
         also,
         is_merged,
@@ -3948,7 +3953,11 @@ fn drawn_in(
         clash: None,
         refused: refused.map(str::to_owned),
         // One that is there already can stay as it is.
-        can_keep: can_keep && (changed.is_some() || drawn.command().is_some()),
+        can_keep: can_keep
+            && match changed {
+                Some(_) => drawn.is_possible(),
+                None => drawn.command().is_some(),
+            },
     }
 }
 

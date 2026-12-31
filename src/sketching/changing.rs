@@ -1,15 +1,15 @@
-//! Changing a shape that stands out of a body already, much like drawing it.
+//! Changing a shape that stands out of a body already or an outline that was cut into it, much like
+//! drawing it.
 
 use glam::{DVec2, DVec3};
 
 use super::{Kind, Manner, Sketching, State};
-use crate::digging::{asked_of, side_below};
-use crate::kernel::protocol::{Hole, HoleEdit, KernelCommand, Reshape};
+use crate::digging::{asked_of, side_of};
+use crate::kernel::protocol::{Hole, HoleEdit, KernelCommand, Reshape, Retraced};
 use crate::viewport::axes::Axis;
 use crate::viewport::changes::{End, Size};
-use crate::viewport::drawing::Pull;
+use crate::viewport::drawing::{Figure, Pull};
 use crate::viewport::frame::OwnBox;
-use crate::viewport::picking::Part;
 use crate::viewport::side::Side;
 use crate::viewport::traced::Traced;
 
@@ -17,15 +17,20 @@ use crate::viewport::traced::Traced;
 const NOTHING: f64 = 1e-7;
 /// The cosine of the widest angle between two directions that still count as one.
 const SAME_WAY: f64 = 1.0 - 1e-9;
+/// How far what goes right through comes out at the other side, in millimetres.
+const BEYOND: f64 = 1.0;
 
 /// A shape as it is there, before it is changed.
 pub(super) struct Original {
     hole: Box<Hole>,
     /// The box of what was drawn, whose own Z goes out of the side.
     own: OwnBox,
-    /// The lowest and the highest corner on the side, and how far out it goes.
+    /// The lowest and the highest corner on the side, and how far it goes out or in.
     shape: [DVec2; 2],
-    out: f64,
+    depth: f64,
+    is_through: bool,
+    /// The same as in a [`State`].
+    traced: Option<Traced>,
 }
 
 /// How far up something is, in millimetres.
@@ -37,11 +42,20 @@ pub struct Height {
     pub can_change: bool,
 }
 
+/// What is being changed, if it is there already.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Changing {
+    Hole,
+    /// Something that stands out, this high up.
+    Shape(Height),
+}
+
 impl Sketching {
-    /// Starts to change a shape that stands out, if it is one.
-    pub fn change(hole: Hole, from_middle: bool) -> Option<Self> {
-        let side = side_below(&hole)?;
-        let base = hole.base.as_ref()?;
+    /// Starts to change a shape that stands out, or a hole if that is an outline.
+    pub fn change(hole: &Hole, from_middle: bool) -> Option<Self> {
+        let is_out = hole.base.is_some();
+        let base = hole.base.as_ref().or(hole.opens.as_ref())?;
+        let side = side_of(hole, base)?;
         let whole = (base.mesh.clone(), None);
         let own = OwnBox::of(&hole.mesh, &hole.contact);
         let size = own.reach[1] - own.reach[0];
@@ -73,16 +87,14 @@ impl Sketching {
         };
         let middle = side.lay(middle);
         let shape = [middle - half, middle + half];
-        // Round its foot, about the middle of that.
-        let traced = hole.is_traced().then(|| {
-            let is_foot =
-                |point: &DVec3| own.frame.to_own(*point).z < own.reach[0].z + size.z / 2.0;
-            let edges = hole.mesh.pieces_of(Part::Whole);
-            let edges = edges.filter(|ends| ends.iter().all(is_foot));
-            Traced::round(edges.map(|ends| ends.map(|end| side.lay(end) - middle)))
-        });
-        let traced = traced.flatten();
-        let out = size.z;
+        let traced = match &hole.figure {
+            // With its corners in the order that they were drawn in, by which its sides are numbered.
+            Some(Figure::Outline(outline)) => Some(laid(outline, &own, &side)),
+            _ => None,
+        };
+        let origins = traced.iter().flat_map(|traced| 0..traced.count());
+        let origins = origins.map(Some).collect();
+        let depth = size.z;
         let mut manner = Manner {
             kind,
             from_middle,
@@ -97,9 +109,10 @@ impl Sketching {
         let mut drawn = Self::start(ids, side, whole, near, manner);
         drawn.state = State {
             shape: Some(shape),
-            traced,
-            pull: out,
-            is_out: true,
+            traced: traced.clone(),
+            origins,
+            pull: if is_out { depth } else { -depth },
+            is_out,
             ..drawn.state
         };
         // It lies the way that it was drawn, wherever that is by now.
@@ -109,11 +122,16 @@ impl Sketching {
             drawn.foot = DVec2::new(foot.dot(u), foot.dot(v));
         }
         drawn.measure_from_nearest();
+        drawn.look_behind();
+        // Whatever goes right through stays that where it is thicker.
+        drawn.set_depth(depth);
         drawn.original = Some(Original {
-            hole: hole.into(),
+            hole: hole.clone().into(),
             own,
             shape,
-            out,
+            depth,
+            is_through: drawn.state.is_through,
+            traced,
         });
         Some(drawn)
     }
@@ -123,8 +141,23 @@ impl Sketching {
         self.original.as_ref().map(|original| &*original.hole)
     }
 
+    /// The same in a few words, for saying so.
+    pub fn changing(&self) -> Option<Changing> {
+        self.changed()?;
+        if self.is_out() {
+            self.height().map(Changing::Shape)
+        } else {
+            Some(Changing::Hole)
+        }
+    }
+
+    /// Whether what there is to change can be like this.
+    pub fn is_possible(&self) -> bool {
+        self.drawing().is_some()
+    }
+
     /// How high up the shape is.
-    pub fn height(&self) -> Option<Height> {
+    fn height(&self) -> Option<Height> {
         let [min, max] = self.state.shape?;
         let [u, v, _] = self.drawn_ways();
         // From its middle down to the lowest point of the outline, at the same distance from the side.
@@ -157,8 +190,9 @@ impl Sketching {
     /// What to ask of the kernel to have the shape like this, unless it already is.
     pub(super) fn asked_of(&self, original: &Original) -> Option<KernelCommand> {
         let [min, max] = self.state.shape?;
-        let Pull::By(out) = self.drawing()?.pull else {
-            return None;
+        let depth = match self.drawing()?.pull {
+            Pull::By(by) => Some(by.abs()),
+            Pull::Through => None,
         };
         let Original { hole, own, .. } = original;
         let before = original.shape[1] - original.shape[0];
@@ -166,23 +200,33 @@ impl Sketching {
         let mut sizes = Vec::new();
         // How far the middle goes only because sides of it do.
         let mut grown = DVec3::ZERO;
-        let mut set = |axis, length: f64, by: f64| {
-            if by.abs() > NOTHING {
-                sizes.push((Size::Along(axis, End::Max), length));
-                grown += own.frame.direction(axis) * by / 2.0;
+        // The end that is on the side stays there.
+        let far = if self.is_out() { End::Max } else { End::Min };
+        match depth {
+            Some(depth) if (depth - original.depth).abs() > NOTHING => {
+                sizes.push((Size::Along(Axis::Z, far), depth));
             }
-        };
-        set(Axis::Z, out, out - original.out);
+            None if !original.is_through => {
+                sizes.push((Size::Along(Axis::Z, far), self.farthest() + BEYOND));
+            }
+            _ => {}
+        }
         let is_wider = (after - before).x.abs() > NOTHING;
         let mut polygon = None;
+        let mut traced = None;
         match self.manner.kind {
             Kind::Rectangle | Kind::Slot => {
                 for (axis, way) in across(own, &self.side) {
-                    set(axis, after[way], after[way] - before[way]);
+                    let by = after[way] - before[way];
+                    if by.abs() > NOTHING {
+                        sizes.push((Size::Along(axis, End::Max), after[way]));
+                        grown += own.frame.direction(axis) * by / 2.0;
+                    }
                 }
             }
             Kind::Circle if is_wider => sizes.push((Size::Diameter(Axis::Z), after.x)),
-            Kind::Circle | Kind::Outline => {}
+            Kind::Circle => {}
+            Kind::Outline => traced = self.retraced(original),
             Kind::Polygon => {
                 let now = hole.polygon().and_then(|old| {
                     let across = if is_wider { after.x } else { old.across };
@@ -193,10 +237,10 @@ impl Sketching {
             }
         }
         let was = original.shape[0].midpoint(original.shape[1]);
-        let was = self.side.place(was, original.out / 2.0);
-        let by = self.side.place(min.midpoint(max), out / 2.0) - was - grown;
+        let [was, now] = [was, min.midpoint(max)].map(|at| self.side.place(at, 0.0));
+        let by = now - was - grown;
         let is_moved = by.abs().max_element() > NOTHING;
-        if !is_moved && sizes.is_empty() && polygon.is_none() {
+        if !is_moved && sizes.is_empty() && polygon.is_none() && traced.is_none() {
             return None;
         }
         let by = if is_moved { by } else { DVec3::ZERO };
@@ -205,10 +249,58 @@ impl Sketching {
             by: hole.turn.transpose() * by,
             sizes,
             polygon,
+            traced,
             ..Reshape::default()
         };
         Some(asked_of(hole, HoleEdit::Reshape(reshape)))
     }
+
+    /// How far in from the side there is anything of the body.
+    fn farthest(&self) -> f64 {
+        let points = self.whole.vertices.iter();
+        let points = points.map(|vertex| vertex.position.as_dvec3());
+        let level = self.side.place(DVec2::ZERO, 0.0);
+        let depths = points.map(|at| (level - at).dot(self.side.out()));
+        depths.fold(0.0, f64::max)
+    }
+
+    /// The corners of an outline by the ways that it was drawn, unless they all are where they were.
+    fn retraced(&self, original: &Original) -> Option<Retraced> {
+        let (now, was) = (self.state.traced.as_ref()?, original.traced.as_ref()?);
+        let is_near = |(one, other): (&DVec2, &DVec2)| one.distance(*other) <= NOTHING;
+        let are_same =
+            now.count() == was.count() && now.corners.iter().zip(&was.corners).all(is_near);
+        let origins = &self.state.origins;
+        let turns = now.turns().map(|corner| origins[corner]);
+        let has_other_sides = !turns.eq(was.turns().map(Some));
+        if are_same && !has_other_sides {
+            return None;
+        }
+        let ways = [Axis::X, Axis::Y].map(|axis| original.own.frame.direction(axis));
+        let [u, v, _] = self.side.ways();
+        let corners = now.corners.iter().map(|at| {
+            let at = u * at.x + v * at.y;
+            DVec2::from(ways.map(|way| way.dot(at)))
+        });
+        Some(Retraced {
+            outline: Traced::new(corners.collect::<Vec<_>>()),
+            has_other_sides,
+        })
+    }
+}
+
+/// An outline as it lies on a side, about the middle of the box around it.
+fn laid(outline: &Traced, own: &OwnBox, side: &Side) -> Traced {
+    let [low, high] = outline.bounds();
+    let middle = low.midpoint(high);
+    let [x, y] = [Axis::X, Axis::Y].map(|axis| own.frame.direction(axis));
+    let [u, v, _] = side.ways();
+    let corners = outline.corners.iter().map(|at| {
+        let at = *at - middle;
+        let at = x * at.x + y * at.y;
+        DVec2::new(at.dot(u), at.dot(v))
+    });
+    Traced::new(corners.collect::<Vec<_>>())
 }
 
 /// Which axis of what was drawn goes along each way of its side, with the number of that way.
@@ -231,9 +323,11 @@ mod tests {
     use crate::digging::Number;
     use crate::digging::row::Drilling;
     use crate::kernel::modeler::Modeler;
-    use crate::kernel::protocol::{BodyId, CutOut, CutSite, HoleSpot, KernelResult};
+    use crate::kernel::protocol::{BodyId, CutOut, CutSite, HoleRow, HoleSpot, KernelResult};
     use crate::repeating::Fit;
     use crate::shape_maker::SIZE_LIMITS;
+    use crate::sketching::Behind;
+    use crate::sketching::outlining::{Pick, Tracing};
     use crate::snap::Snap;
     use crate::units::LengthUnit;
     use crate::viewport::drawing::{Drawing, Figure};
@@ -248,6 +342,15 @@ mod tests {
 
     /// A rail 100 above the floor with a shape on its end that is 20 out, 25 from one edge and 9 up.
     fn rail(figure: Figure, later: impl IntoIterator<Item = KernelCommand>) -> Modeler {
+        rail_with(figure, Pull::By(20.0), later)
+    }
+
+    /// The same with that going as far as this, which can be into it.
+    fn rail_with(
+        figure: Figure,
+        pull: Pull,
+        later: impl IntoIterator<Item = KernelCommand>,
+    ) -> Modeler {
         let mut modeler = Modeler::default();
         let board = KernelCommand::CreateBox {
             body: RAIL,
@@ -259,7 +362,7 @@ mod tests {
             ways: [DVec3::Y, DVec3::Z, DVec3::X],
             middle: DVec3::new(120.0, 25.0, 109.0),
             figure,
-            pull: Pull::By(20.0),
+            pull,
         };
         let shape = KernelCommand::CutWith(CutOut {
             cutter: BodyId(7),
@@ -298,16 +401,33 @@ mod tests {
     }
 
     fn found(modeler: &mut Modeler) -> Hole {
-        let own = modeler.holes_of(RAIL)[0].removed.cutter().own_box();
-        let look = own.frame.direction(Axis::Z);
-        let at = own.middle() + look * (own.reach[1] - own.reach[0]).z / 2.0;
+        find(modeler, 0).expect("one")
+    }
+
+    /// Looks for the hole or the shape with this number, or says why that cannot be changed.
+    fn find(modeler: &mut Modeler, number: usize) -> Result<Hole, String> {
+        let made = &modeler.holes_of(RAIL)[number];
+        let own = made.removed.cutter().own_box();
+        let [min, max] = own.reach;
+        let middle = min.midpoint(max);
+        let (at, look) = match &made.figure {
+            // One of its sides, close to the side that it goes into.
+            Some(Figure::Outline(outline)) if !made.is_raised => {
+                let [from, to] = outline.side(0);
+                let at = middle.truncate() + from.midpoint(to);
+                let look = outline.look(0) * outline.area().signum();
+                (at.extend(max.z - 1.0), look.extend(0.0))
+            }
+            _ => (middle.with_z(max.z), DVec3::Z),
+        };
         let spot = HoleSpot {
             body: RAIL,
-            at,
-            look,
+            at: own.frame.to_world(at),
+            look: own.frame.to_world(look) - own.frame.to_world(DVec3::ZERO),
         };
         match modeler.execute(KernelCommand::FindHole(spot)) {
-            KernelResult::HoleFound(_, found) => *found.expect("known").expect("one"),
+            KernelResult::HoleFound(_, Ok(found)) => Ok(*found.expect("one")),
+            KernelResult::HoleFound(_, Err(why)) => Err(why.reason),
             other => panic!("{other:?}"),
         }
     }
@@ -323,7 +443,7 @@ mod tests {
     }
 
     fn started(modeler: &mut Modeler) -> Sketching {
-        let mut drawn = Sketching::change(found(modeler), false).expect("it stands out");
+        let mut drawn = Sketching::change(&found(modeler), false).expect("a side");
         drawn.look(3.0, false);
         assert_eq!(drawn.command(), None, "nothing has changed yet");
         drawn
@@ -505,7 +625,7 @@ mod tests {
             let mut modeler = rail(hook(), later.clone());
             let mut drawn = started(&mut modeler);
             assert_eq!(drawn.manner().kind, Kind::Outline);
-            assert_eq!(drawn.told(), None, "its corners stay as they are");
+            assert_eq!(drawn.told().expect("an outline").count, 6);
             let numbers = drawn.numbers();
             assert_eq!(numbers.len(), 2, "{numbers:?}");
             let at = |drawn: &Sketching| drawn.length(numbers[0]);
@@ -529,6 +649,277 @@ mod tests {
             assert!(shown.iter().all(|at| has(&corners, *at)), "{later:?}");
             assert!(corners.iter().all(|at| has(&shown, *at)), "{later:?}");
         }
+    }
+
+    fn all_volume(modeler: &Modeler) -> f64 {
+        modeler.body(RAIL).expect("there").shape.solid.volume()
+    }
+
+    /// Goes about this far straight from one place on the side to another.
+    fn drag(drawn: &mut Sketching, from: DVec2, to: DVec2) {
+        let level = drawn.out().max(0.0);
+        let out = drawn.side.out();
+        let ray = |at| Ray {
+            origin: drawn.side.place(at, level) + out * 50.0,
+            direction: -out,
+        };
+        let (from, to) = (ray(from), ray(to));
+        let free = Snap {
+            is_on: false,
+            ..Snap::default()
+        };
+        drawn.grab(from, false, free, MM);
+        drawn.drag(to, free, MM);
+    }
+
+    #[test]
+    fn corners_and_sides_of_what_is_there_change_just_as_shown() {
+        let turn = |axis, degrees| KernelCommand::RotateBody {
+            body: RAIL,
+            rotation: Rotation::new(axis, degrees, None).expect("a turn"),
+        };
+        let flip = |axis| KernelCommand::MirrorBody {
+            body: RAIL,
+            copy: None,
+            mirror: Mirror { axis, by: 0.0 },
+        };
+        let laters = [
+            vec![],
+            vec![flip(Axis::Y)],
+            vec![flip(Axis::Z), turn(Axis::X, 30.0)],
+            vec![turn(Axis::Z, 45.0), flip(Axis::X), turn(Axis::Y, 20.0)],
+        ];
+        let whole = SIZE.element_product();
+        for pull in [Pull::By(20.0), Pull::By(-20.0), Pull::Through] {
+            for later in &laters {
+                let what = format!("{pull:?} {later:?}");
+                let mut modeler = rail_with(hook(), pull, later.clone());
+                let mut drawn = started(&mut modeler);
+                let depth = drawn.depth();
+                let expected = if pull == Pull::Through { SIZE.x } else { 20.0 };
+                assert!((depth - expected).abs() < 1e-3, "{what}: {depth}");
+                assert_eq!(drawn.is_out(), pull == Pull::By(20.0));
+
+                // A corner, then the length of the side before it, and then one more on that.
+                let traced = drawn.traced().expect("one");
+                let middle = traced.bounds()[0].midpoint(traced.bounds()[1]);
+                let lowest = (0..6).max_by(|a, b| {
+                    let off = |corner| traced.corner(corner).distance(middle);
+                    off(*a).total_cmp(&off(*b))
+                });
+                let corner = lowest.expect("some");
+                let from = traced.corner(corner);
+                let to = from + (from - middle) * 0.1;
+                drag(&mut drawn, from, to);
+                drawn.let_go(false);
+                assert_eq!(
+                    drawn.told().expect("one").picked,
+                    Some(Pick::Corner(corner))
+                );
+                let now = drawn.traced().expect("one");
+                for (number, at) in now.corners.iter().enumerate() {
+                    let was = if number == corner {
+                        to
+                    } else {
+                        traced.corner(number)
+                    };
+                    assert!(at.abs_diff_eq(was, 1e-6), "{what}: {number} {at} {was}");
+                }
+                let [from, to] = now.side(corner);
+                drag(&mut drawn, from.midpoint(to), from.midpoint(to));
+                assert!(drawn.click());
+                drawn.let_go(false);
+                assert_eq!(drawn.numbers()[0], Number::Side);
+                let longer = drawn.length(Number::Side) + 0.5;
+                drawn.set(Number::Side, longer);
+                assert!((drawn.length(Number::Side) - longer).abs() < 1e-6);
+                drawn.trace(Tracing::AddCorner);
+                let added = drawn.traced().expect("one");
+                let at = added.corner(corner + 1);
+                drag(&mut drawn, at, at.lerp(middle, -0.05));
+                drawn.let_go(false);
+
+                let shown = drawn.traced().expect("one");
+                let ends = [0.0, drawn.out()];
+                let shown_at = |out| shown.corners.iter().map(move |at| (*at, out));
+                let shown_at: Vec<_> = ends.into_iter().flat_map(shown_at).collect();
+                let shown_at = shown_at.iter().map(|(at, out)| drawn.side.place(*at, *out));
+                let shown_at: Vec<_> = shown_at.collect();
+                carry_out(&mut modeler, drawn.command().expect("changed"));
+                let volume = whole + shown.area().abs() * drawn.out();
+                let is = all_volume(&modeler);
+                assert!((is - volume).abs() < 0.1, "{what}: {is} {volume}");
+                let edges = &modeler.body(RAIL).expect("there").mesh.edges;
+                let hollows = &modeler.body(RAIL).expect("there").mesh.hollows;
+                let ends: Vec<_> = edges
+                    .iter()
+                    .chain(hollows)
+                    .flat_map(|edge| edge.ends)
+                    .collect();
+                for at in shown_at {
+                    let is_there = ends.iter().any(|end| end.abs_diff_eq(at, 1e-3));
+                    assert!(is_there, "{what}: {at}");
+                }
+                let again = started(&mut modeler);
+                assert_eq!(again.told().expect("one").count, 7);
+                assert!((again.depth() - depth).abs() < 1e-3, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn it_is_where_it_shows_in_a_board_of_another_size_and_in_a_row() {
+        let resized = |called, end, length| KernelCommand::ResizeBody {
+            body: RAIL,
+            size: Size::Along(called, end),
+            called,
+            length,
+            keeps_raised: true,
+        };
+        let bigger = KernelCommand::ScaleBody {
+            body: RAIL,
+            factor: 2.0,
+        };
+        let laters = [
+            resized(Axis::X, End::Min, 150.0),
+            resized(Axis::Y, End::Max, 95.0),
+            resized(Axis::Z, End::Min, 25.0),
+        ];
+        for pull in [Pull::By(20.0), Pull::By(-20.0), Pull::Through] {
+            for later in &laters {
+                let what = format!("{pull:?} {later:?}");
+                let mut modeler = rail_with(hook(), pull, [later.clone()]);
+                let row = HoleEdit::Repeat(HoleRow {
+                    more: 1,
+                    by: DVec3::Y * 30.0,
+                    only: None,
+                });
+                let hole = match find(&mut modeler, 0) {
+                    Ok(hole) => hole,
+                    Err(reason) => {
+                        // What went right through a board does not go along with its thickness.
+                        assert_eq!(reason, "Scaled since");
+                        let KernelCommand::ResizeBody { called, .. } = later else {
+                            unreachable!()
+                        };
+                        assert!(pull == Pull::Through && *called == Axis::X, "{what}");
+                        continue;
+                    }
+                };
+                carry_out(&mut modeler, asked_of(&hole, row));
+                for number in 0..2 {
+                    let hole = find(&mut modeler, number).expect("one");
+                    let mut drawn = Sketching::change(&hole, false).expect("a side");
+                    drawn.look(3.0, false);
+                    assert_eq!(drawn.command(), None, "{what}");
+                    let traced = drawn.traced().expect("one");
+                    let [low, high] = traced.bounds();
+                    let shape = drawn.state.shape.expect("one");
+                    assert!(low.abs_diff_eq(shape[0], 1e-6) && high.abs_diff_eq(shape[1], 1e-6));
+                    // One corner of both of them, a little further out each time.
+                    let from = traced.corner(0);
+                    let to = from + (from - low.midpoint(high)) * 0.1;
+                    drag(&mut drawn, from, to);
+                    drawn.let_go(false);
+                    let before = all_volume(&modeler);
+                    let more = drawn.traced().expect("one").area().abs() - traced.area().abs();
+                    let depth = drawn.depth() * drawn.out().signum();
+                    carry_out(&mut modeler, drawn.command().expect("changed"));
+                    let is = all_volume(&modeler);
+                    let expected = before + 2.0 * more * depth;
+                    assert!(
+                        (is - expected).abs() < 0.1,
+                        "{what} {number}: {is} {expected}"
+                    );
+                }
+            }
+            let mut modeler = rail_with(hook(), pull, [bigger.clone()]);
+            assert_eq!(find(&mut modeler, 0).err().as_deref(), Some("Scaled since"));
+        }
+    }
+
+    #[test]
+    fn what_would_cross_itself_cannot_be_kept_and_goes_back() {
+        for pull in [Pull::By(20.0), Pull::By(-20.0), Pull::Through] {
+            let mut modeler = rail_with(hook(), pull, []);
+            let mut drawn = started(&mut modeler);
+            assert!(drawn.is_possible());
+            let before = drawn.traced().expect("one");
+            // Over the side opposite.
+            let to = before.corner(4) + DVec2::NEG_Y * 9.0;
+            drag(&mut drawn, before.corner(4), to);
+            assert!(drawn.told().expect("one").fault.is_some());
+            assert!(!drawn.is_possible() && drawn.command().is_none());
+            drawn.let_go(false);
+            assert!(drawn.is_possible() && drawn.command().is_none());
+            assert_eq!(drawn.traced(), Some(before));
+        }
+    }
+
+    #[test]
+    fn a_hole_can_be_deeper_or_go_right_through_but_never_come_out() {
+        let whole = SIZE.element_product();
+        let mut modeler = rail_with(hook(), Pull::By(-20.0), []);
+        let Figure::Outline(outline) = hook() else {
+            unreachable!()
+        };
+        let area = outline.area();
+        for depth in [35.0, SIZE.x, 8.0] {
+            let mut drawn = started(&mut modeler);
+            assert!(drawn.can_go_through());
+            drawn.set_depth(depth);
+            carry_out(&mut modeler, drawn.command().expect("changed"));
+            let left = all_volume(&modeler);
+            assert!((left - whole + area * depth).abs() < 0.1, "{depth}");
+            let again = started(&mut modeler);
+            assert!((again.depth() - depth).abs() < 1e-3);
+            let is_through = depth == SIZE.x;
+            assert_eq!(again.behind() == Behind::Through, is_through);
+            let [min, max] = shape_of(&modeler);
+            assert_eq!(
+                (max - min).x > SIZE.x + 0.5,
+                is_through,
+                "with no skin left"
+            );
+        }
+        let mut drawn = started(&mut modeler);
+        let free = Snap::default();
+        drawn.pull_to(15.0, free, MM);
+        assert!(!drawn.is_out() && (drawn.depth() - SIZE_LIMITS.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sides_only_count_differently_if_a_corner_is_new_or_gone() {
+        let mut modeler = rail_with(hook(), Pull::Through, []);
+        let has_others = |changes: &[(Pick, Tracing)], modeler: &mut Modeler| {
+            let mut drawn = started(modeler);
+            for (pick, change) in changes {
+                drawn.pick(Some(*pick));
+                drawn.trace(*change);
+                assert!(!drawn.told().expect("one").is_refused);
+                if *change == Tracing::AddCorner {
+                    let Some(Pick::Corner(corner)) = drawn.told().expect("one").picked else {
+                        panic!("the new one is chosen")
+                    };
+                    assert_eq!(corner, 2);
+                    let across = Number::Distance(Axis::Y);
+                    drawn.set(across, drawn.length(across) + 0.1);
+                }
+            }
+            drawn
+                .retraced(drawn.original.as_ref().expect("one"))
+                .map(|now| now.has_other_sides)
+        };
+        let add = (Pick::Side(1), Tracing::AddCorner);
+        assert_eq!(has_others(&[], &mut modeler), None);
+        assert_eq!(has_others(&[add], &mut modeler), Some(true));
+        let before = (Pick::Corner(1), Tracing::RemoveCorner);
+        assert_eq!(has_others(&[add, before], &mut modeler), Some(true));
+        let back = (Pick::Corner(2), Tracing::RemoveCorner);
+        assert_eq!(has_others(&[add, back], &mut modeler), None);
+        let other = (Pick::Corner(5), Tracing::RemoveCorner);
+        assert_eq!(has_others(&[add, other], &mut modeler), Some(true));
+        assert_eq!(has_others(&[other], &mut modeler), Some(true));
     }
 
     #[test]

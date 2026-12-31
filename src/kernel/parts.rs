@@ -1,7 +1,7 @@
 //! What each merged body was put together from, and how big those parts are. For one that was cut, that
 //! is what there was before.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use glam::{DMat3, DVec3};
@@ -18,6 +18,7 @@ use crate::viewport::changes::{End, Size};
 use crate::viewport::drawing::Figure;
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::frame::OwnBox;
+use crate::viewport::mesh::Mesh;
 use crate::viewport::picking::Part;
 use crate::viewport::sizes::{Sizes, round_about};
 use crate::viewport::stock::Stock;
@@ -30,6 +31,38 @@ pub struct Edit<'a> {
     pub step: StepId,
     pub command: &'a KernelCommand,
     pub from: &'a [Option<Rc<Body>>],
+    pub made: &'a [(BodyId, Option<Rc<Body>>)],
+}
+
+/// Which side of which hole or shape each new face of a body came of, by their numbers. There is none for
+/// a face that was only cut in two.
+type Origins = BTreeMap<u32, Option<(usize, u32)>>;
+
+/// Finds those for all faces from the `first` on, given what cut and all of the places where it did.
+fn origins_of(made: &Mesh, first: u32, (cutter, places): (&Mesh, &[DVec3])) -> Origins {
+    let mut origins = Origins::new();
+    for (face, corners) in made.faced_triangles().filter(|(face, _)| *face >= first) {
+        origins.entry(face).or_insert_with(|| {
+            let at = corners.iter().sum::<DVec3>() / 3.0;
+            places.iter().enumerate().find_map(|(nth, place)| {
+                let mut sides = cutter.faced_triangles();
+                let is_there = |corners: &[DVec3; 3]| is_on(*corners, at - *place);
+                let (side, _) = sides.find(|(_, corners)| is_there(corners))?;
+                Some((nth, side))
+            })
+        });
+    }
+    origins
+}
+
+/// Whether a point is on a triangle.
+fn is_on([a, b, c]: [DVec3; 3], at: DVec3) -> bool {
+    let look = (b - a).cross(c - a).normalize_or_zero();
+    let off = [(a, b), (b, c), (c, a)].map(|(from, to)| {
+        let inwards = look.cross(to - from).normalize_or_zero();
+        (at - from).dot(inwards)
+    });
+    look != DVec3::ZERO && (at - a).dot(look).abs() < CLOSE && off.iter().all(|off| *off > -CLOSE)
 }
 
 /// Where something has gone to since, without changing its size.
@@ -436,6 +469,8 @@ pub struct Assemblies {
     points: HashMap<StepId, DVec3>,
     /// How long each change of length left what is between the shapes that stand out.
     lengths: HashMap<StepId, f64>,
+    /// What each new face came of when an outline was cut out or drawn out, by the body that it is of.
+    faces: HashMap<StepId, Vec<(BodyId, Origins)>>,
     pub names: Names,
 }
 
@@ -457,6 +492,7 @@ impl Assemblies {
             step,
             command,
             from,
+            made,
         } = *edit;
         if let Some((body, Some(before))) = command.body().zip(from.first()) {
             self.note(step, command, (body, before));
@@ -502,8 +538,17 @@ impl Assemblies {
                 let Ok(cutter) = cutting::cutter_of(cut, was) else {
                     return;
                 };
-                let places = cut.places().into_iter();
-                let removed = places.map(|by| Removed {
+                let places = cut.places();
+                if matches!(cut.figure(), Some(Figure::Outline(_))) {
+                    let faces = made.iter().filter_map(|(body, made)| {
+                        let first = was(*body)?.shape.names.next_face();
+                        let origins =
+                            origins_of(&made.as_ref()?.mesh, first, (&cutter.mesh, &places));
+                        Some((*body, origins))
+                    });
+                    self.faces.insert(step, faces.collect());
+                }
+                let removed = places.into_iter().map(|by| Removed {
                     cutter: Rc::clone(&cutter),
                     clearance: cut.clearance.unwrap_or_default(),
                     motion: Motion::shift(by),
@@ -651,6 +696,30 @@ impl Assemblies {
         boards.collect()
     }
 
+    /// The boards that something was cut out of as if none of it had been, given which of them those are.
+    /// Nothing is known of a body that was given another size since.
+    pub fn uncut(
+        &self,
+        body: BodyId,
+        cut: &Removed,
+        is_wanted: impl Fn(BoardRef) -> bool,
+    ) -> Option<Vec<Shape>> {
+        let assembly = self.all.get(&body).filter(|own| !own.is_resized)?;
+        let is_only = assembly.boards.len() == 1;
+        let boards = assembly.boards();
+        let boards = boards.filter(|(at, _)| is_only || is_wanted(*at));
+        let left = boards.map(|(_, piece)| {
+            let mut piece = piece.clone();
+            piece.since.retain(|since| {
+                let is_it = |less: &Removed| Rc::ptr_eq(&less.cutter, &cut.cutter);
+                !matches!(since, Since::Less(less) if is_it(less))
+            });
+            piece.left().ok()
+        });
+        let left: Option<Vec<_>> = left.collect();
+        Some(left?.into_iter().flatten().collect())
+    }
+
     /// The piece that a body was cut from, if that is known and only one.
     pub fn stock(&self, body: BodyId) -> Option<Stock> {
         let assembly = self.all.get(&body).filter(|own| !own.is_resized)?;
@@ -678,6 +747,27 @@ impl Assemblies {
     /// How long a change of length left a body, without what stands out of it.
     pub fn length(&self, step: StepId) -> Option<f64> {
         self.lengths.get(&step).copied()
+    }
+
+    /// Whether the faces that came of an outline each have the number of the same side of it as here.
+    pub fn has_same_faces(&self, cut: StepId, other: &Self) -> bool {
+        self.faces.get(&cut) == other.faces.get(&cut)
+    }
+
+    /// The same for only one number of a body.
+    pub fn has_same_face(&self, cut: StepId, other: &Self, (body, face): (BodyId, u32)) -> bool {
+        fn of(all: &Assemblies, cut: StepId, body: BodyId) -> Option<&Origins> {
+            let mut faces = all.faces.get(&cut)?.iter();
+            faces.find(|(own, _)| *own == body).map(|(_, own)| own)
+        }
+        let (Some(here), Some(there)) = (of(self, cut, body), of(other, cut, body)) else {
+            return false;
+        };
+        // Whatever came later has other numbers unless there are just as many before.
+        match here.get(&face) {
+            Some(own) => there.get(&face) == Some(own),
+            None => here.len() == there.len(),
+        }
     }
 
     /// What was cut out of a body or stands out of it, latest last.

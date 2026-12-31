@@ -141,6 +141,9 @@ fn join(host: &Body, raised: &[Shape]) -> Outcome<Shape> {
 pub mod changed;
 
 #[cfg(test)]
+mod corners;
+
+#[cfg(test)]
 pub mod tests {
     use std::f64::consts::PI;
 

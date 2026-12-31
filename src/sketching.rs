@@ -201,6 +201,8 @@ struct State {
     shape: Option<[DVec2; 2]>,
     /// The outline that is just as large, about the middle of that, if it is one.
     traced: Option<Traced>,
+    /// Which corner each of those was before anything was changed, unless it was not there.
+    origins: Vec<Option<usize>>,
     /// How far it goes out from the side, which is less than nothing into the body.
     pull: f64,
     /// Whether it is to stand out, as `pull` does not say that while there is none.
@@ -275,6 +277,7 @@ impl Sketching {
             state: State {
                 shape: None,
                 traced: None,
+                origins: Vec::new(),
                 pull: 0.0,
                 is_out: false,
                 is_through: false,
@@ -1071,19 +1074,17 @@ impl Sketching {
     /// Has it go this far out, or in if that is less than nothing.
     fn pull_to(&mut self, out: f64, snap: Snap, unit: LengthUnit) {
         let by = snap.round(out, unit);
-        if self.original.is_some() {
-            // It would no longer be the same thing if it went in.
-            self.set_depth(by.clamp(SIZE_LIMITS.0, SIZE_LIMITS.1));
-            return;
-        }
-        if by != 0.0 && (by > 0.0) != self.is_out() {
+        // What is there already would no longer be the same thing if it went the other way.
+        let can_turn = self.original.is_none();
+        if can_turn && by != 0.0 && (by > 0.0) != self.is_out() {
             self.turn(by > 0.0);
         }
-        let farthest = self.depth_limits().1;
+        let (least, farthest) = self.depth_limits();
+        let least = if can_turn { 0.0 } else { least };
         let depth = if self.is_out() { out } else { -out };
         let through = self.pulled(depth, &[farthest], snap);
         let depth = through.unwrap_or(if self.is_out() { by } else { -by });
-        self.set_depth(depth.clamp(0.0, farthest));
+        self.set_depth(depth.clamp(least, farthest.max(least)));
     }
 
     /// A shape from one of its corners, or its middle, to where the pointer is. There is none of it if

@@ -66,6 +66,13 @@ impl Shape {
         nearest_level(&self.sides(), raised.end(-out)?, out)
     }
 
+    /// The side that something was cut into from, level with where that begins, and how far it is beside
+    /// that.
+    pub fn side_level_with(&self, cutter: &Self) -> Option<(u32, f64)> {
+        let out = cutter.frame.direction(Axis::Z);
+        nearest_level(&self.sides(), cutter.end(out)?, out)
+    }
+
     /// The middle of the first side that looks this way.
     fn end(&self, way: DVec3) -> Option<DVec3> {
         let mut faces = self.solid.iter_face();

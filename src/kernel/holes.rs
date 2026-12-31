@@ -3,7 +3,7 @@
 use glam::DVec3;
 
 use super::parts::{Assemblies, BoardOf, HoleMade};
-use super::protocol::{Base, BodyId, CutSite, Hole, HoleSpot, Unchangeable};
+use super::protocol::{Base, BoardRef, BodyId, CutSite, Hole, HoleSpot, Unchangeable};
 use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body};
 use super::tessellator::{DETAIL, mesh_of};
@@ -119,6 +119,7 @@ fn about(body: BodyId, hole: &HoleMade, near: DVec3, assemblies: &Assemblies) ->
         around: around.collect::<Result<_, _>>().map_err(explain)?,
         board: board.map(|board| board.named),
         base: None,
+        opens: None,
     })
 }
 
@@ -149,11 +150,60 @@ fn base_of(whole: &Body, raised: &HoleMade, all: &[HoleMade]) -> Outcome<Base> {
     })
 }
 
+/// The hole itself among those of its body.
+pub fn made_as<'a>(hole: &Hole, assemblies: &'a Assemblies) -> Option<&'a HoleMade> {
+    let made = assemblies.holes(hole.body).iter();
+    let mut made = made.filter(|made| made.cut == hole.cut && !made.is_copy);
+    made.find(|made| made.place == hole.place)
+}
+
+/// The board that a hole was in, or all of its body, as if it had never been cut, if that is known.
+pub fn uncut(hole: &Hole, made: &HoleMade, assemblies: &Assemblies) -> Option<Vec<Shape>> {
+    let is_wanted = |at| hole.sites.iter().any(|site| is_at(site, at));
+    assemblies.uncut(hole.body, &made.removed, is_wanted)
+}
+
+/// The same found in a body that never had it.
+pub fn boards_of(hole: &Hole, body: &Body, without: &Assemblies) -> Option<Vec<Shape>> {
+    let boards = without.boards(hole.body).ok()?.into_iter();
+    let boards = boards.filter(|board| hole.sites.iter().any(|site| is_of(site, board)));
+    let shapes: Vec<_> = boards.flat_map(|board| board.shapes).collect();
+    Some(if shapes.is_empty() {
+        vec![body.shape.same()]
+    } else {
+        shapes
+    })
+}
+
+/// The one of those shapes that a hole was in, with the side that it opened at. There may be none level
+/// with that any more.
+pub fn opening(made: &HoleMade, shapes: Vec<Shape>) -> Option<Base> {
+    let cutter = made.removed.cutter();
+    // Edges that were rounded leave less of a side to measure from.
+    let shapes = shapes.into_iter().map(|mut shape| {
+        let blends = shape.blended.take();
+        blends.map_or(shape, |blends| *blends.sharp)
+    });
+    let sides = shapes.filter_map(|shape| Some((shape.side_level_with(&cutter)?, shape)));
+    let nearest = sides.min_by(|((_, one), _), ((_, other), _)| one.total_cmp(other));
+    let ((side, _), shape) = nearest?;
+    let left = Body::new(shape).ok()?;
+    Some(Base {
+        mesh: left.mesh.clone(),
+        contact: left.contact.clone(),
+        side,
+    })
+}
+
 /// Whether this is about the board, or about the body that this was before it was merged.
 fn is_of(site: &CutSite, board: &BoardOf) -> bool {
+    is_at(site, board.at)
+}
+
+fn is_at(site: &CutSite, at: BoardRef) -> bool {
     match site.board {
-        Some(at) => at == board.at,
-        None => site.body == board.at.id.body,
+        Some(own) => own == at,
+        None => site.body == at.id.body,
     }
 }
 
@@ -401,6 +451,7 @@ mod tests {
                 board: None,
                 beside: Vec::new(),
                 base: None,
+                opens: None,
             },
             edit,
         );
