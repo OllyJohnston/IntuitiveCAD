@@ -87,11 +87,6 @@ impl BlendRef {
     pub fn count(&self) -> usize {
         self.edges.len()
     }
-
-    /// Whether these are edges that were done like that.
-    pub fn is_of(&self, blending: &Blending) -> bool {
-        self.edges == blending.edges
-    }
 }
 
 /// Edges that were rounded or bevelled together, and what came of them.
@@ -287,7 +282,8 @@ pub struct Spot {
 }
 
 impl<'a> SharpEdge<'a> {
-    fn faces(&self) -> [u32; 2] {
+    /// The numbers of the faces beside it, the lower one first.
+    pub fn faces(&self) -> [u32; 2] {
         let other = match self.beside {
             Beside::Flat(border) => border.face,
             Beside::Round(round) => round.face,

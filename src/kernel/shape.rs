@@ -1,6 +1,7 @@
 //! One exact solid, and the operations that make a new one out of it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::{Range, RangeInclusive};
 use std::{mem, slice};
 
@@ -79,7 +80,7 @@ impl Shape {
         let foot = min.midpoint(max).with_z(min.z);
         let height = DVec3::Z * size.z;
         if slot.is_circle() {
-            return Self::cylinder(foot, height, slot.radius(), color);
+            return Ok(Self::cylinder(foot, height, slot.radius(), color)?.all_round());
         }
         check_point(min)?;
         size.to_array().into_iter().try_for_each(check_length)?;
@@ -94,7 +95,27 @@ impl Shape {
         ];
         let edges = edges.into_iter().collect::<Result<Vec<_>, _>>();
         let solid = swept(&edges.map_err(explain)?, height)?;
-        Ok(Self::painted(solid, color))
+        Ok(Self::painted(solid, color).all_round())
+    }
+
+    /// Marks all that goes round a slot as one side, as there can be any number of faces to that.
+    fn all_round(mut self) -> Self {
+        for face in self.solid.iter_face() {
+            let (_, look) = face.project(face.center());
+            let number = self.names.faces[&face.id()];
+            let mark = look.z.round() as i8;
+            self.names.marks.insert(number, mark_of(mark));
+        }
+        self
+    }
+
+    /// The same body with faces that can be told from all others, whatever those are given.
+    pub fn marked(&self, by: impl Hash) -> Self {
+        let mut same = self.same();
+        let numbers = self.names.faces.values();
+        let marks = numbers.map(|&face| (face, mark_of((&by, self.names.mark(face)))));
+        same.names.marks = marks.collect();
+        same
     }
 
     /// A flat piece with equal sides around the Z axis, moved by `foot`.
@@ -145,7 +166,7 @@ impl Shape {
         let mut solid = solid.color(to_paint(color));
         paint_faces(&mut solid, to_paint(color));
         Self {
-            names: Names::default().carried_to(&solid, &Origins::of(&solid)),
+            names: Names::default().carried_to(&solid, &Origins::of(&solid), &[]),
             frame: Frame::default(),
             finishes: BTreeMap::new(),
             blended: None,
@@ -161,7 +182,8 @@ impl Shape {
     /// The same body with parts of others in it, which keep what they are made of.
     fn becomes_with(&self, others: &[&Self], solid: Solid) -> Self {
         let origins = Origins::of(&solid);
-        let mut names = self.names.carried_to(&solid, &origins);
+        let others_names: Vec<_> = others.iter().map(|other| &other.names).collect();
+        let mut names = self.names.carried_to(&solid, &origins, &others_names);
         let made_of = |id: &u64| {
             let mut parts = [self].into_iter().chain(others.iter().copied());
             parts.find_map(|part| {
@@ -329,6 +351,8 @@ impl Shape {
         for face in self.names.faces.values_mut() {
             *face = renumbered(*face);
         }
+        let marks = mem::take(&mut self.names.marks).into_iter();
+        self.names.marks = marks.map(|(face, mark)| (renumbered(face), mark)).collect();
         let finishes = mem::take(&mut self.finishes).into_iter();
         self.finishes = finishes
             .map(|(face, finish)| (renumbered(face), finish))
@@ -609,8 +633,13 @@ impl Shape {
             faces.map(move |face| (face.id(), copy))
         });
         let copy_with: HashMap<_, _> = faces.collect();
-        let pieces = pieces.into_iter().map(|piece| {
+        let names: Vec<_> = copies.iter().map(|copy| &copy.names).collect();
+        let pieces = pieces.into_iter().map(|mut piece| {
             let origins = Origins::of(&piece.solid);
+            for (id, &number) in &piece.names.faces {
+                let mark = origins.mark(id, &names);
+                piece.names.marks.extend(mark.map(|mark| (number, mark)));
+            }
             let faces: Vec<_> = piece.solid.iter_face().map(Face::id).collect();
             let before = faces.iter().flat_map(|face| origins.before(face));
             let before = faces.iter().chain(before);
@@ -740,6 +769,9 @@ pub struct Names {
     next_edge: u32,
     pub faces: HashMap<u64, u32>,
     pub edges: HashMap<u64, u32>,
+    /// What each face came of, unless it has been there from the start. Its number does not tell, as a
+    /// change to an earlier step can give that to another one.
+    marks: BTreeMap<u32, u64>,
     /// What was drawn out of the body since it was made, by the numbers of faces of it.
     pub raised: Vec<Raised>,
     /// What it was drawn as along its own Z, if that was a polygon.
@@ -770,9 +802,16 @@ impl Names {
         Self {
             faces,
             edges,
+            marks: self.marks.clone(),
             raised: self.raised.clone(),
             ..*self
         }
+    }
+
+    /// What a face came of, which is the same for each part of one that was cut up.
+    pub fn mark(&self, face: u32) -> u64 {
+        let mark = self.marks.get(&face).copied();
+        mark.unwrap_or_else(|| face.into())
     }
 
     /// The first number that no face has had yet.
@@ -791,8 +830,9 @@ impl Names {
         self.next_face = self.next_face.max(to);
     }
 
-    /// The names for what a solid has become, while the solid named so far still exists.
-    fn carried_to(&self, solid: &Solid, origins: &Origins) -> Self {
+    /// The names for what a solid has become, while the solid named so far still exists, and those that
+    /// it was worked together with.
+    fn carried_to(&self, solid: &Solid, origins: &Origins, others: &[&Self]) -> Self {
         let mut names = self.on(HashMap::new(), HashMap::new());
         let mut taken = HashSet::new();
         let mut new = Vec::new();
@@ -811,7 +851,11 @@ impl Names {
                 None => new.push(id),
             }
         }
-        names.name_faces(solid, new);
+        let all: Vec<_> = [self].into_iter().chain(others.iter().copied()).collect();
+        let marks = new.iter();
+        let marks = marks.filter_map(|id| Some((*id, origins.mark(id, &all)?)));
+        let marks = marks.collect();
+        names.name_faces(solid, new, &marks);
         names.raised = names.raised_since(self, origins).collect();
         for id in solid.iter_edge().map(Edge::id) {
             let kept = self.edges.get(&id).copied();
@@ -840,8 +884,9 @@ impl Names {
     }
 
     /// Gives new faces their numbers in the order of those that they are beside, so that the same
-    /// change to a body of another size gives the same ones.
-    fn name_faces(&mut self, solid: &Solid, mut new: Vec<u64>) {
+    /// change to a body of another size gives the same ones. One without a mark is known by what it is
+    /// beside.
+    fn name_faces(&mut self, solid: &Solid, mut new: Vec<u64>, marks: &HashMap<u64, u64>) {
         let mut around: HashMap<_, Vec<_>> = HashMap::new();
         if !self.faces.is_empty() {
             for face in solid.iter_face() {
@@ -870,7 +915,13 @@ impl Names {
             }
             // Of those beside the same ones, the first stays the first.
             next.sort_by(|(a, _), (b, _)| a.cmp(b));
-            for (_, face) in next {
+            for (beside, face) in next {
+                let beside_marks = || {
+                    let marks = beside.iter().map(|&face| self.mark(face));
+                    (!beside.is_empty()).then(|| mark_of(marks.collect::<Vec<_>>()))
+                };
+                let mark = marks.get(&face).copied().or_else(beside_marks);
+                self.marks.extend(mark.map(|mark| (self.next_face, mark)));
                 self.faces.insert(face, self.next_face);
                 self.next_face += 1;
             }
@@ -897,6 +948,20 @@ impl Origins {
             .get(face)
             .map_or(slice::from_ref(face), Vec::as_slice)
     }
+
+    /// The mark of the first of those that is on any of these bodies.
+    fn mark(&self, face: &u64, bodies: &[&Names]) -> Option<u64> {
+        self.before(face).iter().find_map(|old| {
+            let mut bodies = bodies.iter();
+            bodies.find_map(|names| Some(names.mark(*names.faces.get(old)?)))
+        })
+    }
+}
+
+fn mark_of(what: impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    what.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Sweeps an outline along a straight line.

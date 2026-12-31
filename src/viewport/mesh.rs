@@ -154,13 +154,6 @@ impl Mesh {
             .map(|triangle| corners_of(&self.vertices, triangle))
     }
 
-    /// The same, each with the number of the face that it is of.
-    pub fn faced_triangles(&self) -> impl Iterator<Item = (u32, [DVec3; 3])> {
-        let faces = self.indices.as_chunks::<3>().0.iter();
-        let faces = faces.map(|[corner, ..]| self.vertices[*corner as usize].face);
-        faces.zip(self.triangles())
-    }
-
     /// Makes finding what is under a ray quick, however many triangles there are.
     pub fn sort_triangles(&mut self) {
         let triangles = self.indices.as_chunks_mut().0;

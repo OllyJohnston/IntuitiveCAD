@@ -8,6 +8,7 @@ use super::super::protocol::{
     BodyId, Boolean, CutSite, Hole, HoleEdit, HoleRow, HoleSpot, KernelCommand, KernelResult,
     Reshape, Retraced,
 };
+use super::rounded::IN_THE_WAY;
 use super::tests::{
     LEG, NEXT, RAIL, SIZE, TOOL, VOLUME, WHOLE, assert_volume, board, do_all, draw, joined, on_top,
     rail, refusal,
@@ -23,8 +24,6 @@ use crate::viewport::polygon::Polygon;
 use crate::viewport::rotation::Rotation;
 use crate::viewport::side::Side;
 use crate::viewport::traced::Traced;
-
-const IN_THE_WAY: &str = "An edge that was rounded later goes by these corners. Remove that first.";
 
 /// Something like a hook, which nothing turns or flips onto itself.
 const HOOK: [[f64; 2]; 6] = [
@@ -326,7 +325,7 @@ fn a_slot_or_a_polygon_of_another_size_leaves_no_skin_over_it() {
 }
 
 /// Rounds the edge that has a point in the middle of it.
-fn round(modeler: &Modeler, body: BodyId, at: DVec3) -> KernelCommand {
+pub fn round(modeler: &Modeler, body: BodyId, at: DVec3) -> KernelCommand {
     let borders = &modeler.body(body).expect("there").mesh.borders;
     let middle = |points: &[DVec3]| Some(points.first()?.midpoint(*points.last()?));
     let edge = borders
@@ -344,7 +343,7 @@ fn round(modeler: &Modeler, body: BodyId, at: DVec3) -> KernelCommand {
 }
 
 /// Whether the edge that has a point in the middle of it is still sharp.
-fn is_sharp(modeler: &Modeler, body: BodyId, at: DVec3) -> bool {
+pub fn is_sharp(modeler: &Modeler, body: BodyId, at: DVec3) -> bool {
     let body = modeler.body(body).expect("there");
     body.shape.distance_to(at) < 1e-3
 }
@@ -440,7 +439,7 @@ fn an_edge_rounded_since_stays_round_or_is_in_the_way_of_another_corner() {
 }
 
 /// Takes the first edge that was rounded back.
-fn sharpened(modeler: &Modeler) -> KernelCommand {
+pub fn sharpened(modeler: &Modeler) -> KernelCommand {
     let blends = &modeler.body(RAIL).expect("there").mesh.blends;
     KernelCommand::SharpenEdges {
         body: RAIL,

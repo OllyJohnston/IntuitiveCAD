@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::cutting::cutter_of;
 use super::parts::Assemblies;
-use super::protocol::{BodyId, Boolean, CutOut, CutSite, Fit};
+use super::protocol::{BodyId, Boolean, CutOut, CutSite, Fit, StepId};
 use super::shape::{Outcome, Shape};
 use super::steps::{Bodies, Body, Made};
 use super::timeline::Trouble;
@@ -21,12 +21,12 @@ const PART_GONE: &str = "The part that it is drawn on is no longer there.";
 const LEAST: f64 = 1e-3;
 
 /// Joins what was drawn to the body that it is on, or makes a body of it.
-pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
+pub fn carry_out((step, cut): (StepId, &CutOut), bodies: &Bodies, assemblies: &Assemblies) -> Made {
     if cut.from.is_empty() {
         // It was taken off again.
         return Ok(vec![(cut.cutter, None)]);
     }
-    let (host, Raised { shape, joined, .. }) = raise(cut, bodies, assemblies)?;
+    let (host, Raised { shape, joined, .. }) = raise((step, cut), bodies, assemblies)?;
     Ok(if cut.adds_body() {
         vec![(cut.cutter, Some(Body::left(shape, HashSet::new())))]
     } else {
@@ -38,11 +38,11 @@ pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made
 /// What to show while that is tried out: the body with what was drawn on it, whether or not they are
 /// to be one, and all that was drawn.
 pub fn shown(
-    cut: &CutOut,
+    (step, cut): (StepId, &CutOut),
     bodies: &Bodies,
     assemblies: &Assemblies,
 ) -> Result<(BodyId, Rc<Body>, Vec<Shape>), Trouble> {
-    let (host, Raised { joined, shapes, .. }) = raise(cut, bodies, assemblies)?;
+    let (host, Raised { joined, shapes, .. }) = raise((step, cut), bodies, assemblies)?;
     Ok((host, Body::left(joined, HashSet::new()), shapes))
 }
 
@@ -56,19 +56,19 @@ struct Raised {
 }
 
 fn raise(
-    cut: &CutOut,
+    (step, cut): (StepId, &CutOut),
     bodies: &Bodies,
     assemblies: &Assemblies,
 ) -> Result<(BodyId, Raised), Trouble> {
     let site = cut.from.first().ok_or(Trouble::Resting)?;
     let host = bodies.get(&site.body).ok_or(Trouble::Resting)?;
     let raised = cutter_of(cut, |body| bodies.get(&body))?;
-    let raised = join_all(cut, (host, *site), &raised.shape, assemblies);
+    let raised = join_all((step, cut), (host, *site), &raised.shape, assemblies);
     Ok((site.body, raised.map_err(Trouble::Failed)?))
 }
 
 fn join_all(
-    cut: &CutOut,
+    (step, cut): (StepId, &CutOut),
     (host, site): (&Body, CutSite),
     drawn: &Shape,
     assemblies: &Assemblies,
@@ -80,8 +80,8 @@ fn join_all(
     } else {
         drawn.looking_like(looks)
     };
-    let places = cut.places().into_iter();
-    let shapes = places.map(|place| shape.duplicate(place));
+    let places = cut.places().into_iter().enumerate();
+    let shapes = places.map(|(nth, place)| Ok(shape.duplicate(place)?.marked(cut.mark(step, nth))));
     let shapes: Vec<_> = shapes.collect::<Outcome<_>>()?;
     for repeated in &shapes[1..] {
         holding(&on, repeated)?.ok_or(NOT_ALL_ON_IT)?;
@@ -142,6 +142,9 @@ pub mod changed;
 
 #[cfg(test)]
 mod corners;
+
+#[cfg(test)]
+mod rounded;
 
 #[cfg(test)]
 pub mod tests {

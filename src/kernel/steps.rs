@@ -9,7 +9,7 @@ use glam::DVec3;
 
 use super::cutting;
 use super::parts::Assemblies;
-use super::protocol::{BodyId, KernelCommand, Placed};
+use super::protocol::{BodyId, KernelCommand, Placed, StepId};
 use super::shape::{Outcome, Shape, explain};
 use super::tessellator::{draft_of, drafts_of, mesh_of, meshes_of};
 use super::timeline::Trouble;
@@ -152,11 +152,16 @@ pub fn inputs(command: &KernelCommand, bodies: &Bodies) -> Vec<Option<Rc<Body>>>
     numbers.map(|body| bodies.get(&body).cloned()).collect()
 }
 
-/// Works out what an edit makes, which depends on nothing but its [`inputs`]. What those were merged
+/// Works out what an edit makes, which depends on nothing but its number and its [`inputs`]. What those were merged
 /// from is only another way to look at them.
-pub fn work_out(command: &KernelCommand, bodies: &Bodies, assemblies: &Assemblies) -> Made {
+pub fn work_out(
+    step: StepId,
+    command: &KernelCommand,
+    bodies: &Bodies,
+    assemblies: &Assemblies,
+) -> Made {
     if let KernelCommand::CutWith(cut) = command {
-        return cutting::carry_out(cut, bodies, assemblies);
+        return cutting::carry_out((step, cut), bodies, assemblies);
     }
     if let Some((of, copies)) = command.copies() {
         let original = bodies.get(&of).ok_or(Trouble::Resting)?;
@@ -277,8 +282,9 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             tools,
             operation,
         } => {
-            let tools: Result<Vec<_>, _> = tools.iter().map(shape).collect();
-            shape(body)?.combine(&tools?, *operation)
+            let marked = |tool| Ok(shape(tool)?.marked(tool));
+            let tools: Vec<_> = tools.iter().map(marked).collect::<Result<_, Trouble>>()?;
+            shape(body)?.combine(&tools.iter().collect::<Vec<_>>(), *operation)
         }
         KernelCommand::MirrorBody { body, mirror, .. } => there(body)?.mirrored(*mirror),
         KernelCommand::DeleteBody { body } => {
@@ -378,7 +384,7 @@ mod tests {
 
     fn carried_out(commands: &[KernelCommand], mut bodies: Bodies) -> Rc<Body> {
         for command in commands {
-            let made = work_out(command, &bodies, &Assemblies::default());
+            let made = work_out(StepId(0), command, &bodies, &Assemblies::default());
             let made = made.unwrap_or_else(|trouble| match trouble {
                 Trouble::Failed(reason) => panic!("{reason} {command:?}"),
                 Trouble::Resting => panic!("nothing there for {command:?}"),
@@ -1593,7 +1599,7 @@ mod tests {
                 keeps_raised,
             };
             let bodies = Bodies::from([(BODY, Rc::clone(body))]);
-            match work_out(&edit, &bodies, &Assemblies::default()) {
+            match work_out(StepId(0), &edit, &bodies, &Assemblies::default()) {
                 Err(Trouble::Failed(reason)) => reason,
                 _ => panic!("it is too short"),
             }
@@ -1827,10 +1833,15 @@ mod tests {
         let refused = |example: &[KernelCommand], change: Change| {
             let mut bodies = Bodies::new();
             for command in example {
-                let made = work_out(command, &bodies, &Assemblies::default());
+                let made = work_out(StepId(0), command, &bodies, &Assemblies::default());
                 apply(made.expect("possible"), &mut bodies);
             }
-            match work_out(&change.command(BODY), &bodies, &Assemblies::default()) {
+            match work_out(
+                StepId(0),
+                &change.command(BODY),
+                &bodies,
+                &Assemblies::default(),
+            ) {
                 Err(Trouble::Failed(reason)) => reason,
                 _ => panic!("{change:?} was possible"),
             }
@@ -1998,7 +2009,7 @@ mod tests {
             operation: Boolean::Union,
         };
         let next = block(BodyId(99), 30.0);
-        let next = work_out(&next, &Bodies::new(), &Assemblies::default())
+        let next = work_out(StepId(0), &next, &Bodies::new(), &Assemblies::default())
             .ok()
             .and_then(|made| made.into_iter().next()?.1)
             .expect("made");

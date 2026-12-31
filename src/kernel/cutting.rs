@@ -9,7 +9,9 @@ use glam::{DMat3, DVec3, Vec3};
 
 use super::drawn;
 use super::parts::Assemblies;
-use super::protocol::{Bite, Boards, BodyId, CutChecked, CutOut, CutPlan, CutSite, Plank, Reshape};
+use super::protocol::{
+    Bite, Boards, BodyId, CutChecked, CutOut, CutPlan, CutSite, Plank, Reshape, StepId,
+};
 use super::raised;
 use super::shape::{Outcome, Shape, explain};
 use super::steps::{Bodies, Body, Made, draw};
@@ -36,15 +38,15 @@ const MISSES: &str = "The shape misses the object.";
 const CLOSE: f64 = 1e-3;
 
 /// Cuts all that there is to cut, or nothing if any of that is not possible.
-pub fn carry_out(cut: &CutOut, bodies: &Bodies, assemblies: &Assemblies) -> Made {
+pub fn carry_out((step, cut): (StepId, &CutOut), bodies: &Bodies, assemblies: &Assemblies) -> Made {
     if cut.is_raised() {
-        return raised::carry_out(cut, bodies, assemblies);
+        return raised::carry_out((step, cut), bodies, assemblies);
     }
     let cutter = &cutter_of(cut, |body| bodies.get(&body))?;
     let mut jobs = Vec::new();
     for (id, sites) in by_body(&cut.from) {
         let body = bodies.get(&id).ok_or(Trouble::Resting)?;
-        let room = room_of(cut, cutter).map_err(Trouble::Failed)?;
+        let room = room_of((step, cut), cutter).map_err(Trouble::Failed)?;
         let job = Job::new(room, body, id, &sites, assemblies).map_err(Trouble::Failed)?;
         jobs.push((id, body, job));
     }
@@ -102,10 +104,11 @@ pub fn cutter_of<'a>(
 
 /// All that is to be cut away by a cutter that is as it has to be, wherever there is anything. None of
 /// it has any face in common with the cutter.
-fn room_of(cut: &CutOut, cutter: &Body) -> Outcome<Vec<Shape>> {
+fn room_of((step, cut): (StepId, &CutOut), cutter: &Body) -> Outcome<Vec<Shape>> {
     let grown = cutter.shape.grown(cut.clearance.unwrap_or_default())?;
-    let places = cut.places().into_iter();
-    places.map(|place| grown.duplicate(place)).collect()
+    let places = cut.places().into_iter().enumerate();
+    let copy = |(nth, place)| Ok(grown.duplicate(place)?.marked(cut.mark(step, nth)));
+    places.map(copy).collect()
 }
 
 /// Whether one of several holes took nothing out of any body, given what those were before and what

@@ -22,7 +22,6 @@ use super::protocol::{
     Merged, PartId, Past, SpareCommand, SpareNews, StepId, Tried, Updated,
 };
 use super::raised;
-use super::renumbered::{self, Sides};
 use super::shape::{Outcome, Shape, check_length, explain};
 use super::spares::Spares;
 use super::steps::{Bodies, Body, Drawn, Made, apply, drafts, draw, inputs, try_out, work_out};
@@ -264,8 +263,9 @@ impl Modeler {
     /// Works out what an edit would make of its body.
     fn attempt(&self, edit: &KernelCommand) -> Outcome<Box<Tried>> {
         if let KernelCommand::CutWith(cut) = edit {
+            let cut_next = (self.timeline.next_step(), cut);
             if cut.is_raised() {
-                let shown = raised::shown(cut, &self.bodies, &self.assemblies);
+                let shown = raised::shown(cut_next, &self.bodies, &self.assemblies);
                 let (host, body, shapes) = shown.map_err(in_words)?;
                 let others = self.bodies.iter().map(|(&id, body)| (id, &**body));
                 return Ok(Box::new(Tried {
@@ -273,7 +273,7 @@ impl Modeler {
                     ..*tried(host, drafts([(host, &body)])?)?
                 }));
             }
-            let made = cutting::carry_out(cut, &self.bodies, &self.assemblies);
+            let made = cutting::carry_out(cut_next, &self.bodies, &self.assemblies);
             let made = made.map_err(in_words)?;
             let whole = cut.from.first().ok_or(GONE)?.body;
             let made = made
@@ -333,7 +333,8 @@ impl Modeler {
             return Err("A body cannot be combined with itself.".into());
         }
         let from = inputs(&edit, &self.bodies);
-        let made = work_out(&edit, &self.bodies, &self.assemblies).map_err(in_words)?;
+        let step = self.timeline.next_step();
+        let made = work_out(step, &edit, &self.bodies, &self.assemblies).map_err(in_words)?;
         let left = made
             .iter()
             .filter_map(|(id, body)| Some((id, body.as_ref()?)));
@@ -367,7 +368,6 @@ impl Modeler {
             step,
             command: &edit,
             from: &from,
-            made: &made,
         });
         self.merged = Arc::new(self.assemblies.described());
         let done = Done {
@@ -516,7 +516,6 @@ impl Modeler {
             }
         }
         let is_hole = matches!(edit, KernelCommand::ChangeHole(_));
-        let sides = renumbered::sides_after(&edit, self.assemblies.holes(whole));
         let is_moved_hole = matches!(
             &edit,
             KernelCommand::ChangeHole(HoleChange {
@@ -530,34 +529,19 @@ impl Modeler {
         let is_in_effect = |step: &StepId| self.timeline.in_effect().any(|own| own.id == *step);
         let is_new = |id: &StepId| *id == step || is_in_effect(id);
         let trouble = {
-            let mut steps = timeline.wanted().map(|step| step.id).filter(is_new);
-            steps.find_map(|step| Some((step, built.troubles.get(&step).cloned()?)))
+            let was = &self.assemblies.roundings;
+            let steps = timeline.wanted().map(|step| step.id).filter(is_new);
+            let mut steps = steps.filter(|step| !was.is_undone(*step));
+            steps.find_map(|step| {
+                let lost = was.lost(step, &built.assemblies.roundings);
+                let trouble = lost.map(Trouble::Failed);
+                Some((
+                    step,
+                    trouble.or_else(|| built.troubles.get(&step).cloned())?,
+                ))
+            })
         };
-        let is_earlier = |of: StepId| [step, part.merge].contains(&of);
-        let counts_anew = match sides {
-            Sides::Same => false,
-            Sides::Moved => {
-                let now = &built.assemblies;
-                !self.assemblies.has_same_faces(part.merge, now)
-            }
-            Sides::Others => true,
-        };
-        let in_the_way = || {
-            let was = |step| self.done.get(&step).map_or(&[][..], |done| &done.from);
-            let is_same = |body, face| {
-                let now = &built.assemblies;
-                let is_same = || self.assemblies.has_same_face(part.merge, now, (body, face));
-                matches!(sides, Sides::Moved) && is_same()
-            };
-            renumbered::in_the_way(&timeline, part.merge, was, is_same)
-        };
-        let in_the_way = counts_anew.then(in_the_way).flatten();
         let refused = match trouble {
-            _ if in_the_way.is_some()
-                && trouble.as_ref().is_none_or(|(of, _)| !is_earlier(*of)) =>
-            {
-                in_the_way
-            }
             Some((of, Trouble::Failed(reason))) if is_hole && cutting::is_miss(&reason) => {
                 let missed = if of == part.merge {
                     MISSED
@@ -670,10 +654,12 @@ impl Modeler {
                         step: step.id,
                         command,
                         from: &done.from,
-                        made: done.made.as_deref().unwrap_or_default(),
                     });
                 }
                 Err(trouble) => {
+                    let from = &self.done[&step.id].from;
+                    let roundings = &mut built.assemblies.roundings;
+                    roundings.note(step.id, command, from);
                     built.troubles.insert(step.id, trouble);
                 }
             }
@@ -725,7 +711,7 @@ impl Modeler {
             return done.made.clone();
         }
         let made = drawn_for(command, &from)
-            .and_then(|()| work_out(command, &so_far.bodies, &so_far.assemblies));
+            .and_then(|()| work_out(step, command, &so_far.bodies, &so_far.assemblies));
         let done = Done {
             command: command.clone(),
             from,

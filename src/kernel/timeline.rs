@@ -73,6 +73,11 @@ impl Timeline {
             .map_or(BodyId(0), |BodyId(last)| BodyId(last + 1))
     }
 
+    /// The number that the next edit gets.
+    pub fn next_step(&self) -> StepId {
+        StepId(self.next)
+    }
+
     /// Adds an edit, after which nothing that had been undone can be redone.
     pub fn add(&mut self, command: KernelCommand) -> StepId {
         self.insert(command, None)
@@ -82,7 +87,7 @@ impl Timeline {
     pub fn insert(&mut self, command: KernelCommand, ahead_of: Option<StepId>) -> StepId {
         self.turns.truncate(self.here);
         self.steps.retain(|step| !step.is_undone);
-        let id = StepId(self.next);
+        let id = self.next_step();
         self.next += 1;
         let mut ids = self.steps.iter().map(|step| Some(step.id));
         let place = ids.position(|step| step == ahead_of);

@@ -1,6 +1,7 @@
 //! What the app asks of the kernel, and what it hears back. All lengths are in millimetres.
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::ops::Not;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -279,6 +280,18 @@ impl CutOut {
         let drawn = &self.drawn.as_deref()?.figure;
         let later = self.reshaped.iter().rev().find_map(Reshape::figure);
         Some(later.unwrap_or_else(|| drawn.clone()))
+    }
+
+    /// Tells the sides of one of its holes, or of one of the shapes that stand out, from those of any
+    /// other. Once there are other corners between them, they are no longer the same sides either.
+    pub fn mark(&self, step: StepId, nth: usize) -> impl Hash + use<> {
+        let sides = match self.figure() {
+            Some(Figure::Polygon(polygon)) => Some(polygon.sides),
+            _ => None,
+        };
+        let traced = self.reshaped.iter().filter_map(|own| own.traced.as_ref());
+        let others = traced.filter(|traced| traced.has_other_sides).count();
+        (step, nth, sides, others)
     }
 
     /// Whether this leaves what it is on as it was, and makes another body of what was drawn.

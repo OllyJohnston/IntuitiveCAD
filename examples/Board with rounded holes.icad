@@ -1,0 +1,297 @@
+{
+ "format": "IntuitiveCAD project",
+ "version": 25,
+ "sheet": {
+  "size": [
+   2000.0,
+   2000.0
+  ],
+  "unit": "Millimetre",
+  "grid": "FollowsZoom",
+  "keep_proportions": false
+ },
+ "cuts": {
+  "blade": 3.0,
+  "sheets": []
+ },
+ "history": {
+  "steps": [
+   {
+    "id": 0,
+    "command": {
+     "CreateBox": {
+      "body": 0,
+      "min": [
+       -200.0,
+       -150.0,
+       0.0
+      ],
+      "size": [
+       400.0,
+       300.0,
+       40.0
+      ],
+      "color": [
+       0.4,
+       0.4,
+       0.4
+      ]
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 1,
+    "command": {
+     "SetMaterial": {
+      "body": 0,
+      "coat": {
+       "material": "Oak",
+       "along": "X",
+       "called": "X"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 2,
+    "command": {
+     "RenameBody": {
+      "body": 0,
+      "name": "Board"
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 3,
+    "command": {
+     "CutWith": {
+      "cutter": 1,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        -100.0,
+        -20.0,
+        40.0
+       ],
+       "figure": {
+        "Rectangle": [
+         120.0,
+         90.0
+        ]
+       },
+       "pull": "Through"
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 4,
+    "command": {
+     "CutWith": {
+      "cutter": 2,
+      "from": [
+       {
+        "body": 0,
+        "board": null
+       }
+      ],
+      "clearance": null,
+      "drawn": {
+       "ways": [
+        [
+         1.0,
+         0.0,
+         0.0
+        ],
+        [
+         0.0,
+         1.0,
+         0.0
+        ],
+        [
+         0.0,
+         0.0,
+         1.0
+        ]
+       ],
+       "middle": [
+        100.0,
+        -20.0,
+        40.0
+       ],
+       "figure": {
+        "Polygon": {
+         "sides": 6,
+         "across": 100.0,
+         "has_point_down": false
+        }
+       },
+       "pull": {
+        "By": -15.0
+       }
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 5,
+    "command": {
+     "BlendEdges": {
+      "body": 0,
+      "blending": {
+       "edges": [
+        {
+         "between": [
+          5,
+          6
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          7
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          8
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          9
+         ],
+         "nth": 0
+        }
+       ],
+       "blend": "Round",
+       "size": 6.0
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   },
+   {
+    "id": 6,
+    "command": {
+     "BlendEdges": {
+      "body": 0,
+      "blending": {
+       "edges": [
+        {
+         "between": [
+          5,
+          10
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          11
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          12
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          13
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          14
+         ],
+         "nth": 0
+        },
+        {
+         "between": [
+          5,
+          15
+         ],
+         "nth": 0
+        }
+       ],
+       "blend": "Bevel",
+       "size": 4.0
+      }
+     }
+    },
+    "is_on": true,
+    "is_undone": false
+   }
+  ],
+  "turns": [
+   {
+    "Edit": 0
+   },
+   {
+    "Edit": 1
+   },
+   {
+    "Edit": 2
+   },
+   {
+    "Edit": 3
+   },
+   {
+    "Edit": 4
+   },
+   {
+    "Edit": 5
+   },
+   {
+    "Edit": 6
+   }
+  ],
+  "here": 7
+ }
+}
