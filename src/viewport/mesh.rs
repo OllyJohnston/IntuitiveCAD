@@ -14,6 +14,7 @@ use super::changes::rounding;
 use super::finish::{Coat, Finish};
 use super::floor_contact::FloorContact;
 use super::frame::{Frame, OwnBox};
+use super::hollowing::{Hollowable, Inside};
 use super::picking::{Part, Ray};
 use super::polygon::Polygon;
 use super::round::Round;
@@ -112,14 +113,17 @@ pub struct Mesh {
     pub borders: Vec<Border>,
     /// All of the edges that were rounded or bevelled, in the order that they were.
     pub blends: Vec<Blended>,
-    /// What it was before any of its edges were rounded or bevelled, if some are. Its sizes are
-    /// those of that.
+    pub hollowable: Hollowable,
+    /// How much room there is in it, if it was hollowed out and nothing else since.
+    pub inside: Option<Inside>,
+    /// What it was before it was hollowed out and any of its edges were rounded or bevelled, if either
+    /// was done. Its sizes are those of that.
     pub sharp: Option<Arc<Sharp>>,
     /// Empty until the triangles are sorted.
     tree: TriangleTree,
 }
 
-/// A body as it was with all of its edges sharp.
+/// A body as it was with all of its edges sharp, and solid.
 #[derive(Clone, Debug)]
 pub struct Sharp {
     pub mesh: Mesh,
@@ -141,7 +145,7 @@ impl Sharp {
 }
 
 impl Mesh {
-    /// The body as it was with all of its edges sharp, which is what its sizes are of.
+    /// The body as it was with all of its edges sharp, and solid, which is what its sizes are of.
     pub fn before_blends(&self) -> &Self {
         self.sharp.as_ref().map_or(self, |sharp| &sharp.mesh)
     }

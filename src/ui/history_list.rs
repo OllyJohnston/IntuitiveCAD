@@ -356,6 +356,16 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
             let edges = edges(which.count());
             [format!("Make {edges} of {name} sharp"), nothing()]
         }
+        KernelCommand::HollowBody { hollowing, .. } => {
+            let walls = format!("walls {}", unit.describe(hollowing.walls));
+            let is_even = hollowing.bottom == hollowing.walls;
+            let base = unit.describe(hollowing.bottom);
+            let base = (!is_even).then(|| format!(", base {base}"));
+            [
+                format!("Hollow out {name}"),
+                walls + &base.unwrap_or_default(),
+            ]
+        }
         KernelCommand::BooleanOp { operation, .. } => {
             let what = match operation {
                 Boolean::Union => format!("Merge into {name}"),
@@ -468,6 +478,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         | KernelCommand::CheckCut(_)
         | KernelCommand::FindBoards { .. }
         | KernelCommand::FindHole(_)
+        | KernelCommand::CheckHollow { .. }
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => [row.command.name().to_owned(), nothing()],
     }
@@ -522,6 +533,7 @@ mod tests {
     use crate::viewport::changes::{End, Size};
     use crate::viewport::drawing::Drawing;
     use crate::viewport::finish::{Coat, Material};
+    use crate::viewport::hollowing::Hollowing;
     use crate::viewport::mirror::Mirror;
     use crate::viewport::rotation::Rotation;
     use crate::viewport::timber::Mitre;
@@ -634,6 +646,22 @@ mod tests {
             "Make 3 edges of box 1 sharp",
         ];
         assert_eq!(several, expected);
+    }
+
+    #[test]
+    fn hollowing_out_says_how_thick_it_leaves_things() {
+        let detail = |walls, bottom| {
+            let hollowing = Hollowing {
+                open: vec![5],
+                walls,
+                bottom,
+            };
+            let body = BodyId(6);
+            let command = KernelCommand::HollowBody { body, hollowing };
+            describe(&row(0, command, RowState::InEffect), UNIT)
+        };
+        assert_eq!(detail(12.0, 12.0), ["Hollow out box 1", "walls 12 mm"]);
+        assert_eq!(detail(12.0, 6.5)[1], "walls 12 mm, base 6.5 mm");
     }
 
     #[test]

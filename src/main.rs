@@ -15,6 +15,7 @@ mod files;
 mod frame_stats;
 mod gpu;
 mod grid;
+mod hollowing;
 mod kernel;
 mod merger;
 mod mirror_image;

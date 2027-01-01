@@ -18,11 +18,13 @@ use crate::viewport::axes::Axis;
 use crate::viewport::blends::Blend;
 use crate::viewport::changes::End;
 use crate::viewport::floor_contact::Standing;
+use crate::viewport::hollowing::Hollowable;
 use crate::viewport::landmarks::Landmark;
 
 const WIDTH: f32 = 170.0;
 /// Above and below a menu that is as high as the window lets it be.
 const MARGIN: f32 = 12.0;
+const HOLLOW: &str = "Hollow out";
 const CUT: &str = "Cut with this object";
 const DRAW: &str = "Draw on this face";
 /// What can be done to a hole.
@@ -45,6 +47,8 @@ pub enum Choice {
     ChangeSize,
     Move,
     Rotate,
+    /// Hollow it out from the face that was right-clicked, by its number.
+    HollowOut(u32),
     /// Take the room that it has out of others.
     Cut,
     /// Draw a shape on the face that was right-clicked, by its number, and push it in.
@@ -148,6 +152,7 @@ pub struct Spot {
     /// What all that is selected is made of, in a word.
     pub material: &'static str,
     pub side: Side,
+    pub hollowable: Hollowable,
 }
 
 /// What a mirror could face.
@@ -243,6 +248,7 @@ fn rows(
         blended,
         material,
         side,
+        hollowable,
         near: _,
     } = on;
     pad_rows(ui);
@@ -312,6 +318,7 @@ fn rows(
                 _ => String::new(),
             };
             row(merge, &format!("Merge {count} objects"), &reason);
+            row(None, HOLLOW, "One object at a time");
             row(None, CUT, "One object at a time");
             row(None, DRAW, "One object at a time");
             for name in HOLE_ROWS {
@@ -328,6 +335,15 @@ fn rows(
     row(Some(Choice::Move), "Move", "");
     row(Some(Choice::Rotate), "Rotate", "");
     row(Some(Choice::ChangeSize), "Change size", "");
+    let (opened, aside) = match (hollowable, face) {
+        (Hollowable::Hollow, _) => (None, "Hollow already"),
+        (Hollowable::Worked, _) => (None, "Merged or has holes"),
+        (Hollowable::Yes, None) => (None, "Not on a face"),
+        (Hollowable::Yes, Some(_)) if blended.is_some() => (None, "Not on an edge"),
+        (Hollowable::Yes, Some(_)) if !is_flat => (None, "Round side"),
+        (Hollowable::Yes, face) => (face, "Opens this side"),
+    };
+    row(opened.map(Choice::HollowOut), HOLLOW, aside);
     let (cut, aside) = match overlap {
         Overlap::Unsure => (None, String::new()),
         Overlap::Nothing => (None, "Overlaps nothing".to_owned()),
@@ -438,6 +454,7 @@ mod tests {
         blended: None,
         material: "Oak",
         side: Side::Square(Axis::X, End::Max),
+        hollowable: Hollowable::Yes,
     };
 
     struct Rig {
@@ -493,6 +510,7 @@ mod tests {
             ("Move", Choice::Move),
             ("Rotate", Choice::Rotate),
             ("Change size", Choice::ChangeSize),
+            ("Hollow out", Choice::HollowOut(3)),
             ("Draw on this face", Choice::Draw(3)),
             ("Material", Choice::Material),
             ("Rename", Choice::Rename),
@@ -525,6 +543,41 @@ mod tests {
             rig.settle();
             assert!(rig.screen.shows(reason));
             rig.with(|screen, ui| screen.click("Mirror", 0, ui));
+            assert_eq!(rig.chosen, []);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_hollowed_out_says_why() {
+        let on = |hollowable, face, is_flat, blended| Spot {
+            hollowable,
+            face,
+            is_flat,
+            blended,
+            ..ON_FACE
+        };
+        for (on, reason) in [
+            (
+                on(Hollowable::Hollow, Some(3), true, None),
+                "Hollow already",
+            ),
+            (
+                on(Hollowable::Worked, None, false, None),
+                "Merged or has holes",
+            ),
+            (on(Hollowable::Yes, None, false, None), "Not on a face"),
+            (on(Hollowable::Yes, Some(3), false, None), "Round side"),
+            (
+                on(Hollowable::Yes, Some(3), true, Some((Blend::Bevel, 1))),
+                "Not on an edge",
+            ),
+        ] {
+            let mut rig = Rig::opened_at(AT);
+            assert!(rig.screen.shows("Opens this side"));
+            rig.menu.open(&rig.screen.ctx, AT, on);
+            rig.settle();
+            assert!(rig.screen.shows(reason), "{reason}");
+            rig.with(|screen, ui| screen.click(HOLLOW, 0, ui));
             assert_eq!(rig.chosen, []);
         }
     }

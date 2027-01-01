@@ -78,6 +78,7 @@ impl Merger {
             | KernelResult::CutChecked(_)
             | KernelResult::BoardsFound(..)
             | KernelResult::HoleFound(..)
+            | KernelResult::HollowChecked { .. }
             | KernelResult::Tried(_)
             | KernelResult::ExportComplete { .. }
             | KernelResult::ProjectOpened { .. }

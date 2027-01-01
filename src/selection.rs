@@ -28,6 +28,8 @@ pub enum Edit {
     Mitre,
     /// Its edges are being rounded or bevelled.
     Blend,
+    /// It is being hollowed out.
+    Hollow,
     /// It is about to cut others.
     Cut,
     /// A hole in it is being moved or given another size.

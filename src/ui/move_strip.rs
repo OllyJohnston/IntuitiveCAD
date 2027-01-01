@@ -137,7 +137,7 @@ pub fn show(
                 entered.map(Entry::Blend)
             }
             // That has a strip of its own.
-            Edit::Cut | Edit::Hole | Edit::Repeat | Edit::Mirror => None,
+            Edit::Hollow | Edit::Cut | Edit::Hole | Edit::Repeat | Edit::Mirror => None,
         });
         // The others have a button for that, which sees to Enter as well.
         let is_plain = matches!(edit, Edit::Move | Edit::Size | Edit::Rotate);

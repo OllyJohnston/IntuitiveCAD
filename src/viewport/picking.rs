@@ -198,6 +198,13 @@ impl Aim {
         })
     }
 
+    /// Whether the pointer is within reach of a line, in sight or not.
+    pub fn is_by(&self, camera: &Camera, ends: [DVec3; 2]) -> bool {
+        let projection = camera.clip_from_world(self.viewport);
+        let ends = ends.map(|end| projection * end.extend(1.0));
+        self.nearest_on(ends).is_some()
+    }
+
     /// The nearest point within reach of a line in clip space.
     fn nearest_on(&self, [from, to]: [DVec4; 2]) -> Option<Spot> {
         let ends = span_in_front(from, to)?.map(|share| from.lerp(to, share));

@@ -48,15 +48,8 @@ pub fn show(
     let painter = ctx.layer_painter(LayerId::background());
     let scale = ctx.pixels_per_point();
     for handle in handles {
-        let [tail, tip] = handle.ends.map(|end| to_point(end, scale));
         let color = to_color(handle.axis.color());
-        if lit == Some(handle.axis) {
-            arrow(&painter, tail, tip, Color32::WHITE, EDGE_WIDTH);
-            arrow(&painter, tail, tip, color, 0.0);
-        } else {
-            arrow(&painter, tail, tip, EDGE, EDGE_WIDTH);
-            arrow(&painter, tail, tip, color, 0.0);
-        }
+        show_one(ctx, handle, color, lit == Some(handle.axis));
     }
     if let Some(origin) = origin {
         let edge = Stroke::new(EDGE_WIDTH, EDGE);
@@ -65,6 +58,17 @@ pub fn show(
     let tips = handles.iter().map(|handle| handle.ends[1]);
     tips.map(|tip| Rect::from_center_size(to_point(tip, scale), Vec2::splat(TIP_ROOM)))
         .collect()
+}
+
+/// Draws an arrow in some colour, and returns the space around its tip.
+pub fn show_one(ctx: &egui::Context, handle: &Handle, color: Color32, is_lit: bool) -> Rect {
+    let painter = ctx.layer_painter(LayerId::background());
+    let scale = ctx.pixels_per_point();
+    let [tail, tip] = handle.ends.map(|end| to_point(end, scale));
+    let edge = if is_lit { Color32::WHITE } else { EDGE };
+    arrow(&painter, tail, tip, edge, EDGE_WIDTH);
+    arrow(&painter, tail, tip, color, 0.0);
+    Rect::from_center_size(tip, Vec2::splat(TIP_ROOM))
 }
 
 /// An arrow that is `wider` all the way round.

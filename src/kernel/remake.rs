@@ -77,6 +77,7 @@ impl Shape {
             frame: self.frame,
             finishes: self.finishes_after(|finish| finish),
             blended: None,
+            hollowed: None,
         }
     }
 }

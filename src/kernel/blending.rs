@@ -112,7 +112,9 @@ impl Blends {
     /// Does all of this again to a body with sharp edges, apart from what is to be done instead of one
     /// of them. Every face that comes out of it again keeps its number.
     fn again(&self, sharp: Shape, instead: Option<Instead>) -> Outcome<Shape> {
-        let own_faces = sharp.names.next_face();
+        // Those that came about by hollowing it out are numbered after all of these.
+        let plain = sharp.hollowed.as_ref().map(|hollowed| &*hollowed.plain);
+        let own_faces = plain.unwrap_or(&sharp).names.next_face();
         let ends = self.all.iter().map(|blended| blended.faces.end);
         let mut shape = sharp.same();
         shape.names.skip_faces(ends.max().unwrap_or(0));
@@ -166,6 +168,7 @@ impl Blends {
             let sharp = Box::new(sharp);
             shape.blended = Some(Self { sharp, all });
         }
+        shape.check_walls()?;
         Ok(shape)
     }
 }
@@ -197,10 +200,12 @@ impl Shape {
             all: Vec::new(),
         });
         blends.all.push(blended);
-        Ok(Self {
+        let shape = Self {
             blended: Some(blends),
             ..shape
-        })
+        };
+        shape.check_walls()?;
+        Ok(shape)
     }
 
     /// Gives edges that were rounded or bevelled another shape or size.

@@ -16,6 +16,7 @@ pub mod frame;
 pub mod guide_renderer;
 pub mod guides;
 pub mod handles;
+pub mod hollowing;
 pub mod joins;
 pub mod landing;
 pub mod landmarks;

@@ -19,7 +19,7 @@ const SHORTEST: f64 = 22.0;
 /// How near one of these the pointer must be to take hold of it, in points.
 const GRIP: f64 = 9.0;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Handle {
     pub axis: Axis,
     /// The middle of the side of the body that it points away from.

@@ -22,6 +22,7 @@ const ALL: &[(&str, &[u8])] = examples![
     "Cupboard with battens and pegs",
     "Desk with a pen tray",
     "Drilled boards",
+    "Hollow boxes",
     "Merged rail with a tenon",
     "Rail with tenons",
     "Router fence with slots",

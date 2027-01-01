@@ -277,6 +277,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
             size,
         } => shape(body)?.reblend(which, *blend, *size),
         KernelCommand::SharpenEdges { body, which } => shape(body)?.sharpen(which),
+        KernelCommand::HollowBody { body, hollowing } => shape(body)?.hollow(hollowing),
         KernelCommand::BooleanOp {
             body,
             tools,
@@ -311,6 +312,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         | KernelCommand::CheckCut(_)
         | KernelCommand::FindBoards { .. }
         | KernelCommand::FindHole(_)
+        | KernelCommand::CheckHollow { .. }
         | KernelCommand::ExportStep { .. }
         | KernelCommand::ExportStl { .. } => unreachable!("no change of shape"),
     };

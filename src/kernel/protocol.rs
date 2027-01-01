@@ -18,6 +18,7 @@ use crate::viewport::drawing::{Drawing, Figure, Pull};
 use crate::viewport::finish::{Coat, Material};
 use crate::viewport::floor_contact::FloorContact;
 use crate::viewport::frame::OwnBox;
+use crate::viewport::hollowing::{Hollowing, Limits};
 use crate::viewport::mesh::Mesh;
 use crate::viewport::mirror::Mirror;
 use crate::viewport::polygon::Polygon;
@@ -153,6 +154,11 @@ pub enum KernelCommand {
         body: BodyId,
         which: BlendRef,
     },
+    /// Hollows out a body, whose walls stay that thick as it changes.
+    HollowBody {
+        body: BodyId,
+        hollowing: Hollowing,
+    },
     /// Works all the `tools` into `body` at once, which uses them up.
     BooleanOp {
         body: BodyId,
@@ -219,6 +225,11 @@ pub enum KernelCommand {
     },
     /// Finds out which hole there is at some point of a body, without changing anything.
     FindHole(HoleSpot),
+    /// Finds out how far a body can be hollowed out from these of its sides, without changing anything.
+    CheckHollow {
+        body: BodyId,
+        open: Vec<u32>,
+    },
     ExportStep {
         bodies: Vec<BodyId>,
         path: PathBuf,
@@ -530,7 +541,11 @@ impl KernelCommand {
     /// Whether this goes on without the user having any part in it.
     pub fn is_in_passing(&self) -> bool {
         match self {
-            Self::Try(_) | Self::CheckCut(_) | Self::FindBoards { .. } | Self::FindHole(_) => true,
+            Self::Try(_)
+            | Self::CheckCut(_)
+            | Self::FindBoards { .. }
+            | Self::FindHole(_)
+            | Self::CheckHollow { .. } => true,
             Self::Spare(command) => *command != SpareCommand::Recover,
             _ => false,
         }
@@ -557,6 +572,7 @@ impl KernelCommand {
             | Self::BlendEdges { body, .. }
             | Self::ReblendEdges { body, .. }
             | Self::SharpenEdges { body, .. }
+            | Self::HollowBody { body, .. }
             | Self::BooleanOp { body, .. }
             | Self::DeleteBody { body }
             | Self::CutWith(CutOut { cutter: body, .. })
@@ -577,6 +593,7 @@ impl KernelCommand {
             | Self::CheckCut(_)
             | Self::FindBoards { .. }
             | Self::FindHole(_)
+            | Self::CheckHollow { .. }
             | Self::ExportStep { .. }
             | Self::ExportStl { .. } => None,
         }
@@ -715,6 +732,7 @@ impl KernelCommand {
             Self::BlendEdges { .. } => "BlendEdges",
             Self::ReblendEdges { .. } => "ReblendEdges",
             Self::SharpenEdges { .. } => "SharpenEdges",
+            Self::HollowBody { .. } => "HollowBody",
             Self::BooleanOp { .. } => "BooleanOp",
             Self::CutWith(_) => "CutWith",
             Self::ChangeHole(_) => "ChangeHole",
@@ -742,6 +760,7 @@ impl KernelCommand {
             Self::CheckCut(_) => "CheckCut",
             Self::FindBoards { .. } => "FindBoards",
             Self::FindHole(_) => "FindHole",
+            Self::CheckHollow { .. } => "CheckHollow",
             Self::ExportStep { .. } => "ExportStep",
             Self::ExportStl { .. } => "ExportStl",
         }
@@ -803,6 +822,13 @@ pub enum KernelResult {
     BoardsFound(BodyId, Boards),
     /// The hole that was looked for, if there is one, or why it cannot be changed.
     HoleFound(HoleSpot, Result<Option<Box<Hole>>, Unchangeable>),
+    /// How far a body can be hollowed out from these of its sides, or in words for the user why that is
+    /// not possible.
+    HollowChecked {
+        body: BodyId,
+        open: Vec<u32>,
+        limits: Result<Limits, String>,
+    },
     ExportComplete {
         path: PathBuf,
     },
@@ -875,6 +901,7 @@ impl KernelResult {
             | Self::CutChecked(_)
             | Self::BoardsFound(..)
             | Self::HoleFound(..)
+            | Self::HollowChecked { .. }
             | Self::ExportComplete { .. }
             | Self::ProjectGone { .. }
             | Self::ProjectSaved { .. }

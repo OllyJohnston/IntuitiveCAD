@@ -16,7 +16,7 @@ use crate::workspace::Workspace;
 
 const FORMAT: &str = "IntuitiveCAD project";
 /// Goes up whenever there is something new in files, as older versions would lose it without a word.
-const VERSION: u32 = 26;
+const VERSION: u32 = 27;
 /// The first with how many there are of each size in stock, even if that is none.
 const COUNTED: u32 = 9;
 const UNREADABLE: &str = "It is not an IntuitiveCAD project, or it is damaged.";
@@ -193,6 +193,7 @@ mod tests {
     use crate::viewport::changes::{End, Size};
     use crate::viewport::drawing::{Drawing, Figure, Pull};
     use crate::viewport::finish::{Coat, Material};
+    use crate::viewport::hollowing::Hollowing;
     use crate::viewport::mirror::Mirror;
     use crate::viewport::polygon::Polygon;
     use crate::viewport::rotation::Rotation;
@@ -297,6 +298,19 @@ mod tests {
 
     /// One of every kind there is.
     fn every_edit() -> Vec<KernelCommand> {
+        let hollow = KernelCommand::HollowBody {
+            body: BODY,
+            hollowing: Hollowing {
+                open: vec![5, 0],
+                walls: 0.1 + 0.2,
+                bottom: 1.0 / 3.0,
+            },
+        };
+        twenty_sixth_edits().into_iter().chain([hollow]).collect()
+    }
+
+    /// Those of the twenty-sixth version, in which nothing could be hollowed out.
+    fn twenty_sixth_edits() -> Vec<KernelCommand> {
         let piece = HoleChange {
             lifts: vec![(StepId(4), 0.1 + 0.2), (StepId(17), -1.0 / 3.0)],
             ..HoleChange::new(StepId(0), BODY, HoleEdit::Reshape(Reshape::default()))
@@ -785,7 +799,7 @@ mod tests {
     /// this pass: whatever changed would lose the projects that people have.
     #[test]
     fn a_file_from_any_version_can_still_be_read() {
-        let versions: [(&[u8], _); 26] = [
+        let versions: [(&[u8], _); 27] = [
             (include_bytes!("testdata/version_1.icad"), first_edits()),
             (include_bytes!("testdata/version_2.icad"), second_edits()),
             (include_bytes!("testdata/version_3.icad"), third_edits()),
@@ -850,7 +864,11 @@ mod tests {
                 include_bytes!("testdata/version_25.icad"),
                 twenty_fifth_edits(),
             ),
-            (include_bytes!("testdata/version_26.icad"), every_edit()),
+            (
+                include_bytes!("testdata/version_26.icad"),
+                twenty_sixth_edits(),
+            ),
+            (include_bytes!("testdata/version_27.icad"), every_edit()),
         ];
         for (index, (file, edits)) in versions.into_iter().enumerate() {
             let (_folder, path) = folder();

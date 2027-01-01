@@ -6,6 +6,7 @@ use std::mem;
 use crate::kernel::protocol::{BodyId, KernelCommand};
 use crate::viewport::blends::{BlendRef, Blending};
 use crate::viewport::changes::Change;
+use crate::viewport::hollowing::Hollowing;
 
 /// An edit that only the kernel can tell the outcome of.
 #[derive(Clone, Debug, PartialEq)]
@@ -13,6 +14,7 @@ pub enum Trial {
     Change(BodyId, Change),
     /// Along with what was rounded or bevelled before, if that is to be changed.
     Blend(BodyId, Option<BlendRef>, Blending),
+    Hollow(BodyId, Hollowing),
     /// Along with what to ask for to have a hole in the body like that.
     Hole(BodyId, Box<KernelCommand>),
 }
@@ -20,7 +22,10 @@ pub enum Trial {
 impl Trial {
     pub fn body(&self) -> BodyId {
         match self {
-            Self::Change(body, _) | Self::Blend(body, ..) | Self::Hole(body, _) => *body,
+            Self::Change(body, _)
+            | Self::Blend(body, ..)
+            | Self::Hollow(body, _)
+            | Self::Hole(body, _) => *body,
         }
     }
 
@@ -37,6 +42,10 @@ impl Trial {
                 blend: blending.blend,
                 size: blending.size,
             },
+            Self::Hollow(body, hollowing) => KernelCommand::HollowBody {
+                body: *body,
+                hollowing: hollowing.clone(),
+            },
             Self::Hole(_, command) => (**command).clone(),
         }
     }
@@ -45,7 +54,7 @@ impl Trial {
     pub fn changes(&self) -> Vec<Change> {
         match self {
             Self::Change(_, change) => vec![*change],
-            Self::Blend(..) | Self::Hole(..) => Vec::new(),
+            Self::Blend(..) | Self::Hollow(..) | Self::Hole(..) => Vec::new(),
         }
     }
 

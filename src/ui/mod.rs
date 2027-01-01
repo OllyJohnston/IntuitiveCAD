@@ -17,6 +17,8 @@ pub mod edge_strip;
 pub mod floor_tags;
 pub mod history_list;
 pub mod hole_strip;
+pub mod hollow_marks;
+pub mod hollow_strip;
 mod icons;
 pub mod join_marks;
 mod length_box;

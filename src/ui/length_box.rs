@@ -48,6 +48,36 @@ pub fn live(
     )
 }
 
+/// The same for a length of at least `least`. Anything less is only returned once it is finished, as
+/// more may still be to come.
+pub fn live_from(
+    ui: &mut Ui,
+    shown: f64,
+    (least, most): (f64, f64),
+    unit: LengthUnit,
+) -> (Response, Option<f64>) {
+    let (number, entered) = number(ui, shown, 0.0..=most, &In(unit), Edit::Live);
+    let entered = entered.filter(|entered| entered.is_new);
+    let entered = entered.map(|entered| entered.length);
+    if number.lost_focus() {
+        // The number box only reads its text again on the next frame, when Enter has been and gone.
+        let waiting = ui.data_mut(|data| data.remove_temp(number.id));
+        return (number, entered.or(waiting));
+    }
+    let is_enough = |length: &f64| number.dragged() || *length >= least;
+    if let Some(length) = entered {
+        ui.data_mut(|data| {
+            if is_enough(&length) {
+                data.remove::<f64>(number.id);
+            } else {
+                data.insert_temp(number.id, length);
+            }
+        });
+    }
+    let entered = entered.filter(is_enough);
+    (number, entered)
+}
+
 /// A number to type, up to `reach` either way, that takes effect once it is finished. Returns the
 /// new length in millimetres.
 pub fn finished(ui: &mut Ui, shown: f64, reach: f64, unit: LengthUnit) -> (Response, Option<f64>) {

@@ -10,6 +10,7 @@ use glam::{DMat3, DQuat, DVec2, DVec3, Vec3};
 
 use super::blending::Blends;
 use super::distance::smallest_gap;
+use super::hollow::{Hollowed, WALLS_IN_THE_WAY, Wall};
 use super::protocol::{Boolean, Fit};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
@@ -55,6 +56,9 @@ pub struct Shape {
     pub finishes: BTreeMap<u32, Finish>,
     /// What it was before any of its edges were rounded or bevelled, if some are.
     pub blended: Option<Blends>,
+    /// What it was before it was hollowed out, if it was. Once its edges are blended, only what is
+    /// known of it from before that says so.
+    pub hollowed: Option<Hollowed>,
 }
 
 impl Shape {
@@ -170,6 +174,7 @@ impl Shape {
             frame: Frame::default(),
             finishes: BTreeMap::new(),
             blended: None,
+            hollowed: None,
             solid,
         }
     }
@@ -206,6 +211,7 @@ impl Shape {
             names,
             frame: self.frame,
             blended: None,
+            hollowed: None,
             solid,
         }
     }
@@ -244,7 +250,7 @@ impl Shape {
 
     /// Makes a body that just fits inside a box of its own look different.
     pub fn coated(&self, own: &OwnBox, coat: Coat) -> Outcome<Self> {
-        self.on_sharp(|sharp| sharp.same().made_of(Finish::new(coat, own)))
+        self.on_plain(|plain| plain.same().made_of(Finish::new(coat, own)))
     }
 
     /// Whether nothing in one of these groups has a face or an edge in common with anything in another.
@@ -266,6 +272,7 @@ impl Shape {
     pub(super) fn same(&self) -> Self {
         Self {
             blended: self.blended.clone(),
+            hollowed: self.hollowed.clone(),
             ..self.placed(self.solid.shallow(), |finish| finish)
         }
     }
@@ -278,6 +285,7 @@ impl Shape {
             frame: self.frame,
             finishes: self.finishes_after(goes),
             blended: None,
+            hollowed: None,
             solid,
         }
     }
@@ -372,7 +380,10 @@ impl Shape {
         if let Some(reason) = kept.objection(length, *LENGTHS.start(), LengthUnit::Millimetre) {
             return Err(reason);
         }
-        self.on_sharp(|sharp| match size {
+        if self.has_only_walls() {
+            return self.resized_with_walls(own, size, length);
+        }
+        self.on_plain(|sharp| match size {
             Size::Along(axis, end) if own.mitres.is_some() => {
                 sharp.reseated(own, &own.with_length(axis, end, length))
             }
@@ -399,7 +410,10 @@ impl Shape {
         if !to.mitres.is_none_or(|mitres| is_long_enough(mitres.along)) {
             return Err(TOO_SHORT.into());
         }
-        self.on_sharp(|sharp| sharp.remade(&reseat))
+        if self.has_only_walls() {
+            return Err(WALLS_IN_THE_WAY.into());
+        }
+        self.on_plain(|plain| plain.remade(&reseat))
     }
 
     pub(super) fn with_side_moved(
@@ -470,8 +484,13 @@ impl Shape {
             let goes_to = |point| about + (point - about) * factor;
             Outcome::Ok(blended.on(sharp, goes_to, DMat3::IDENTITY, factor))
         };
+        let hollowed = |hollowed: &Hollowed| {
+            let plain = hollowed.plain.scaled(bounds, about, factor)?;
+            hollowed.scaled(plain, factor)
+        };
         Ok(Self {
             blended: self.blended.as_ref().map(sharp).transpose()?,
+            hollowed: self.hollowed.as_ref().map(hollowed).transpose()?,
             solid,
             names,
             frame: self.frame,
@@ -501,6 +520,7 @@ impl Shape {
         Self {
             frame: self.frame.tipped(turn),
             blended: self.blended.as_ref().map(sharp),
+            hollowed: self.hollowed_on(|plain| plain.turned(rotation, pivot)),
             ..self.placed(solid, |finish| finish.turned(turn, pivot))
         }
     }
@@ -518,6 +538,7 @@ impl Shape {
         };
         Self {
             blended: self.blended.as_ref().map(sharp),
+            hollowed: self.hollowed_on(|plain| plain.shifted(by)),
             ..self.placed(solid, |finish| finish.moved(by))
         }
     }
@@ -531,8 +552,11 @@ impl Shape {
             let sharp = blended.sharp.duplicate(by)?;
             Outcome::Ok(blended.on(sharp, |point| point + by, DMat3::IDENTITY, 1.0))
         };
+        let hollowed =
+            |hollowed: &Hollowed| Outcome::Ok(hollowed.on(hollowed.plain.duplicate(by)?));
         Ok(Self {
             blended: self.blended.as_ref().map(sharp).transpose()?,
+            hollowed: self.hollowed.as_ref().map(hollowed).transpose()?,
             names: self.names.handed_over(&self.solid, &solid),
             frame: self.frame,
             finishes: self.finishes_after(|finish| finish.moved(by)),
@@ -558,6 +582,7 @@ impl Shape {
         };
         Self {
             blended: self.blended.as_ref().map(sharp),
+            hollowed: self.hollowed_on(|plain| plain.image(axis, at)),
             names: self.names.handed_over(&self.solid, &solid),
             frame: self.frame.tipped(turn),
             finishes: self.finishes_after(|finish| finish.turned(turn, pivot)),
@@ -584,7 +609,13 @@ impl Shape {
         } else {
             &[]
         };
-        self.becomes_with(added, combined?).tidied()
+        self.becomes_with(added, combined?).worked().tidied()
+    }
+
+    /// Takes note that the body is not as it was made any more.
+    fn worked(mut self) -> Self {
+        self.names.is_worked = true;
+        self
     }
 
     /// Merges the faces that carry on into one another, if the body looks the same all over.
@@ -609,7 +640,7 @@ impl Shape {
             error => explain(error),
         })?;
         let pieces: Vec<_> = pieces.iter().collect();
-        self.becomes_with(&pieces, left).tidied()
+        self.becomes_with(&pieces, left).worked().tidied()
     }
 
     /// What this has in common with another body, in as many pieces as that is, seen the way that this
@@ -699,6 +730,7 @@ impl Shape {
         let finish = other.finish();
         same.finishes = faces.filter_map(|&face| Some((face, finish?))).collect();
         same.blended = None;
+        same.hollowed = None;
         same
     }
 
@@ -776,6 +808,10 @@ pub struct Names {
     pub raised: Vec<Raised>,
     /// What it was drawn as along its own Z, if that was a polygon.
     pub polygon: Option<Polygon>,
+    /// The sides of what it was before it was hollowed out, each with the one inside along it.
+    pub walls: Vec<Wall>,
+    /// Whether anything was ever joined to it or cut out of it.
+    pub is_worked: bool,
 }
 
 /// A shape that stands out of a body as part of the same piece.
@@ -804,6 +840,7 @@ impl Names {
             edges,
             marks: self.marks.clone(),
             raised: self.raised.clone(),
+            walls: self.walls.clone(),
             ..*self
         }
     }
@@ -823,6 +860,26 @@ impl Names {
     #[cfg(test)]
     pub fn next(&self) -> [u32; 2] {
         [self.next_face, self.next_edge]
+    }
+
+    /// Numbers faces that came about inside the body in a row from `first`, whatever the library made of
+    /// them. Each comes with the sides that it is along, which is what it is known by.
+    pub fn number_inside(&mut self, mut inside: Vec<(Vec<u32>, u64)>, first: u32) {
+        inside.sort();
+        let new: HashSet<_> = inside.iter().map(|(_, id)| *id).collect();
+        for (id, number) in &self.faces {
+            if new.contains(id) {
+                self.marks.remove(number);
+            }
+        }
+        self.next_face = first;
+        for (along, id) in inside {
+            let marks: Vec<_> = along.iter().map(|&face| self.mark(face)).collect();
+            self.marks
+                .insert(self.next_face, mark_of(("inside", marks)));
+            self.faces.insert(id, self.next_face);
+            self.next_face += 1;
+        }
     }
 
     /// Leaves out the numbers of faces before this one, which are taken.

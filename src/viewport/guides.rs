@@ -54,6 +54,7 @@ const MIRROR_COLOR: [u8; 3] = [170, 210, 255];
 const MIRROR_HALF_WIDTH: f32 = 0.7;
 /// The squares on a side that is being drawn on, which must not hide what it is made of, and its
 /// edges.
+const OPEN_COLOR: [u8; 3] = [64, 156, 255];
 const PAPER_COLOR: [u8; 3] = [214, 232, 255];
 const PAPER_OPACITY: f32 = 0.35;
 const PAPER_HALF_WIDTH: f32 = 0.5;
@@ -233,6 +234,16 @@ impl Guides {
             squares,
             (PAPER_COLOR, PAPER_OPACITY, PAPER_HALF_WIDTH),
         );
+    }
+
+    /// Draws the edges of the sides that a body is to be open at, beneath the guides that are there already.
+    pub fn mark_open(
+        &mut self,
+        camera: &Camera,
+        viewport: DVec2,
+        lines: impl Iterator<Item = [DVec3; 2]>,
+    ) {
+        self.add_beneath(camera, viewport, lines, (OPEN_COLOR, 1.0, LIT_HALF_WIDTH));
     }
 
     /// Draws what is about to be cut away, beneath the guides that are there already.

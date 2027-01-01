@@ -5,7 +5,6 @@ use std::sync::Arc;
 use cadrum::{Edge, Error, Face, Mesh as Triangles, Solid, Surface, SurfaceKind, Tessellation};
 use glam::{DVec3, Vec3};
 
-use super::blending::Blends;
 use super::shape::{Shape, is_along};
 use super::together;
 use crate::viewport::axes::Axis;
@@ -31,7 +30,7 @@ const DRAFT: Tessellation = Tessellation {
 };
 
 /// Enough to see where small holes are going to be.
-const ROUGH: Tessellation = Tessellation {
+pub const ROUGH: Tessellation = Tessellation {
     deflection_angular: 0.4,
     ..DETAIL
 };
@@ -129,18 +128,16 @@ fn mesh_in(shape: &Shape, detail: Tessellation) -> Result<Mesh, Error> {
         mesh.polygon = shape.even_sides(&own);
     }
     if let Some(blended) = &shape.blended {
-        mesh.sharp = Some(sharp_of(blended)?);
         mesh.blends.clone_from(&blended.all);
+    }
+    mesh.hollowable = shape.hollowable();
+    mesh.inside = shape.inside();
+    if let Some(plain) = shape.plain() {
+        let sharp = Sharp::new(mesh_of(plain)?).ok_or(Error::NotOne(0))?;
+        mesh.sharp = Some(Arc::new(sharp));
     }
     mesh.sort_triangles();
     Ok(mesh)
-}
-
-/// What a body with rounded or bevelled edges was before those.
-fn sharp_of(blended: &Blends) -> Result<Arc<Sharp>, Error> {
-    let mesh = mesh_of(&blended.sharp)?;
-    let sharp = Sharp::new(mesh).ok_or(Error::NotOne(0))?;
-    Ok(Arc::new(sharp))
 }
 
 /// All that goes round each of the flat faces.

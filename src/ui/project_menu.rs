@@ -803,9 +803,13 @@ mod tests {
             rig.press(Key::Enter);
             rig.settle();
             // The keys bring whatever they get to into sight.
-            rig.go_to(examples::names().len());
+            rig.go_to(examples::names().len() - 1);
             let last = rig.screen.space_of("Workbench", 0);
             assert!(screen.contains_rect(last), "{size:?}: {last:?}");
+            rig.press(Key::Enter);
+            rig.settle();
+            let asked = format!("{:?}", rig.asked);
+            assert!(asked.contains("Workbench"), "{asked}");
         }
     }
 

@@ -32,6 +32,7 @@ use crate::export::{self, Export, Format};
 use crate::files;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
+use crate::hollowing::{Arrow, Hollower, Thickness};
 use crate::kernel::protocol::{
     Answer, Bite, BodyId, Clash, Feature, Hole, HoleEdit, HoleSpot, KernelCommand, KernelResult,
     Names, PartId, Past, SpareCommand, Tried, Updated,
@@ -79,9 +80,9 @@ use crate::ui::toolbar::Tools;
 use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
     cut_list, cut_outline, cut_strip, draw_strip, edge_marks, edge_numbers, floor_tags,
-    history_list, hole_strip, measure_lines, merge_strip, mirror_strip, mitre_marks, move_arrows,
-    move_strip, notices, preferences_page, project_menu, repeat_strip, shape_strip, shortcuts,
-    size_handles, stats_readout, toolbar, trace_marks,
+    history_list, hole_strip, hollow_marks, hollow_strip, measure_lines, merge_strip, mirror_strip,
+    mitre_marks, move_arrows, move_strip, notices, preferences_page, project_menu, repeat_strip,
+    shape_strip, shortcuts, size_handles, stats_readout, toolbar, trace_marks,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -97,6 +98,7 @@ use crate::viewport::guides::{Guides, easy_square, visible_plane, visible_square
 use crate::viewport::handles::{
     self, EndHandle, Handle, SizeHandle, end_handle_under, handle_under, size_handle_under,
 };
+use crate::viewport::hollowing::{Hollowable, Inside};
 use crate::viewport::joins::{self, Join};
 use crate::viewport::landing::points_near;
 use crate::viewport::landmarks::{self, Kind, Landmark};
@@ -361,6 +363,8 @@ enum Held {
     EndEdge(Facing, DVec3),
     /// The dot to round or bevel edges by.
     BlendDot,
+    /// The arrow for how thick a wall of something being hollowed out is.
+    Wall(Arrow),
     /// The hole being changed, anywhere in it.
     Hole,
     /// The last one of the row being made, or its arrow, or else the mirror, near a point on it.
@@ -371,7 +375,12 @@ impl Held {
     fn grip(self) -> Option<Grip> {
         match self {
             Self::Body(grip, _) => Some(grip),
-            Self::Pivot | Self::EndEdge(..) | Self::BlendDot | Self::Hole | Self::Row(..) => None,
+            Self::Pivot
+            | Self::EndEdge(..)
+            | Self::BlendDot
+            | Self::Wall(_)
+            | Self::Hole
+            | Self::Row(..) => None,
         }
     }
 }
@@ -409,6 +418,8 @@ struct Session {
     mitring: Option<Mitring>,
     /// The edges of a body being rounded or bevelled.
     edging: Option<Edging>,
+    /// The body being hollowed out.
+    hollower: Option<Hollower>,
     /// Which hole the menu was opened on, and one being changed.
     finder: Finder,
     digging: Option<HoleWork>,
@@ -526,6 +537,7 @@ impl Session {
             pivot: Pivot::default(),
             mitring: None,
             edging: None,
+            hollower: None,
             finder: Finder::default(),
             digging: None,
             manner: Manner::default(),
@@ -626,6 +638,9 @@ impl Session {
             self.mover.hear(&result);
             self.merger.hear(&result);
             self.finder.hear(&result);
+            if let Some(hollower) = &mut self.hollower {
+                hollower.hear(&result);
+            }
             if let KernelResult::BoardsFound(body, boards) = &result
                 && let Some(drawn) = drawn_on(&mut self.digging).filter(|on| on.body() == *body)
             {
@@ -690,6 +705,9 @@ impl Session {
                 if is_rebuilt && self.edging.take_if(|it| it.body == body).is_some() {
                     self.selection.end_edit();
                 }
+                if is_rebuilt && self.hollower.take_if(|it| it.body == body).is_some() {
+                    self.selection.end_edit();
+                }
                 if is_rebuilt && self.mitring.is_some_and(|mitring| mitring.body == body) {
                     // The end may not even be there any more.
                     self.selection.end_edit();
@@ -748,6 +766,7 @@ impl Session {
         self.pivot = Pivot::default();
         self.mitring = None;
         self.edging = None;
+        self.hollower = None;
         self.finder = Finder::default();
         self.digging = None;
         self.dug.clear();
@@ -1086,6 +1105,11 @@ impl Session {
                         edging.grab(borders, ray);
                     }
                 }
+                (Held::Wall(arrow), _) => {
+                    if let Some(hollower) = &mut self.hollower {
+                        hollower.grab(arrow, ray);
+                    }
+                }
                 (Held::Hole, _) => {
                     let grasp = Grasp {
                         on: surface_under(ray, self.bodies.meshes()),
@@ -1237,6 +1261,14 @@ impl Session {
                 let dot = dot_of(self.edging.as_ref()?, &self.bodies)?;
                 let at = camera.pixel_of(dot, viewport)?;
                 handles::is_on_dot(at, cursor, scale).then_some(Held::BlendDot)
+            }
+            Edit::Hollow => {
+                let seen = Seen { camera, viewport };
+                let arrows = wall_arrows(self.hollower.as_ref()?, &self.bodies, seen, scale);
+                let handles: Vec<_> = arrows.iter().filter_map(|(_, handle)| *handle).collect();
+                let under = handle_under(&handles, cursor, scale)?;
+                let (arrow, _) = arrows.iter().find(|(_, handle)| *handle == Some(under))?;
+                Some(Held::Wall(*arrow))
             }
         }
     }
@@ -1438,6 +1470,63 @@ impl Session {
         }
     }
 
+    /// The body being hollowed out, as it was with sharp edges.
+    fn solid_mesh(&self) -> Option<&Mesh> {
+        let index = self.bodies.index_of(self.hollower.as_ref()?.body)?;
+        Some(self.bodies.as_made(index).before_blends())
+    }
+
+    /// The side of the body being hollowed out that the pointer is on, if nothing is in front of that.
+    fn side_under(&self, cursor: DVec2) -> Option<u32> {
+        let hollower = self.hollower.as_ref()?;
+        let own = self.bodies.index_of(hollower.body)?;
+        let meshes = self.bodies.meshes();
+        let (camera, viewport) = (self.navigator.camera(), self.viewport());
+        let ray = camera.ray(cursor, viewport);
+        let aim = self.aim(cursor, viewport);
+        let solid = self.solid_mesh()?;
+        let is_by_edge = |face| {
+            let borders = solid.borders.iter().filter(|border| border.face == face);
+            let mut pieces = borders.flat_map(Border::pieces);
+            pieces.any(|ends| aim.is_by(camera, ends))
+        };
+        let (distance, face) = hollower.side_under(solid, &meshes[own], ray, is_by_edge)?;
+        let others = meshes.iter().enumerate();
+        let mut others = others.filter(|(index, _)| *index != own);
+        let is_hidden = others.any(|(_, other)| {
+            let other = other.nearest_to(ray);
+            other.is_some_and(|other| other < distance)
+        });
+        (!is_hidden).then_some(face)
+    }
+
+    /// Makes a wall as thick as to where the pointer is.
+    fn drag_wall(&mut self) {
+        let camera = self.navigator.camera();
+        let ray = camera.ray(self.navigator.cursor(), self.viewport());
+        let (snap, unit) = (self.snap(), self.setup.sheet.unit);
+        if let Some(hollower) = &mut self.hollower {
+            hollower.drag(ray, snap, unit);
+        }
+    }
+
+    /// Puts the body back once it is not being hollowed out any more, and finds out how far it can be
+    /// whenever other sides are open.
+    fn follow_hollowing(&mut self) {
+        let edited = self.edited().filter(|edited| edited.edit == Edit::Hollow);
+        let body = edited.map(|edited| edited.body);
+        let dropped = self
+            .hollower
+            .take_if(|hollower| Some(hollower.body) != body);
+        if let Some(hollower) = dropped {
+            let device = &self.gpu.device;
+            restore(&mut self.bodies, &self.mover, device, hollower.body);
+        }
+        if let Some(check) = self.hollower.as_mut().and_then(Hollower::follow) {
+            self.kernel.send(check);
+        }
+    }
+
     /// Takes the hole in hand to where the pointer is.
     fn drag_hole(&mut self) {
         self.look_at_drawing();
@@ -1585,6 +1674,9 @@ impl Session {
             let which = edging.changes().cloned();
             return Some(Trial::Blend(edging.body, which, blending));
         }
+        if let Some(hollower) = &self.hollower {
+            return hollow_trial(hollower);
+        }
         if let Some(work) = &self.digging {
             return hole_trial(work);
         }
@@ -1668,6 +1760,27 @@ impl Session {
         self.kernel.send(trial.command());
     }
 
+    /// Keeps the body hollow as it is shown, if that is possible, and is done with it.
+    fn keep_hollow(&mut self) {
+        self.follow_hollowing();
+        let trial = self.wanted_trial();
+        let Some(hollower) = self.hollower.take() else {
+            return;
+        };
+        self.selection.end_edit();
+        let trial = trial.filter(|trial| !self.trials.has_refused(trial));
+        let Some(trial) = trial else {
+            let device = &self.gpu.device;
+            restore(&mut self.bodies, &self.mover, device, hollower.body);
+            return;
+        };
+        self.mover.expect_other(hollower.body);
+        if self.trials.is_shown(&trial) {
+            self.bodies.accept(hollower.body);
+        }
+        self.kernel.send(trial.command());
+    }
+
     /// Keeps the hole the way it is being changed, if that is possible, and is done with it.
     fn keep_hole(&mut self) {
         self.follow_digging();
@@ -1704,6 +1817,7 @@ impl Session {
     fn keep_edit(&mut self) {
         self.keep_mitre();
         self.keep_blend();
+        self.keep_hollow();
         self.keep_hole();
         if self.is_cutting() || self.repeating.take().is_some() {
             self.selection.end_edit();
@@ -1728,6 +1842,9 @@ impl Session {
         }
         if self.edging.as_ref().is_some_and(Edging::is_held) {
             self.drag_blend();
+        }
+        if self.hollower.as_ref().is_some_and(|it| it.held().is_some()) {
+            self.drag_wall();
         }
         if self.digging.as_ref().is_some_and(HoleWork::is_held) {
             self.drag_hole();
@@ -1793,6 +1910,9 @@ impl Session {
         }
         if let Some(edging) = &mut self.edging {
             edging.let_go(put_back);
+        }
+        if let Some(hollower) = &mut self.hollower {
+            hollower.let_go(put_back);
         }
         if let Some(digging) = &mut self.digging {
             digging.let_go(put_back);
@@ -1862,6 +1982,7 @@ impl Session {
         }
         self.follow_mitre();
         self.follow_edging();
+        self.follow_hollowing();
         self.follow_digging();
         self.follow_repeating();
         self.look_at_drawing();
@@ -1962,6 +2083,12 @@ impl Session {
             {
                 edging.let_go(true);
             }
+            let held = self.hollower.as_mut().filter(|it| it.held().is_some());
+            if let Some(hollower) = held.filter(|_| is_carrying)
+                && ui::take_escape(ctx)
+            {
+                hollower.let_go(true);
+            }
             let held = self.digging.as_mut().filter(|digging| digging.is_held());
             if let Some(digging) = held.filter(|_| is_carrying)
                 && ui::take_escape(ctx)
@@ -2043,6 +2170,9 @@ impl Session {
                 if let Some(edging) = self.edging.take() {
                     restore(&mut self.bodies, &self.mover, device, edging.body);
                 }
+                if let Some(hollower) = self.hollower.take() {
+                    restore(&mut self.bodies, &self.mover, device, hollower.body);
+                }
                 self.repeating = None;
                 self.digging = None;
                 fill_in(&mut self.bodies, &self.mover, device, &mut self.dug);
@@ -2053,7 +2183,9 @@ impl Session {
             // What is done to the object as a whole, with handles and where it touches others.
             let is_repeating =
                 edited.is_some_and(|edited| matches!(edited.edit, Edit::Repeat | Edit::Mirror));
-            let handled = edited.filter(|_| !is_cutting && !is_digging && !is_repeating);
+            let is_hollowing = edited.is_some_and(|edited| edited.edit == Edit::Hollow);
+            let handled =
+                edited.filter(|_| !is_cutting && !is_digging && !is_repeating && !is_hollowing);
             if let Some(Edited { body, .. }) = edited.filter(|_| is_cutting) {
                 let shown = cutting_with(&self.carver, body, &self.past.names);
                 let (space, entered) = cut_strip::show(ctx, bar, &shown, unit);
@@ -2067,6 +2199,36 @@ impl Session {
                 if entered.is_done {
                     self.carver.ask();
                 }
+                if entered.is_cancelled {
+                    self.selection.end_edit();
+                }
+            } else if let Some((Edited { body, index, .. }, hollower)) =
+                edited.filter(|_| is_hollowing).zip(self.hollower.as_mut())
+            {
+                let mesh = self.bodies.as_made(index).before_blends();
+                let trial = hollow_trial(hollower);
+                let is_refused = trial.is_some_and(|trial| self.trials.has_refused(&trial));
+                let refused = self.mover.failure(body).filter(|_| is_refused);
+                let inside = self.bodies.meshes()[index].inside;
+                let shown = hollowed_out(hollower, mesh, inside, refused);
+                let enter = &mut self.enter_sizes;
+                let (space, entered) = hollow_strip::show(ctx, bar, &shown, unit, enter);
+                strip = space;
+                let typed = [
+                    (Thickness::Walls, entered.walls),
+                    (Thickness::Bottom, entered.bottom),
+                ];
+                let mut is_as_asked = true;
+                for (of, thickness) in typed {
+                    if let Some(thickness) = thickness {
+                        is_as_asked &= hollower.set(of, thickness);
+                    }
+                }
+                if entered.toggles_bottom {
+                    hollower.toggle_bottom(mesh);
+                }
+                // Whoever typed something else should see what it came to first.
+                is_edit_done = entered.is_done && is_as_asked;
                 if entered.is_cancelled {
                     self.selection.end_edit();
                 }
@@ -2488,8 +2650,12 @@ impl Session {
             let is_blending = edited.is_some_and(|edited| edited.edit == Edit::Blend);
             let is_about_edge = is_blending || self.menu.edge(ctx).is_some();
             // Those of the cutter would cover the lines that show what goes.
-            let is_in_the_way =
-                is_turning || is_about_edge || is_cutting || is_digging || is_repeating;
+            let is_in_the_way = is_turning
+                || is_about_edge
+                || is_cutting
+                || is_digging
+                || is_repeating
+                || is_hollowing;
             let shows_sizes = self.tools.show_sizes && !is_in_the_way;
             let sized = focus.filter(|_| shows_sizes);
             // How high it comes to be is what matters most of a shape while that is being pulled out.
@@ -2666,6 +2832,40 @@ impl Session {
             if is_cutting {
                 let gone = self.carver.wanted().flat_map(|bite| &bite.outline);
                 cut_outline::show(ctx, camera, viewport, gone);
+            }
+            if let Some(hollower) = &self.hollower
+                && let Some(Edited { index, .. }) = edited.filter(|_| is_hollowing)
+            {
+                let lit = match hovered {
+                    Some(Held::Wall(arrow)) => Some(arrow.of),
+                    _ => None,
+                };
+                let lit = hollower.held().or(lit);
+                let mesh = self.bodies.as_made(index).before_blends();
+                let arrows =
+                    wall_arrows(hollower, &self.bodies, seen, ctx.pixels_per_point().into())
+                        .into_iter();
+                let marks = arrows.map(|(arrow, handle)| {
+                    let thickness = hollower.thickness(arrow.of);
+                    let name = match arrow.of {
+                        Thickness::Walls => "Walls",
+                        Thickness::Bottom => hollower.bottom_name(mesh),
+                    };
+                    hollow_marks::Mark {
+                        at: arrow.from + arrow.inwards * thickness,
+                        arrow: handle,
+                        words: format!("{name} {}", unit.describe(thickness)),
+                        is_lit: lit == Some(arrow.of),
+                    }
+                });
+                let marks: Vec<_> = marks.collect();
+                let bounds = self.bodies.contacts()[index].bounds;
+                taken.extend(hollow_marks::show(ctx, seen, &marks, bounds, room));
+                if hollower.held().is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                } else if hovered.is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                }
             }
             if let Some(work) = &self.digging {
                 clash_marks::show(ctx, seen, &self.clashes);
@@ -2888,7 +3088,7 @@ impl Session {
         let is_tinted = !MaterialPanel::is_open(&ctx) && part.is_none();
         let selected = if let Some(edging) = &self.edging {
             self.new_faces(edging).into_iter().collect()
-        } else if is_tinted && self.digging.is_none() {
+        } else if is_tinted && self.digging.is_none() && self.hollower.is_none() {
             self.selected_parts()
         } else {
             Vec::new()
@@ -2977,6 +3177,17 @@ impl Session {
                     restore(&mut self.bodies, &self.mover, &self.gpu.device, body);
                 }
             }
+            return;
+        }
+        if self.hollower.is_some() && self.tools.shape.is_none() {
+            let face = self.side_under(click.cursor);
+            if let Some((hollower, face)) = self.hollower.as_mut().zip(face)
+                && let Some(index) = self.bodies.index_of(hollower.body)
+            {
+                hollower.toggle(self.bodies.as_made(index).before_blends(), face);
+                self.window.request_redraw();
+            }
+            // A near miss must not end it.
             return;
         }
         let is_strip_open = self.digging.is_some() || self.repeating.is_some();
@@ -3103,6 +3314,7 @@ impl Session {
         if !selected.iter().any(is_selected) {
             // Going on to another object is no reason to lose what was done to this one.
             self.keep_blend();
+            self.keep_hollow();
             self.keep_hole();
             self.selection.select(on);
         }
@@ -3256,8 +3468,20 @@ impl Session {
         Spot {
             has_edges: made.is_some_and(|borders| blends::sharp_edges(borders).next().is_some()),
             material: material.map_or("Mixed", Material::name),
+            hollowable: self.hollowable(body),
             ..Spot::default()
         }
+    }
+
+    fn hollowable(&self, body: BodyId) -> Hollowable {
+        // It will be hollow by the time that anything else is done to it.
+        if self.hollower.as_ref().is_some_and(|it| it.body == body) {
+            return Hollowable::Hollow;
+        }
+        let index = self.bodies.index_of(body);
+        index.map_or_else(Hollowable::default, |index| {
+            self.bodies.as_made(index).hollowable
+        })
     }
 
     /// Gets a body ready for a change that was typed on the list of objects.
@@ -3411,6 +3635,7 @@ impl Session {
                 self.selection.start_edit(body, Edit::Cut);
                 self.tools.select = true;
             }
+            (Choice::HollowOut(face), Some(body)) => self.start_hollowing(body, face),
             (Choice::Draw(face), Some(body)) => self.start_drawing(body, face),
             (Choice::ChangeHole, Some(_)) => {
                 if let Ok(Some(hole)) = self.finder.found() {
@@ -3592,6 +3817,21 @@ impl Session {
             self.selection.start_edit(edging.body, Edit::Blend);
             self.tools.select = true;
         }
+    }
+
+    /// Starts hollowing out a body from one of its sides.
+    fn start_hollowing(&mut self, body: BodyId, face: u32) {
+        let Some(index) = self.bodies.index_of(body) else {
+            return;
+        };
+        let [min, max] = sizes_of(&self.bodies, index).own.reach;
+        let across = (max - min).min_element();
+        self.hollower = Some(Hollower::start(body, face, self.menu.near(), across));
+        // It would only show what the solid one is made of.
+        MaterialPanel::close(self.egui.egui_ctx());
+        self.selection.start_edit(body, Edit::Hollow);
+        self.tools.select = true;
+        self.enter_sizes = true;
     }
 
     fn snap_to_floor(&mut self, body: BodyId) {
@@ -3809,6 +4049,21 @@ impl Session {
             guides.light(camera, viewport, lit);
             return;
         }
+        if let Some(hollower) = &self.hollower
+            && let Some(index) = self.bodies.index_of(hollower.body)
+        {
+            let borders = &self.bodies.as_made(index).borders;
+            let around = |is_it: &dyn Fn(u32) -> bool| {
+                let borders = borders.iter().filter(|border| is_it(border.face));
+                borders.flat_map(Border::pieces).collect::<Vec<_>>()
+            };
+            let open = around(&|face| hollower.open().contains(&face));
+            guides.mark_open(camera, viewport, open.into_iter());
+            let hovered = cursor.and_then(|cursor| self.side_under(cursor));
+            let hovered = around(&|face| Some(face) == hovered);
+            guides.light(camera, viewport, hovered.into_iter());
+            return;
+        }
         if let Some(HoleWork::Drawing(drawn)) = &self.digging {
             let middle = drawn.side().place(drawn.side().middle(), 0.0);
             let depth = camera.sight_to(middle).length();
@@ -3995,6 +4250,61 @@ fn fill_in(
 ) {
     for body in dug.drain(..) {
         restore(bodies, mover, device, body);
+    }
+}
+
+/// The arrows for how thick the walls are, each with where it is unless that is seen end-on.
+fn wall_arrows(
+    hollower: &Hollower,
+    bodies: &Bodies<GpuMesh>,
+    Seen { camera, viewport }: Seen<'_>,
+    scale: f64,
+) -> Vec<(Arrow, Option<Handle>)> {
+    let Some(index) = bodies.index_of(hollower.body) else {
+        return Vec::new();
+    };
+    let arrows = hollower.arrows(bodies.as_made(index).before_blends());
+    let arrows = arrows.into_iter().map(|arrow| {
+        let at = arrow.from + arrow.inwards * hollower.thickness(arrow.of);
+        let axis = match arrow.of {
+            Thickness::Walls => Axis::X,
+            Thickness::Bottom => Axis::Z,
+        };
+        let base = (at, arrow.inwards, axis);
+        (arrow, handles::arrow_from(camera, viewport, base, scale))
+    });
+    arrows.collect()
+}
+
+/// What to try out for a body to be hollowed out as it is wanted.
+fn hollow_trial(hollower: &Hollower) -> Option<Trial> {
+    Some(Trial::Hollow(hollower.body, hollower.hollowing()?))
+}
+
+/// What there is to say of a body being hollowed out, which is this `mesh` when solid.
+fn hollowed_out(
+    hollower: &Hollower,
+    mesh: &Mesh,
+    inside: Option<Inside>,
+    refused: Option<&str>,
+) -> hollow_strip::Shown {
+    let state = if !hollower.may_have_bottom() {
+        hollow_strip::Bottom::Missing
+    } else if hollower.opposite().is_none() {
+        hollow_strip::Bottom::Unsure
+    } else if hollower.is_bottom_open() {
+        hollow_strip::Bottom::Open
+    } else {
+        hollow_strip::Bottom::Closed
+    };
+    hollow_strip::Shown {
+        walls: hollower.walls(),
+        bottom: hollower.bottom(),
+        bottom_name: hollower.bottom_name(mesh),
+        state,
+        inside,
+        note: hollower.note(),
+        refused: hollower.refused().or(refused).map(str::to_owned),
     }
 }
 
@@ -4588,6 +4898,7 @@ fn arrows_shown(
         | Edit::Rotate
         | Edit::Mitre
         | Edit::Blend
+        | Edit::Hollow
         | Edit::Cut
         | Edit::Hole
         | Edit::Repeat
@@ -4771,7 +5082,12 @@ fn show_rings(
     let lit = hovered.and_then(|held| match held {
         Held::Pivot => Some(rings::Hold::Pivot),
         Held::Body(Grip::Ring(hinge), near) => Some(rings::Hold::Ring(hinge.axis, near)),
-        Held::Body(..) | Held::EndEdge(..) | Held::BlendDot | Held::Hole | Held::Row(..) => None,
+        Held::Body(..)
+        | Held::EndEdge(..)
+        | Held::BlendDot
+        | Held::Wall(_)
+        | Held::Hole
+        | Held::Row(..) => None,
     });
     turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
 }

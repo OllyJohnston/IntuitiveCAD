@@ -267,6 +267,15 @@ impl Modeler {
                     found.map(|hole| hole.map(Box::new)),
                 ))
             }
+            KernelCommand::CheckHollow { body, open } => {
+                let limits = self
+                    .bodies
+                    .get(&body)
+                    .ok_or(GONE)?
+                    .shape
+                    .hollow_limits(&open);
+                Ok(KernelResult::HollowChecked { body, open, limits })
+            }
             KernelCommand::NewProject => {
                 Ok(self.replace(None, true, Setup::default(), Timeline::default()))
             }

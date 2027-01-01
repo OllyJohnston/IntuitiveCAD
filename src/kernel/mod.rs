@@ -10,6 +10,7 @@ mod distance;
 mod drawn;
 mod even_sides;
 mod holes;
+mod hollow;
 pub mod modeler;
 mod parts;
 pub mod project_file;

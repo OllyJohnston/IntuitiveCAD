@@ -232,6 +232,7 @@ impl<G> Bodies<G> {
             | KernelResult::CutChecked(_)
             | KernelResult::BoardsFound(..)
             | KernelResult::HoleFound(..)
+            | KernelResult::HollowChecked { .. }
             | KernelResult::Spare(_) => {}
             KernelResult::KernelError {
                 command, message, ..
