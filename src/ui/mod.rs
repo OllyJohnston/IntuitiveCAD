@@ -30,14 +30,17 @@ pub mod mitre_marks;
 mod mitre_strip;
 pub mod move_arrows;
 pub mod move_strip;
+mod name_box;
 pub mod notices;
 pub mod object_list;
-mod open_list;
 pub mod painter;
 pub mod point_dots;
 mod polygon_parts;
+pub mod project_menu;
+mod recent_list;
 pub mod repeat_strip;
 pub mod shape_strip;
+pub mod shortcuts;
 pub mod size_handles;
 pub mod size_labels;
 pub mod stats_readout;
@@ -62,7 +65,41 @@ const MARGIN: f32 = 12.0;
 const PANEL_GAP: f32 = 8.0;
 /// Everything in the top right corner is this wide.
 const CORNER_WIDTH: f32 = 196.0;
+/// For what went well.
+const GOOD: egui::Color32 = egui::Color32::from_rgb(126, 200, 130);
 const BACKDROP: egui::Color32 = egui::Color32::from_black_alpha(225);
+/// Around every panel, which would otherwise be lost against something dark.
+const EDGE: egui::Stroke = egui::Stroke {
+    width: 1.0,
+    color: egui::Color32::from_rgb(98, 104, 122),
+};
+/// Around every panel, which would otherwise be lost against something pale.
+const SHADOW: egui::Shadow = egui::Shadow {
+    offset: [0, 2],
+    blur: 12,
+    spread: 1,
+    color: egui::Color32::from_black_alpha(150),
+};
+
+/// What every panel is drawn on.
+fn panel() -> egui::Frame {
+    raised().fill(BACKDROP).corner_radius(8)
+}
+
+/// Sets something apart from whatever is behind it. The edge goes around the outside, where it
+/// takes up no room.
+fn raised() -> egui::Frame {
+    let inwards = egui::Margin::same(-1);
+    let frame = egui::Frame::new().stroke(EDGE).shadow(SHADOW);
+    frame.outer_margin(inwards)
+}
+
+/// Draws a button that is on no panel.
+fn raised_button(ui: &mut egui::Ui, size: egui::Vec2, button: egui::Button<'_>) -> egui::Response {
+    let corners = ui.visuals().widgets.inactive.corner_radius;
+    let frame = raised().corner_radius(corners);
+    frame.show(ui, |ui| ui.add_sized(size, button)).inner
+}
 
 fn to_color([r, g, b]: [u8; 3]) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
@@ -122,7 +159,7 @@ fn is_under_panel(ctx: &egui::Context, rect: egui::Rect) -> bool {
 /// Only typing counts, and whatever has to be answered first: a focused button must not silence the
 /// viewport's keys.
 pub fn owns_keyboard(ctx: &egui::Context) -> bool {
-    ctx.text_edit_focused() || notices::is_open(ctx)
+    ctx.text_edit_focused() || notices::is_open(ctx) || shortcuts::is_open(ctx)
 }
 
 /// Ends any typing as if with Enter, and reports whether there was some. What was typed is entered on
@@ -231,14 +268,7 @@ mod tests {
 
     fn show_tools(ctx: &egui::Context, tools: &mut Tools) {
         let past = Past::default();
-        toolbar::show(
-            ctx,
-            tools,
-            &past,
-            &[],
-            WorkPlane::XY,
-            LengthUnit::Millimetre,
-        );
+        toolbar::show(ctx, tools, &past, WorkPlane::XY, LengthUnit::Millimetre);
     }
 
     /// On the toolbar's button for staying above the floor.
@@ -362,7 +392,7 @@ mod tests {
             workspace.unit = unit;
             workspace.grid = Grid::Preset(2);
             screen.settle(&mut |ctx| {
-                toolbar::show(ctx, &mut tools, &Past::default(), &[], WorkPlane::XY, unit);
+                toolbar::show(ctx, &mut tools, &Past::default(), WorkPlane::XY, unit);
                 let sheet = Sheet {
                     workspace,
                     plane: WorkPlane::XY,

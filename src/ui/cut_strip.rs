@@ -281,7 +281,7 @@ mod tests {
             act(&mut self.screen, &mut |ctx| {
                 let unit = LengthUnit::Millimetre;
                 let (mut tools, past) = (Tools::default(), Past::default());
-                let bar = toolbar::show(ctx, &mut tools, &past, &[], WorkPlane::XY, unit).rect;
+                let bar = toolbar::show(ctx, &mut tools, &past, WorkPlane::XY, unit).rect;
                 let (strip, entered) = show(ctx, bar, &self.cutting, unit);
                 self.cutting.keeps = entered.keeps.unwrap_or(self.cutting.keeps);
                 self.cutting.clearance = entered.clearance.unwrap_or(self.cutting.clearance);

@@ -181,6 +181,10 @@ pub enum KernelCommand {
     OpenProject {
         path: PathBuf,
     },
+    /// Leaves everything behind for a copy of the example of this name.
+    OpenExample {
+        name: String,
+    },
     /// Puts the whole history in a file, along with whatever else is kept with it.
     SaveProject {
         path: PathBuf,
@@ -561,6 +565,7 @@ impl KernelCommand {
             Self::NewProject
             | Self::StartWith(_)
             | Self::OpenProject { .. }
+            | Self::OpenExample { .. }
             | Self::SaveProject { .. }
             | Self::Spare(_)
             | Self::Undo
@@ -718,6 +723,7 @@ impl KernelCommand {
             Self::NewProject => "NewProject",
             Self::StartWith(_) => "StartWith",
             Self::OpenProject { .. } => "OpenProject",
+            Self::OpenExample { .. } => "OpenExample",
             Self::SaveProject { .. } => "SaveProject",
             Self::Spare(command) => match command {
                 SpareCommand::Find => "FindSpare",

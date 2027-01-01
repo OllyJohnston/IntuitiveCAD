@@ -1,23 +1,19 @@
 //! Corner readout of how quickly frames are being drawn.
 
-use egui::{Align2, Rect, Vec2};
+use egui::{Rect, Vec2};
 
-use super::{BACKDROP, MARGIN};
+use super::{PANEL_GAP, panel};
 use crate::frame_stats::FrameSummary;
 
-/// Returns the space it takes up.
-pub fn show(ctx: &egui::Context, summary: Option<FrameSummary>) -> Rect {
+/// Draws it below the button in that corner, and returns the space it takes up.
+pub fn show(ctx: &egui::Context, summary: Option<FrameSummary>, button: Rect) -> Rect {
     let shown = egui::Area::new(egui::Id::unique("frame stats"))
-        .anchor(Align2::LEFT_TOP, Vec2::splat(MARGIN))
+        .fixed_pos(button.left_bottom() + Vec2::new(0.0, PANEL_GAP))
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(BACKDROP)
-                .corner_radius(8)
-                .inner_margin(8)
-                .show(ui, |ui| {
-                    let text = egui::RichText::new(readout(summary)).monospace();
-                    ui.add(egui::Label::new(text).extend());
-                });
+            panel().inner_margin(8).show(ui, |ui| {
+                let text = egui::RichText::new(readout(summary)).monospace();
+                ui.add(egui::Label::new(text).extend());
+            });
         });
     shown.response.rect
 }
@@ -67,7 +63,7 @@ mod tests {
         // The panel starts out only as wide as the words shown before the first figures.
         for summary in [None, None, Some(summary), Some(summary)] {
             let mut output = ctx.run_pass(Default::default(), |ctx| {
-                show(ctx, summary);
+                show(ctx, summary, Rect::ZERO);
             });
             output.textures_delta.clear();
             for clipped in output.shapes {

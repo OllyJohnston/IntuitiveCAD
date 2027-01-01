@@ -6,18 +6,16 @@ use std::hash::Hash;
 use std::ops::Range;
 
 use egui::{
-    Align, Align2, Area, Color32, FontId, Frame, Id, Key, Label, Margin, Pos2, Rect, Response,
-    RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, TextWrapMode, Ui, Vec2,
-    WidgetInfo, WidgetText, pos2,
-    text::{CCursor, CCursorRange},
-    text_edit::TextEditState,
-    vec2,
+    Align, Align2, Area, Color32, FontId, Frame, Id, Label, Margin, Pos2, Rect, Response, RichText,
+    Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2, WidgetInfo, WidgetText,
+    pos2, vec2,
 };
 use glam::Vec3;
 
 use super::history_list::capitalised;
+use super::name_box::{NameBox, Typing};
 use super::swatches::Swatches;
-use super::{BACKDROP, MARGIN, PANEL_GAP, length_box, move_strip};
+use super::{MARGIN, PANEL_GAP, length_box, move_strip, panel};
 use crate::kernel::protocol::{BodyId, Merged, Names, PartId, PartOf};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
@@ -189,7 +187,7 @@ pub fn show(
     // Before its size is known, it would be moved over to make room for more than it takes.
     let area = Area::new(list_id()).constrain(false);
     let area = area.fixed_pos(room.min).show(ctx, |ui| {
-        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
+        let frame = panel();
         frame.inner_margin(PADDING).show(ui, |ui| {
             ui.set_width(WIDTH);
             title(ui, objects.bodies.len());
@@ -261,15 +259,13 @@ fn open_part(ui: &Ui, part: Option<PartId>) {
     ui.data_mut(|data| data.insert_temp(list_id().with("part"), part));
 }
 
-/// A name that is being typed.
+/// Something that a name is being typed for.
 #[derive(Clone, Debug)]
 struct Naming {
     body: BodyId,
     /// Which part of that it is for, unless it is for all of it.
     part: Option<PartId>,
-    typed: String,
-    /// The last pass that it was shown in, once it has been.
-    shown_in: Option<u64>,
+    name: NameBox,
 }
 
 impl Naming {
@@ -278,7 +274,7 @@ impl Naming {
     }
 
     fn is_new(&self) -> bool {
-        self.shown_in.is_none()
+        self.name.is_new()
     }
 
     fn of(ctx: &egui::Context) -> Option<Self> {
@@ -296,48 +292,23 @@ impl Naming {
     /// A box to type it in, which Escape leaves as it was. Returns what to call something that has
     /// another title now, which was given to it or is automatic.
     fn show(&self, ui: &mut Ui, space: Rect, (title, is_given): (&str, bool)) -> Option<String> {
-        let mut typed = self.typed.clone();
         let space = Rect::from_center_size(space.center(), vec2(space.width() - 12.0, 24.0));
-        let edit = TextEdit::singleline(&mut typed)
-            .id(name_id(self.body, self.part))
-            .font(FontId::proportional(NAME_SIZE))
-            .char_limit(LONGEST_NAME)
-            .align(Align2::LEFT_CENTER);
-        let shown = ui.scope(|ui| {
-            length_box::outline_boxes(ui);
-            ui.put(space, edit)
-        });
-        let edit = shown.inner;
-        let pass = ui.ctx().cumulative_pass_nr();
-        if self.is_new() {
-            // All of the old name is selected, to be typed over.
-            let end = CCursor::new(typed.chars().count());
-            let mut state = TextEditState::load(ui.ctx(), edit.id).unwrap_or_default();
-            let all = CCursorRange::two(CCursor::new(0), end);
-            state.cursor.set_char_range(Some(all));
-            state.store(ui.ctx(), edit.id);
-            edit.request_focus();
-        }
-        if self.is_new() || edit.has_focus() {
-            Naming {
-                typed,
-                shown_in: Some(pass),
-                ..self.clone()
+        let id = name_id(self.body, self.part);
+        let name = match self.name.show(ui, space, id, (NAME_SIZE, LONGEST_NAME)) {
+            Typing::GoesOn(name) => {
+                Naming {
+                    name,
+                    ..self.clone()
+                }
+                .keep(ui.ctx());
+                return None;
             }
-            .keep(ui.ctx());
-            return None;
-        }
+            Typing::Left => String::from(title),
+            Typing::Done(name) => name,
+        };
         Naming::end(ui.ctx());
-        let is_left = ui.input(|input| input.key_pressed(Key::Escape));
-        // Something clicked further down takes the focus once this has been drawn, which would never
-        // be told as losing it. What was typed before the list was closed is not wanted any more.
-        let was_typed_in = self.shown_in.is_some_and(|last| last + 1 == pass);
-        if !was_typed_in || is_left {
-            return None;
-        }
-        let name = typed.trim();
         let is_same = name == title || name.is_empty() && !is_given;
-        (!is_same).then(|| name.to_owned())
+        (!is_same).then_some(name)
     }
 }
 
@@ -350,8 +321,7 @@ pub fn start_naming(ctx: &egui::Context, body: BodyId, names: &Names) {
     Naming {
         body,
         part: None,
-        typed: title_of(names, body, names.given.get(&body)),
-        shown_in: None,
+        name: NameBox::new(title_of(names, body, names.given.get(&body))),
     }
     .keep(ctx);
 }
@@ -555,8 +525,7 @@ impl Row<'_> {
                 Naming {
                     body: self.body,
                     part: Some(part.id),
-                    typed: name,
-                    shown_in: None,
+                    name: NameBox::new(name),
                 }
                 .keep(ui.ctx());
             }

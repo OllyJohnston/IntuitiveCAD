@@ -3,7 +3,9 @@
 use egui::{Align2, Key, Vec2};
 use glam::DVec2;
 
-use super::{BACKDROP, CORNER_WIDTH, MARGIN, PANEL_GAP, notices, take_escape, to_color};
+use super::{
+    CORNER_WIDTH, MARGIN, PANEL_GAP, notices, panel, raised_button, take_escape, to_color,
+};
 use crate::units::LengthUnit;
 use crate::viewport::axes::Axis;
 use crate::viewport::floor_contact::FloorContact;
@@ -69,9 +71,7 @@ impl WorkspacePanel {
                     Vec2::new(-MARGIN - CORNER_WIDTH - PANEL_GAP, MARGIN),
                 )
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(BACKDROP)
-                        .corner_radius(8)
+                    panel()
                         .inner_margin(PADDING)
                         .show(ui, |ui| self.controls(ui, workspace, bodies));
                 });
@@ -83,7 +83,7 @@ impl WorkspacePanel {
             .anchor(Align2::RIGHT_TOP, Vec2::new(-MARGIN, MARGIN))
             .show(ctx, |ui| {
                 let button = egui::Button::new("Workspace").selected(self.is_open);
-                ui.add_sized(Vec2::new(CORNER_WIDTH, BUTTON_HEIGHT), button)
+                raised_button(ui, Vec2::new(CORNER_WIDTH, BUTTON_HEIGHT), button)
             })
             .inner
     }
@@ -557,7 +557,7 @@ mod tests {
             rig.screen.settle(&mut |ctx| {
                 rig.panel.show(ctx, &mut rig.workspace, &rig.bodies);
                 let (mut tools, past) = (toolbar::Tools::default(), Past::default());
-                toolbar::show(ctx, &mut tools, &past, &[], WorkPlane::XY, unit);
+                toolbar::show(ctx, &mut tools, &past, WorkPlane::XY, unit);
                 compass::show(ctx, status, &mut rig.workspace.grid);
             });
             let ids = [

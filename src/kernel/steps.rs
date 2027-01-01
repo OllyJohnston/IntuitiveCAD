@@ -299,6 +299,7 @@ fn shape_after(command: &KernelCommand, bodies: &Bodies) -> Result<Option<Shape>
         | KernelCommand::NewProject
         | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
+        | KernelCommand::OpenExample { .. }
         | KernelCommand::SaveProject { .. }
         | KernelCommand::Spare(_)
         | KernelCommand::Undo

@@ -28,6 +28,8 @@ use crate::cut_list::stock::Cuts;
 use crate::digging::row::Drilling;
 use crate::digging::{self, Digging, Finder, Grasp, HoleWork};
 use crate::edging::Edging;
+use crate::export::{self, Export, Format};
+use crate::files;
 use crate::frame_stats::FrameStats;
 use crate::gpu::{self, Acquired, Gpu, InitError, WindowSurface};
 use crate::kernel::protocol::{
@@ -39,9 +41,9 @@ use crate::merger::Merger;
 use crate::mirror_image::MirrorImage;
 use crate::mitring::Mitring;
 use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover, length_objection};
-use crate::paper::{self, PDF_FILES, Paper};
+use crate::paper;
 use crate::pivot::Pivot;
-use crate::project::{Errand, Now, Project, Reply, Wish};
+use crate::project::{self, Errand, Now, Project, Reply, Wish};
 use crate::recent::Recent;
 use crate::redraw::{NextRedraw, event_needs_redraw};
 use crate::repeating::{self, Repeating};
@@ -77,8 +79,8 @@ use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
     cut_list, cut_outline, cut_strip, draw_strip, edge_marks, edge_numbers, floor_tags,
     history_list, hole_strip, measure_lines, merge_strip, mirror_strip, mitre_marks, move_arrows,
-    move_strip, notices, repeat_strip, shape_strip, size_handles, stats_readout, toolbar,
-    trace_marks,
+    move_strip, notices, project_menu, repeat_strip, shape_strip, shortcuts, size_handles,
+    stats_readout, toolbar, trace_marks,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -139,7 +141,7 @@ const PULL_REACH: f64 = 10.0;
 const PAPER_SQUARES: f64 = 2.0;
 
 /// What the files of projects are called in the windows for choosing one, and their names end with.
-const PROJECT_FILES: (&str, &[&str]) = ("IntuitiveCAD project", &["icad"]);
+const PROJECT_FILES: (&str, &[&str]) = ("IntuitiveCAD project", &[project::ENDING]);
 
 /// Wakes the app to go on with what was being done elsewhere.
 #[derive(Debug)]
@@ -150,7 +152,9 @@ pub enum AppEvent {
     CutListReady,
     /// The window for choosing a file is closed again.
     FileChosen(Option<PathBuf>),
-    CutListSaved(paper::Outcome),
+    /// These are to go in the file chosen for them, if any was.
+    ToExport(Format, Vec<BodyId>, Option<PathBuf>),
+    Exported(export::Outcome),
 }
 
 /// The application before and after its window exists.
@@ -251,8 +255,12 @@ impl ApplicationHandler<AppEvent> for App {
                 session.file_chosen(path);
                 true
             }
-            AppEvent::CutListSaved(outcome) => {
-                session.paper.hear(outcome, Instant::now());
+            AppEvent::ToExport(format, bodies, chosen) => {
+                session.export_to(format, bodies, chosen);
+                true
+            }
+            AppEvent::Exported(outcome) => {
+                session.export.hear(outcome, Instant::now());
                 true
             }
         };
@@ -363,7 +371,7 @@ struct Session {
     /// What the window is called.
     title: String,
     /// Something for the whole project that waits until nothing is being typed or dragged.
-    wish: Option<Wish>,
+    put_off: Option<project_menu::Ask>,
     /// Whether the app is to close.
     is_over: bool,
     bodies: Bodies<GpuMesh>,
@@ -408,7 +416,9 @@ struct Session {
     materials: MaterialPanel,
     swatches: Swatches,
     cut_list: CutList,
-    paper: Paper,
+    export: Export,
+    /// What the cut list was for, before it was asked for to be exported.
+    scope_before: Option<Scope>,
     /// Whether to start typing a new size as soon as the strip is there.
     enter_sizes: bool,
     marker: Marker,
@@ -481,7 +491,7 @@ impl Session {
             project: Project::default(),
             recent,
             title: String::new(),
-            wish: None,
+            put_off: None,
             is_over: false,
             bodies: Bodies::default(),
             tools: Tools::default(),
@@ -512,7 +522,8 @@ impl Session {
             materials: MaterialPanel::default(),
             swatches,
             cut_list,
-            paper: Paper::default(),
+            export: Export::default(),
+            scope_before: None,
             enter_sizes: false,
             marker: Marker::default(),
             focus: None,
@@ -589,6 +600,7 @@ impl Session {
                 Some(Outcome::Failed(kind)) => self.tools.shape = Some(kind),
                 None => {}
             }
+            self.export.hear_kernel(&result, Instant::now());
             self.mover.hear(&result);
             self.merger.hear(&result);
             self.finder.hear(&result);
@@ -706,6 +718,8 @@ impl Session {
         self.tools.shape = None;
         self.preview = None;
         self.selection.clear();
+        self.export.never_mind();
+        self.cut_list.scope = self.scope_before.take().unwrap_or(self.cut_list.scope);
         self.mover = Mover::default();
         self.anchor = None;
         self.goals.clear();
@@ -737,24 +751,81 @@ impl Session {
     }
 
     /// Does something for the whole project, once nothing is being typed or dragged any more.
-    fn grant(&mut self, wish: Wish) {
+    fn grant(&mut self, ask: project_menu::Ask) {
+        use project_menu::Ask;
         self.window.request_redraw();
         if self.navigator.is_gripping() || ui::finish_typing(self.egui.egui_ctx()) {
-            self.wish = Some(wish);
+            self.put_off = Some(ask);
             return;
         }
-        self.wish = None;
-        self.keep_edit();
-        egui::Popup::close_all(self.egui.egui_ctx());
-        let now = now(&self.past, &self.setup, &self.kernel);
-        if let Some(errand) = self.project.wish(wish, now) {
-            self.run_errand(errand);
+        // Those have nothing to do with what is being made.
+        let is_aside = matches!(ask, Ask::ClearRecent | Ask::Wish(Wish::Rename(_)));
+        if !is_aside {
+            self.keep_edit();
+            egui::Popup::close_all(self.egui.egui_ctx());
         }
+        match ask {
+            Ask::Wish(wish) => {
+                let now = now(&self.past, &self.setup, &self.kernel);
+                if let Some(errand) = self.project.wish(wish, now) {
+                    self.run_errand(errand);
+                }
+            }
+            Ask::Export(format) => self.start_export(format),
+            Ask::ClearRecent => self.recent.clear(),
+        }
+    }
+
+    /// Exports whatever is selected, or else everything.
+    fn start_export(&mut self, format: Format) {
+        if self.export.is_busy() {
+            return;
+        }
+        if self.export.ask(format) {
+            let bodies = exported(&self.bodies, &self.selection);
+            let name = self.file_name_for(format);
+            let is_asked = self.ask_for_file(format.files(), move |dialog| {
+                let chosen = dialog.set_file_name(name).save_file();
+                AppEvent::ToExport(format, bodies, chosen)
+            });
+            if !is_asked {
+                self.export_to(format, Vec::new(), None);
+            }
+        } else {
+            let scope = if self.selection.all().is_empty() {
+                Scope::All
+            } else {
+                Scope::Selected
+            };
+            self.scope_before = Some(mem::replace(&mut self.cut_list.scope, scope));
+        }
+    }
+
+    /// Has the kernel save those in the file that was chosen, if any was.
+    fn export_to(&mut self, format: Format, bodies: Vec<BodyId>, chosen: Option<PathBuf>) {
+        let path = chosen.map(|path| format.with_ending(path));
+        let command = path.and_then(|path| {
+            self.export.write(&path);
+            format.command(bodies, path)
+        });
+        match command {
+            Some(command) => self.kernel.send(command),
+            None => {
+                let outcome = export::Outcome::NotChosen;
+                self.export.hear(outcome, Instant::now());
+            }
+        }
+    }
+
+    /// What to call a file unless the user would rather call it something else.
+    fn file_name_for(&self, format: Format) -> String {
+        let (_, endings) = format.files();
+        format!("{}.{}", self.project.name(), endings[0])
     }
 
     /// Closes the app, unless there is something to ask first.
     fn close(&mut self) {
-        self.grant(Wish::Close);
+        self.grant(project_menu::Ask::Wish(Wish::Close));
         if !self.is_over {
             // The question would not be seen.
             self.window.set_minimized(false);
@@ -778,13 +849,15 @@ impl Session {
         if title != self.title {
             self.window.set_title(&title);
             self.title = title;
+            // The button says the same.
+            self.window.request_redraw();
         }
     }
 
     /// Goes on from whatever the user had to be told or asked.
     fn reply(&mut self, reply: Reply) {
         self.project.dismiss();
-        self.paper.dismiss();
+        self.export.dismiss();
         let now = now(&self.past, &self.setup, &self.kernel);
         if let Some(errand) = self.project.reply(reply, now) {
             self.run_errand(errand);
@@ -808,8 +881,16 @@ impl Session {
                 self.is_over = true;
             }
             Errand::LeaveApp => self.is_over = true,
+            Errand::Rename { from, to } => {
+                let renamed = files::rename(&from, &to).map(|()| {
+                    self.recent.forget(&from);
+                    self.recent.add(&to);
+                    to
+                });
+                self.project.renamed(renamed);
+            }
             Errand::AskWhereToSave => {
-                let name = self.project.name();
+                let name = format!("{}.{}", self.project.name(), project::ENDING);
                 self.ask_for_project(|dialog| dialog.set_file_name(name).save_file());
             }
             Errand::AskWhatToOpen => self.ask_for_project(FileDialog::pick_file),
@@ -828,6 +909,14 @@ impl Session {
 
     /// Asks where to save the cut list as it is now, and does so.
     fn save_cut_list(&mut self) {
+        if self.cut_list.is_empty() {
+            let outcome = export::Outcome::Failed {
+                what: "There is no cut list to save".into(),
+                why: "None of the objects has to be cut from anything.".into(),
+            };
+            self.export.hear(outcome, Instant::now());
+            return;
+        }
         let handout = Handout {
             name: self.project.name(),
             date: Local::now().format("%-d %B %Y").to_string(),
@@ -836,13 +925,14 @@ impl Session {
             cuts: self.setup.cuts.clone(),
             scope: self.cut_list.scope,
         };
-        let is_asked = self.ask_for_file(PDF_FILES, move |dialog| {
-            let name = format!("{}.pdf", handout.name);
+        let name = self.file_name_for(Format::CutList);
+        let is_asked = self.ask_for_file(Format::CutList.files(), move |dialog| {
             let chosen = dialog.set_file_name(name).save_file();
-            AppEvent::CutListSaved(paper::save(&handout, chosen, paper::open))
+            AppEvent::Exported(paper::save(&handout, chosen, paper::open))
         });
         if !is_asked {
-            self.paper.hear(paper::Outcome::NotChosen, Instant::now());
+            let outcome = export::Outcome::NotChosen;
+            self.export.hear(outcome, Instant::now());
         }
     }
 
@@ -1723,15 +1813,22 @@ impl Session {
         let (mut listed, mut part, mut on_object) = (None, None, None);
         let mut chosen = None;
         let (mut is_edit_done, mut is_row_done) = (false, false);
-        let (mut wish, mut reply) = (None, None);
-        let mut clears_recent = false;
+        let (mut on_project, mut reply) = (None, None);
         let mut on_materials = material_panel::Shown::default();
         let material_subject = MaterialPanel::is_open(&ctx).then(|| self.material_subject());
         let material_subject = material_subject.flatten();
-        let notice = self.project.notice().or_else(|| self.paper.notice());
-        let message = self.paper.message(Instant::now());
+        let notice = self.project.notice().or_else(|| self.export.notice());
+        let message = self.export.message(Instant::now());
+        let exports = project_menu::Exports {
+            selected: self.selection.all().len(),
+            all: self.bodies.meshes().len(),
+            is_busy: self.export.is_busy(),
+        };
         let mut is_to_save = false;
         let recent = self.recent.others(self.project.path());
+        let is_unsaved = self
+            .project
+            .is_unsaved(now(&self.past, &self.setup, &self.kernel));
         let is_carrying = self.navigator.is_carrying();
         let mut cut_from = Vec::new();
         self.support.follow(&self.bodies);
@@ -1754,6 +1851,7 @@ impl Session {
             if self.navigator.is_dragging() {
                 self.menu.close(ctx);
             }
+            shortcuts::show(ctx);
             // Each press of Escape does the first of these that it can: puts back what is being
             // dragged, ends typing, closes a list, puts a tool away, closes the panel, closes the
             // history, ends moving, resizing or turning, lets go of what is selected, and stops selecting.
@@ -1800,14 +1898,35 @@ impl Session {
             self.panel
                 .show(ctx, &mut self.setup.sheet, self.bodies.contacts());
             let unit = self.setup.sheet.unit;
-            let bar = toolbar::show(ctx, &mut self.tools, &self.past, &recent, followed, unit);
+            let project = project_menu::Shown {
+                name: &self.project.name(),
+                path: self.project.path(),
+                is_unsaved,
+                recent: &recent,
+                exports,
+            };
+            let menu;
+            (menu, on_project) = project_menu::show(ctx, project);
+            let is_told_in_list =
+                self.tools.show_cut_list && self.export.format() == Format::CutList;
+            if let Some((words, left)) = &message {
+                if let Some(left) = left {
+                    ctx.request_repaint_after(*left);
+                }
+                if !is_told_in_list {
+                    project_menu::tell(ctx, menu, words);
+                }
+            }
+            let bar = toolbar::show(ctx, &mut self.tools, &self.past, followed, unit);
             self.setup.show_heights = self.tools.show_heights;
             asked = bar.asked;
-            wish = bar.wish;
-            clears_recent = bar.clears_recent;
             let bar = bar.rect;
             let is_measuring = self.panel.show_stats;
-            let stats = is_measuring.then(|| stats_readout::show(ctx, summary));
+            let corner = if is_measuring {
+                stats_readout::show(ctx, summary, menu)
+            } else {
+                menu
+            };
             let viewport = size.as_dvec2();
             sheet = Sheet {
                 workspace: self.setup.sheet,
@@ -2140,6 +2259,9 @@ impl Session {
             if can_copy && ui::is_pressed_with_ctrl(ctx, egui::Key::D) {
                 chosen = Some(Choice::Duplicate);
             }
+            if can_copy && ui::is_pressed(ctx, egui::Key::F2) {
+                chosen = Some(Choice::Rename);
+            }
 
             let cursor = cursor.filter(|&cursor| ui::is_over_viewport(ctx, cursor));
             pointing = sheet.pointed_at(
@@ -2220,7 +2342,7 @@ impl Session {
             covered = f64::from((screen.bottom() - bar.top()) * ctx.pixels_per_point());
             let room = screen.with_max_y(strip.top());
             let list = self.tools.show_history.then(|| {
-                let room = history_list::room(screen, stats, [bar, strip]);
+                let room = history_list::room(screen, corner, [bar, strip]);
                 history_list::show(ctx, &self.past, unit, room)
             });
             if let Some(list) = &list {
@@ -2245,30 +2367,30 @@ impl Session {
             });
             let compass = ctx.memory(|memory| memory.area_rect(compass::compass_id()));
             let compass = compass.filter(|_| self.tools.show_cut_list);
-            let cutting = compass.map(|compass| {
-                let left = list.as_ref().map(|list| list.area);
-                let room = cut_list::room(screen, compass, [bar, strip], left);
-                let (list, cuts) = (&mut self.cut_list, &mut self.setup.cuts);
+            if self.tools.show_cut_list || self.export.is_waiting() {
+                let (list, cuts) = (&mut self.cut_list, &self.setup.cuts);
                 follow_with(list, cuts, &self.bodies, &self.selection, &self.past);
-                is_to_save |= self.paper.starts(list.is_up_to_date());
-                let message = message.as_ref().map(|(message, left)| {
-                    if let Some(left) = left {
-                        ctx.request_repaint_after(*left);
-                    }
-                    message.as_str()
-                });
+                let is_there = list.is_up_to_date() && !self.kernel.is_busy();
+                if self.export.is_waiting() && is_there {
+                    self.export.go_on();
+                    is_to_save = true;
+                }
+            }
+            let cutting = compass.map(|compass| {
+                let beside = list.as_ref().map_or(menu, |list| list.area);
+                let room = cut_list::room(screen, compass, [bar, strip], beside);
+                let (list, cuts) = (&mut self.cut_list, &mut self.setup.cuts);
+                let message = message.as_ref().filter(|_| is_told_in_list);
+                let message = message.map(|(message, _)| message.as_str());
                 cut_list::show(ctx, list, cuts, pointed_out, unit, room, message)
             });
-            match &cutting {
-                Some(cutting) => {
-                    cut_from.clone_from(&cutting.pointed_at);
-                    if cutting.is_to_save {
-                        // From the next frame on, the list has whatever was just typed.
-                        self.paper.ask();
-                        ctx.request_repaint();
-                    }
+            if let Some(cutting) = &cutting {
+                cut_from.clone_from(&cutting.pointed_at);
+                if cutting.is_to_save {
+                    // From the next frame on, the list has whatever was just typed.
+                    self.export.ask(Format::CutList);
+                    ctx.request_repaint();
                 }
-                None => self.paper.never_mind(),
             }
             if let Some(objects) = &objects {
                 listed = objects.pointed_at.or(listed);
@@ -2603,12 +2725,17 @@ impl Session {
         }
         if is_to_save {
             self.save_cut_list();
+            self.cut_list.scope = self.scope_before.take().unwrap_or(self.cut_list.scope);
         }
-        if clears_recent {
-            self.recent.clear();
+        // A name just typed comes before whatever had to wait for that, which does not go on if the
+        // name cannot be: nobody would see why.
+        let put_off = self.put_off.take();
+        let is_rename = matches!(&on_project, Some(project_menu::Ask::Wish(Wish::Rename(_))));
+        if let Some(ask) = on_project {
+            self.grant(ask);
         }
-        if let Some(wish) = wish.or(self.wish.take()) {
-            self.grant(wish);
+        if let Some(ask) = put_off.filter(|_| !(is_rename && self.project.has_failed())) {
+            self.grant(ask);
         }
         self.follow_trials();
         self.follow_cut();
@@ -4153,12 +4280,9 @@ fn follow_with(
     selection: &Selection,
     past: &Past,
 ) {
-    let bodies: Vec<_> = match list.scope {
+    let bodies = match list.scope {
         Scope::All => shown.in_order_made().collect(),
-        Scope::Selected => {
-            let is_selected = |body: &BodyId| selection.all().iter().any(|own| own.body == *body);
-            shown.in_order_made().filter(is_selected).collect()
-        }
+        Scope::Selected => selected_of(shown, selection),
     };
     list.follow(&bodies, cuts, |bodies| {
         let parts = bodies
@@ -4166,6 +4290,20 @@ fn follow_with(
             .flat_map(|&body| cut_parts_of(shown, past, body));
         parts.collect()
     });
+}
+
+fn selected_of(shown: &Bodies<GpuMesh>, selection: &Selection) -> Vec<BodyId> {
+    let is_selected = |body: &BodyId| selection.all().iter().any(|own| own.body == *body);
+    shown.in_order_made().filter(is_selected).collect()
+}
+
+/// The bodies that are selected, or all of them if none is.
+fn exported(shown: &Bodies<GpuMesh>, selection: &Selection) -> Vec<BodyId> {
+    if selection.all().is_empty() {
+        shown.in_order_made().collect()
+    } else {
+        selected_of(shown, selection)
+    }
 }
 
 /// What a body has to be cut in, which for a merged one is each part of it. One that something was cut

@@ -5,136 +5,20 @@ use std::os::windows::process::CommandExt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use crate::cut_list::pages::Handout;
+use crate::export::{Format, Outcome, name_of};
 use crate::files::{replace, trouble};
 use crate::pdf::{self, Fonts};
-use crate::project::Notice;
-
-pub const PDF_FILES: (&str, &[&str]) = ("PDF document", &["pdf"]);
-const ENDING: &str = "pdf";
-/// How long to say that it is saved.
-const SAID_FOR: Duration = Duration::from_secs(8);
-
-/// What came of it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// The user would rather not after all.
-    NotChosen,
-    /// Under this name.
-    Saved(String),
-    Failed {
-        what: String,
-        why: String,
-    },
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum Stage {
-    #[default]
-    Idle,
-    /// Until the cut list is worked out.
-    Wanted,
-    Working,
-    Saved {
-        name: String,
-        until: Instant,
-    },
-    Failed {
-        what: String,
-        why: String,
-    },
-}
-
-/// How far that has got.
-#[derive(Debug, Default)]
-pub struct Paper {
-    stage: Stage,
-}
-
-impl Paper {
-    pub fn ask(&mut self) {
-        if self.stage != Stage::Working {
-            self.stage = Stage::Wanted;
-        }
-    }
-
-    /// Whether it is time to start, which it then is no more.
-    pub fn starts(&mut self, is_worked_out: bool) -> bool {
-        let starts = is_worked_out && self.stage == Stage::Wanted;
-        if starts {
-            self.stage = Stage::Working;
-        }
-        starts
-    }
-
-    /// Forgets what was asked for if nothing has come of it yet.
-    pub fn never_mind(&mut self) {
-        if self.stage == Stage::Wanted {
-            self.stage = Stage::Idle;
-        }
-    }
-
-    pub fn hear(&mut self, outcome: Outcome, now: Instant) {
-        self.stage = match outcome {
-            Outcome::NotChosen => Stage::Idle,
-            Outcome::Saved(name) => Stage::Saved {
-                name,
-                until: now + SAID_FOR,
-            },
-            Outcome::Failed { what, why } => Stage::Failed { what, why },
-        };
-    }
-
-    pub fn notice(&self) -> Option<Notice> {
-        match &self.stage {
-            Stage::Working => Some(Notice::Wait),
-            Stage::Failed { what, why } => Some(Notice::Failure {
-                what: what.clone(),
-                why: why.clone(),
-            }),
-            Stage::Idle | Stage::Wanted | Stage::Saved { .. } => None,
-        }
-    }
-
-    /// Goes on from [`Notice::Failure`].
-    pub fn dismiss(&mut self) {
-        if matches!(self.stage, Stage::Failed { .. }) {
-            self.stage = Stage::Idle;
-        }
-    }
-
-    /// What to say next to the button, and for how much longer if that is not for good.
-    pub fn message(&self, now: Instant) -> Option<(String, Option<Duration>)> {
-        match &self.stage {
-            Stage::Wanted => Some(("Working it out…".into(), None)),
-            Stage::Saved { name, until } => {
-                let left = until.checked_duration_since(now);
-                let left = left.filter(|left| !left.is_zero())?;
-                Some((format!("Saved as {name}"), Some(left)))
-            }
-            _ => None,
-        }
-    }
-}
 
 /// Saves it in a file, if any is `chosen`, and has that opened with `open`. This takes a moment.
 pub fn save(handout: &Handout, chosen: Option<PathBuf>, open: impl FnOnce(&Path)) -> Outcome {
-    let Some(mut path) = chosen else {
+    let Some(path) = chosen else {
         return Outcome::NotChosen;
     };
-    let has_ending = path
-        .extension()
-        .is_some_and(|own| own.eq_ignore_ascii_case(ENDING));
-    if !has_ending {
-        path.add_extension(ENDING);
-    }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let failed = |why| Outcome::Failed {
-        what: format!("{name} could not be saved"),
-        why,
-    };
+    let path = Format::CutList.with_ending(path);
+    let name = name_of(&path);
+    let failed = |why| Outcome::failed(&name, why);
     // Nobody could go on if this never gave an answer.
     let file = panic::catch_unwind(AssertUnwindSafe(|| {
         let fonts = Fonts::new();
@@ -149,7 +33,7 @@ pub fn save(handout: &Handout, chosen: Option<PathBuf>, open: impl FnOnce(&Path)
         return failed(trouble(&error, "The folder is no longer there."));
     }
     open(&path);
-    Outcome::Saved(name.into_owned())
+    Outcome::Saved(name)
 }
 
 /// Opens a file with whatever the user has for those.
@@ -239,43 +123,5 @@ mod tests {
             why: "Windows does not allow it there.".into(),
         };
         assert_eq!(saved(&folder.path().join("Bookcase.pdf")), (failed, None));
-    }
-
-    #[test]
-    fn it_waits_for_the_cut_list_and_then_says_how_it_went() {
-        let now = Instant::now();
-        let mut paper = Paper::default();
-        assert!(!paper.starts(true));
-        paper.ask();
-        assert!(!paper.starts(false));
-        assert!(paper.message(now).is_some() && paper.notice().is_none());
-        assert!(paper.starts(true) && !paper.starts(true));
-        assert_eq!(paper.notice(), Some(Notice::Wait));
-
-        paper.hear(Outcome::Saved("Bookcase.pdf".into()), now);
-        assert_eq!(paper.notice(), None);
-        let (said, left) = paper.message(now).expect("a message");
-        assert_eq!(
-            (said.as_str(), left),
-            ("Saved as Bookcase.pdf", Some(SAID_FOR))
-        );
-        assert_eq!(paper.message(now + SAID_FOR), None);
-
-        let (what, why) = (
-            "It could not be saved".to_owned(),
-            "The disk is full.".to_owned(),
-        );
-        let failure = Notice::Failure {
-            what: what.clone(),
-            why: why.clone(),
-        };
-        paper.hear(Outcome::Failed { what, why }, now);
-        assert_eq!(paper.notice(), Some(failure));
-        paper.dismiss();
-        assert_eq!(paper.notice(), None);
-
-        paper.ask();
-        paper.never_mind();
-        assert!(!paper.starts(true));
     }
 }

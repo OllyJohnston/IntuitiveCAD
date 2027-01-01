@@ -106,8 +106,7 @@ mod tests {
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
                 let past = Past::default();
-                let bar =
-                    toolbar::show(ctx, &mut self.tools, &past, &[], self.plane, self.unit).rect;
+                let bar = toolbar::show(ctx, &mut self.tools, &past, self.plane, self.unit).rect;
                 let Some(kind) = self.tools.shape else {
                     return;
                 };

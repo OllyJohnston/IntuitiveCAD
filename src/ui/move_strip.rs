@@ -418,7 +418,7 @@ mod tests {
                     beside.show(ctx, |ui| ui.add(DragValue::new(number)));
                 }
                 let (mut tools, past) = (Tools::default(), Past::default());
-                let bar = toolbar::show(ctx, &mut tools, &past, &[], WorkPlane::XY, self.unit).rect;
+                let bar = toolbar::show(ctx, &mut tools, &past, WorkPlane::XY, self.unit).rect;
                 let place = Place {
                     position: self.position,
                     point: self.point,

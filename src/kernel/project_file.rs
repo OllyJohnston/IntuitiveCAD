@@ -130,7 +130,7 @@ pub fn read_copy(path: &Path) -> Outcome<Copied> {
     parse(&file)
 }
 
-fn parse(file: &[u8]) -> Outcome<Copied> {
+pub fn parse(file: &[u8]) -> Outcome<Copied> {
     let damaged = |error: serde_json::Error| {
         log::warn!(error:%; "Project file could not be read");
         UNREADABLE

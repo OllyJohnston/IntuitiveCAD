@@ -20,7 +20,7 @@ const TIP_WIDTH: f32 = 230.0;
 
 const LIT: Color32 = Color32::from_rgb(245, 246, 250);
 const UNLIT: Color32 = Color32::from_rgb(150, 153, 162);
-const ON_FILL: Color32 = Color32::from_rgb(46, 66, 112);
+pub const ON_FILL: Color32 = Color32::from_rgb(46, 66, 112);
 const ON_EDGE: Color32 = Color32::from_rgb(96, 132, 210);
 const IMPOSSIBLE: Color32 = Color32::from_rgb(78, 80, 88);
 const HOVER_FILL: Color32 = Color32::from_rgb(48, 50, 57);
@@ -29,9 +29,6 @@ const KEY_FILL: Color32 = Color32::from_rgb(52, 55, 64);
 /// Everything on the toolbar, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
-    New,
-    Open,
-    Save,
     Select,
     Undo,
     Redo,

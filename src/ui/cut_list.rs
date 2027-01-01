@@ -1,8 +1,8 @@
 //! The panel that shows how to cut every part from sheets or lengths.
 
 use egui::{
-    Align, Area, Button, Color32, FontId, Frame, Galley, Id, Label, Layout, Painter, PointerButton,
-    Pos2, Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2,
+    Align, Area, Button, Color32, FontId, Galley, Id, Label, Layout, Painter, PointerButton, Pos2,
+    Rect, RichText, Role, ScrollArea, Sense, Stroke, StrokeKind, TextWrapMode, Ui, Vec2,
     WidgetInfo, WidgetText, pos2, vec2,
 };
 use glam::DVec2;
@@ -12,7 +12,7 @@ use super::counter::{self, Counter};
 use super::icons::{Accent, Icon};
 use super::length_box;
 use super::move_strip::type_in_next;
-use super::{BACKDROP, MARGIN, PANEL_GAP, blue_tick};
+use super::{GOOD, PANEL_GAP, blue_tick, panel};
 use crate::cut_list::hatching::hatches;
 use crate::cut_list::kind::{Across, Kind};
 use crate::cut_list::layout::{Place, Reason, Size};
@@ -74,7 +74,6 @@ const LIT_FILL: Color32 = Color32::from_rgb(38, 52, 92);
 const LIT_EDGE: Color32 = Color32::from_rgb(255, 170, 70);
 /// Of whatever the user puts somewhere.
 const MOVED_EDGE: Color32 = Color32::from_rgb(77, 184, 240);
-const GOOD: Color32 = Color32::from_rgb(126, 200, 130);
 const BAD: Color32 = Color32::from_rgb(255, 120, 110);
 
 /// How close to the top or bottom of the list something is held for that to scroll, in points, and by
@@ -187,7 +186,7 @@ pub fn show(
     // Before its size is known, it would be moved over to make room for more than it takes.
     let area = Area::new(panel_id()).constrain(false);
     let area = area.fixed_pos(room.min).show(ctx, |ui| {
-        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
+        let frame = panel();
         frame.inner_margin(PADDING).show(ui, |ui| {
             ui.set_width(width);
             title(ui, &mut list.scope);
@@ -247,10 +246,10 @@ pub fn show(
     }
 }
 
-/// Where on the screen the panel may go: at the right, beside the list at the left if that is open,
+/// Where on the screen the panel may go: at the right, `beside` whatever is furthest in at the left,
 /// below the compass or beside it in a low window, and above the `bars` along the bottom.
-pub fn room(screen: Rect, compass: Rect, bars: [Rect; 2], list: Option<Rect>) -> Rect {
-    let left = list.map_or(screen.left() + MARGIN, |list| list.right() + PANEL_GAP);
+pub fn room(screen: Rect, compass: Rect, bars: [Rect; 2], beside: Rect) -> Rect {
+    let left = beside.right() + PANEL_GAP;
     let across = |right: f32| (right - FULL_WIDTH).max(left)..right;
     super::object_list::room_across(screen, compass, bars, across)
 }
@@ -1815,15 +1814,17 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, crate::ui::SMALLEST_WINDOW);
         let bar = Rect::from_min_max(pos2(20.0, 352.0), pos2(820.0, 400.0));
         let compass = Rect::from_min_max(pos2(632.0, 50.0), pos2(828.0, 290.0));
-        let list = Rect::from_min_max(pos2(12.0, 12.0), pos2(260.0, 340.0));
-        for list in [None, Some(list)] {
-            let room = room(screen, compass, [bar, bar], list);
+        let project = Rect::from_min_size(pos2(12.0, 12.0), vec2(196.0, 28.0));
+        let list = Rect::from_min_max(pos2(12.0, 48.0), pos2(260.0, 340.0));
+        for beside in [project, list] {
+            let room = room(screen, compass, [bar, bar], beside);
             assert!(
                 screen.contains_rect(room) && room.width() > 280.0,
                 "{room:?}"
             );
-            assert!(!room.intersects(compass) && !room.intersects(bar));
-            assert!(list.is_none_or(|list| !room.intersects(list)));
+            for other in [compass, bar, beside] {
+                assert!(!room.intersects(other), "{room:?} {other:?}");
+            }
             let mut rig = Rig::bookcase();
             rig.screen.size = screen.size();
             rig.room = room;

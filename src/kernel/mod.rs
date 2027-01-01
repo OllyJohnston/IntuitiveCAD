@@ -12,7 +12,7 @@ mod even_sides;
 mod holes;
 pub mod modeler;
 mod parts;
-mod project_file;
+pub mod project_file;
 pub mod protocol;
 mod raised;
 mod remake;

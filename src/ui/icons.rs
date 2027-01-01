@@ -16,10 +16,8 @@ const PLANE_FILL: f32 = 0.45;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
-    /// A sheet of paper with a corner folded over.
-    Paper,
-    Folder,
-    Disk,
+    /// Three lines, as on any button that opens a menu.
+    Menu,
     /// The usual arrow of a mouse.
     Pointer,
     /// An arrow that turns back on itself.
@@ -57,9 +55,7 @@ impl Icon {
             color,
         };
         match self {
-            Self::Paper => pen.paper(),
-            Self::Folder => pen.folder(),
-            Self::Disk => pen.disk(),
+            Self::Menu => pen.menu(),
             Self::Pointer => pen.pointer(),
             Self::Undo => pen.turning_arrow(|x| x),
             Self::Redo => pen.turning_arrow(|x| GRID - x),
@@ -151,55 +147,10 @@ impl Pen<'_> {
             .circle_filled(self.at(center), radius * self.unit(), self.color);
     }
 
-    fn paper(self) {
-        let around = [
-            (14.0, 2.5),
-            (5.0, 2.5),
-            (5.0, 21.5),
-            (19.0, 21.5),
-            (19.0, 7.5),
-            (14.0, 2.5),
-            (14.0, 7.5),
-            (19.0, 7.5),
-        ];
-        self.line(&around, LINE_WIDTH);
-    }
-
-    /// Open towards the viewer.
-    fn folder(self) {
-        let back = [
-            (2.5, 19.5),
-            (2.5, 4.5),
-            (8.5, 4.5),
-            (11.0, 7.5),
-            (18.5, 7.5),
-            (18.5, 11.0),
-        ];
-        self.line(&back, LINE_WIDTH);
-        let front = [
-            (2.5, 19.5),
-            (6.5, 11.0),
-            (21.5, 11.0),
-            (17.5, 19.5),
-            (2.5, 19.5),
-        ];
-        self.line(&front, LINE_WIDTH);
-    }
-
-    fn disk(self) {
-        let around = [
-            (3.5, 3.5),
-            (16.5, 3.5),
-            (20.5, 7.5),
-            (20.5, 20.5),
-            (3.5, 20.5),
-            (3.5, 3.5),
-        ];
-        self.line(&around, LINE_WIDTH);
-        let shutter = [(8.0, 3.5), (8.0, 8.5), (15.0, 8.5), (15.0, 3.5)];
-        self.line(&shutter, LINE_WIDTH);
-        let label = [(7.0, 20.5), (7.0, 13.5), (17.0, 13.5), (17.0, 20.5)];
-        self.line(&label, LINE_WIDTH);
+    fn menu(self) {
+        for y in [6.0, 12.0, 18.0] {
+            self.line(&[(3.0, y), (21.0, y)], LINE_WIDTH);
+        }
     }
 
     fn pointer(self) {
@@ -373,10 +324,8 @@ mod tests {
 
     use super::*;
 
-    const ALL: [Icon; 22] = [
-        Icon::Paper,
-        Icon::Folder,
-        Icon::Disk,
+    const ALL: [Icon; 20] = [
+        Icon::Menu,
         Icon::Pointer,
         Icon::Undo,
         Icon::Redo,

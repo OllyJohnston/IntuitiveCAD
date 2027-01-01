@@ -393,7 +393,7 @@ fn rows(
         row(Some(Choice::Mitre(face)), "Mitre end", "");
     }
     row(Some(Choice::Material), "Material", material);
-    row(Some(Choice::Rename), "Rename", "");
+    row(Some(Choice::Rename), "Rename", "F2");
     row(Some(Choice::Repeat), "Repeat", "");
     let (mirror, aside) = match side {
         Side::Unknown => (None, "Not on a side"),

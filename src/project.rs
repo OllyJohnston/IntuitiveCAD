@@ -3,12 +3,15 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
+use crate::files::objection_to;
 use crate::kernel::protocol::{
     Found, KernelCommand, KernelResult, Past, RowState, SpareCommand, SpareNews, StepId,
 };
 use crate::setup::Setup;
 
 const UNNAMED: &str = "Untitled";
+/// What the name of a project file ends with.
+pub const ENDING: &str = "icad";
 const NOT_THERE: &str =
     "It has been moved, renamed or deleted, so it is no longer in the list of recent projects.";
 const NO_SPARE: &str = "No recovery copy could be made";
@@ -20,18 +23,20 @@ pub enum Wish {
     /// To choose any file to open.
     Open,
     OpenFile(PathBuf),
+    /// To start from a copy of the example of this name.
+    OpenExample(String),
     Save,
     SaveAs,
+    /// To call the project, and the file that it is in, something else.
+    Rename(String),
     Close,
 }
 
-/// What leaves the project behind.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Leaving {
-    New,
-    Open,
-    OpenFile(PathBuf),
-    Close,
+impl Wish {
+    /// Whether it leaves the project behind.
+    fn is_leaving(&self) -> bool {
+        !matches!(self, Self::Save | Self::SaveAs | Self::Rename(_))
+    }
 }
 
 /// What to do with changes that are not in the file, or with a copy that has some.
@@ -49,6 +54,11 @@ pub enum Errand {
     AskWhereToSave,
     AskWhatToOpen,
     Send(KernelCommand),
+    /// Calls the file something else, which [`Project::renamed`] has to be told of.
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
     CloseApp,
     /// Closes the app before it is known what there is to lose, so any spare copy stays.
     LeaveApp,
@@ -103,13 +113,13 @@ enum Stage {
     #[default]
     Working,
     /// Whether to save the changes first.
-    Asking(Leaving),
-    /// Where to save it, and what for.
-    Naming(Option<Leaving>),
-    Saving(PathBuf, Option<Leaving>),
+    Asking(Wish),
+    /// Where to save it, and what is to come after that.
+    Naming(Option<Wish>),
+    Saving(PathBuf, Option<Wish>),
     Choosing,
-    /// `None` for a new one.
-    Opening(Option<PathBuf>),
+    /// Something that will be called this.
+    Opening(String),
     /// Whether to go on from this copy.
     Offering(Found),
     Recovering(Found),
@@ -132,6 +142,8 @@ struct Spare {
 #[derive(Debug, Default)]
 pub struct Project {
     path: Option<PathBuf>,
+    /// What it is called for as long as it is in no file, if it was given a name.
+    given: Option<String>,
     saved: Kept,
     /// Whether it came from a spare copy, and what its own file has is anyone's guess.
     is_recovered: bool,
@@ -145,7 +157,8 @@ impl Project {
     }
 
     pub fn name(&self) -> String {
-        name_of(self.path())
+        let given = self.given.clone().filter(|_| self.path.is_none());
+        given.unwrap_or_else(|| name_of(self.path()))
     }
 
     pub fn is_unsaved(&self, now: Now<'_>) -> bool {
@@ -203,38 +216,94 @@ impl Project {
     }
 
     pub fn wish(&mut self, wish: Wish, now: Now<'_>) -> Option<Errand> {
-        let is_renaming = wish == Wish::SaveAs;
-        let leaving = match wish {
-            Wish::Save | Wish::SaveAs => None,
-            Wish::New => Some(Leaving::New),
-            Wish::Open => Some(Leaving::Open),
-            Wish::OpenFile(path) => Some(Leaving::OpenFile(path)),
-            Wish::Close => Some(Leaving::Close),
-        };
-        match (&mut self.stage, leaving) {
-            (Stage::Working | Stage::Telling { .. }, None) => {
-                let path = self.path.clone().filter(|_| !is_renaming);
-                Some(self.save(path, None, now))
-            }
-            (Stage::Working | Stage::Telling { .. }, Some(leaving)) => self.leave(leaving, now),
-            (Stage::Asking(asked), Some(Leaving::Close)) => {
-                *asked = Leaving::Close;
+        match (&mut self.stage, wish) {
+            (Stage::Working | Stage::Telling { .. }, wish) => self.see_to(wish, now),
+            (Stage::Asking(asked), Wish::Close) => {
+                *asked = Wish::Close;
                 None
             }
-            (Stage::Saving(_, then), Some(leaving)) => {
-                *then = Some(leaving);
+            // It is being saved already.
+            (Stage::Saving(..), Wish::Save | Wish::SaveAs) => None,
+            (Stage::Saving(_, then), wish) => {
+                *then = Some(wish);
                 None
             }
             // There is nothing left of the project to lose.
-            (Stage::Opening(_), Some(Leaving::Close)) => Some(Errand::CloseApp),
-            (Stage::Offering(_) | Stage::Recovering(_), Some(Leaving::Close)) => {
-                Some(Errand::LeaveApp)
-            }
+            (Stage::Opening(_), Wish::Close) => Some(Errand::CloseApp),
+            (Stage::Offering(_) | Stage::Recovering(_), Wish::Close) => Some(Errand::LeaveApp),
             _ => None,
         }
     }
 
-    fn save(&mut self, path: Option<PathBuf>, then: Option<Leaving>, now: Now<'_>) -> Errand {
+    /// Goes ahead with something, unless that would lose any changes.
+    fn see_to(&mut self, wish: Wish, now: Now<'_>) -> Option<Errand> {
+        if wish.is_leaving() && (now.is_busy || self.is_unsaved(now)) {
+            self.stage = Stage::Asking(wish);
+            return None;
+        }
+        self.go(wish, now)
+    }
+
+    fn go(&mut self, wish: Wish, now: Now<'_>) -> Option<Errand> {
+        let (stage, errand) = match wish {
+            Wish::Save => return Some(self.save(self.path.clone(), None, now)),
+            Wish::SaveAs => return Some(self.save(None, None, now)),
+            Wish::Rename(name) => return self.rename(&name),
+            Wish::New => {
+                let empty = Errand::Send(KernelCommand::NewProject);
+                (Stage::Opening(UNNAMED.into()), empty)
+            }
+            Wish::OpenFile(path) => {
+                let name = name_of(Some(&path));
+                let open = Errand::Send(KernelCommand::OpenProject { path });
+                (Stage::Opening(name), open)
+            }
+            Wish::OpenExample(name) => {
+                let open = KernelCommand::OpenExample { name: name.clone() };
+                (Stage::Opening(name), Errand::Send(open))
+            }
+            Wish::Open => (Stage::Choosing, Errand::AskWhatToOpen),
+            Wish::Close => (Stage::Working, Errand::CloseApp),
+        };
+        self.stage = stage;
+        Some(errand)
+    }
+
+    /// Gives the project another name, unless there is none or that cannot be.
+    fn rename(&mut self, name: &str) -> Option<Errand> {
+        let name = name.trim();
+        // The ending is not part of it, but may well be typed.
+        let name = match name.rsplit_once('.') {
+            Some((name, ending)) if ending.eq_ignore_ascii_case(ENDING) => name.trim_end(),
+            _ => name,
+        };
+        if name.is_empty() || name == self.name() {
+            return None;
+        }
+        if let Some(why) = objection_to(name) {
+            self.renamed(Err(why.into()));
+            return None;
+        }
+        let Some(from) = self.path.clone() else {
+            self.given = Some(name.into());
+            return None;
+        };
+        let to = from.with_file_name(format!("{name}.{ENDING}"));
+        Some(Errand::Rename { from, to })
+    }
+
+    /// Takes note of where the file of the project is now, or why it could not be renamed.
+    pub fn renamed(&mut self, outcome: Result<PathBuf, String>) {
+        match outcome {
+            Ok(path) => self.path = Some(path),
+            Err(why) => {
+                let what = format!("{} could not be renamed", self.name());
+                self.stage = Stage::Telling { what, why };
+            }
+        }
+    }
+
+    fn save(&mut self, path: Option<PathBuf>, then: Option<Wish>, now: Now<'_>) -> Errand {
         let Some(path) = path else {
             self.stage = Stage::Naming(then);
             return Errand::AskWhereToSave;
@@ -244,36 +313,10 @@ impl Project {
         Errand::Send(KernelCommand::SaveProject { path, setup })
     }
 
-    /// Goes on to something else, unless that would lose any changes.
-    fn leave(&mut self, leaving: Leaving, now: Now<'_>) -> Option<Errand> {
-        if now.is_busy || self.is_unsaved(now) {
-            self.stage = Stage::Asking(leaving);
-            return None;
-        }
-        Some(self.go(leaving))
-    }
-
-    fn go(&mut self, leaving: Leaving) -> Errand {
-        let (stage, errand) = match leaving {
-            Leaving::New => {
-                let empty = Errand::Send(KernelCommand::NewProject);
-                (Stage::Opening(None), empty)
-            }
-            Leaving::OpenFile(path) => {
-                let open = KernelCommand::OpenProject { path: path.clone() };
-                (Stage::Opening(Some(path)), Errand::Send(open))
-            }
-            Leaving::Open => (Stage::Choosing, Errand::AskWhatToOpen),
-            Leaving::Close => (Stage::Working, Errand::CloseApp),
-        };
-        self.stage = stage;
-        errand
-    }
-
     /// Goes on from [`Notice::Unsaved`] or [`Notice::Spare`].
     pub fn reply(&mut self, reply: Reply, now: Now<'_>) -> Option<Errand> {
-        let leaving = match &self.stage {
-            Stage::Asking(leaving) => leaving.clone(),
+        let wish = match &self.stage {
+            Stage::Asking(wish) => wish.clone(),
             Stage::Offering(found) => {
                 let found = found.clone();
                 return Some(self.answer_offer(reply, found));
@@ -281,8 +324,8 @@ impl Project {
             _ => return None,
         };
         match reply {
-            Reply::Save => Some(self.save(self.path.clone(), Some(leaving), now)),
-            Reply::Discard => Some(self.go(leaving)),
+            Reply::Save => Some(self.save(self.path.clone(), Some(wish), now)),
+            Reply::Discard => self.go(wish, now),
             Reply::Cancel | Reply::Recover => {
                 self.stage = Stage::Working;
                 None
@@ -300,9 +343,14 @@ impl Project {
         to_spare(command)
     }
 
+    /// Whether the user is being told that something went wrong.
+    pub fn has_failed(&self) -> bool {
+        matches!(self.stage, Stage::Telling { .. })
+    }
+
     /// Goes on from [`Notice::Failure`].
     pub fn dismiss(&mut self) {
-        if matches!(self.stage, Stage::Telling { .. }) {
+        if self.has_failed() {
             self.stage = Stage::Working;
         }
     }
@@ -311,7 +359,7 @@ impl Project {
     pub fn chosen(&mut self, path: Option<PathBuf>, now: Now<'_>) -> Option<Errand> {
         match (mem::take(&mut self.stage), path) {
             (Stage::Naming(then), Some(path)) => Some(self.save(Some(path), then, now)),
-            (Stage::Choosing, Some(path)) => Some(self.go(Leaving::OpenFile(path))),
+            (Stage::Choosing, Some(path)) => self.go(Wish::OpenFile(path), now),
             _ => None,
         }
     }
@@ -326,7 +374,7 @@ impl Project {
                 let Stage::Saving(_, then) = mem::take(&mut self.stage) else {
                     return None;
                 };
-                self.leave(then?, now)
+                self.see_to(then?, now)
             }
             KernelResult::ProjectOpened {
                 path,
@@ -335,12 +383,17 @@ impl Project {
                 ..
             } => {
                 let kept = Now { setup, ..now }.kept();
+                let given = match mem::take(&mut self.stage) {
+                    Stage::Opening(name) => Some(name),
+                    _ => None,
+                };
                 let mut spare = mem::take(&mut self.spare);
                 if !is_saved {
                     spare.of = Some((path.clone(), kept.clone()));
                 }
                 *self = Self {
                     path: path.clone(),
+                    given,
                     saved: kept,
                     is_recovered: !is_saved,
                     spare,
@@ -384,8 +437,8 @@ impl Project {
             (Stage::Saving(path, _), "SaveProject") => {
                 format!("{} could not be saved", name_of(Some(path)))
             }
-            (Stage::Opening(path), "OpenProject" | "NewProject") => {
-                format!("{} could not be opened", name_of(path.as_deref()))
+            (Stage::Opening(name), "OpenProject" | "OpenExample" | "NewProject") => {
+                format!("{name} could not be opened")
             }
             (Stage::Recovering(found), "RecoverSpare") => {
                 format!(
@@ -478,6 +531,10 @@ mod tests {
             with!(self, wish, wish)
         }
 
+        fn rename(&mut self, name: &str) -> Option<Errand> {
+            self.wish(Wish::Rename(name.into()))
+        }
+
         fn reply(&mut self, reply: Reply) -> Option<Errand> {
             with!(self, reply, reply)
         }
@@ -551,6 +608,11 @@ mod tests {
         Errand::Send(KernelCommand::OpenProject { path })
     }
 
+    fn example(name: &str) -> Errand {
+        let name = name.into();
+        Errand::Send(KernelCommand::OpenExample { name })
+    }
+
     fn spare(command: SpareCommand) -> Errand {
         Errand::Send(KernelCommand::Spare(command))
     }
@@ -571,11 +633,12 @@ mod tests {
 
     const NEW: Errand = Errand::Send(KernelCommand::NewProject);
     /// What each way of leaving the project does once nothing would be lost.
-    fn leaving() -> [(Wish, Errand); 4] {
+    fn leaving() -> [(Wish, Errand); 5] {
         [
             (Wish::New, NEW),
             (Wish::Open, Errand::AskWhatToOpen),
             (Wish::OpenFile(CHAIR.into()), open(CHAIR)),
+            (Wish::OpenExample("Bookcase".into()), example("Bookcase")),
             (Wish::Close, Errand::CloseApp),
         ]
     }
@@ -601,6 +664,90 @@ mod tests {
         rig.is_saved(CHAIR);
         assert_eq!(rig.title(), "Chair - IntuitiveCAD");
         assert_eq!(rig.wish(Wish::Save), Some(save(CHAIR)));
+    }
+
+    #[test]
+    fn a_name_given_before_the_first_save_is_kept_for_it() {
+        let mut rig = Rig::default();
+        assert_eq!(rig.rename("  Tool rack "), None);
+        assert_eq!(rig.title(), "Tool rack - IntuitiveCAD", "nothing to lose");
+        rig.edit();
+        rig.wish(Wish::Save);
+        assert_eq!(rig.project.name(), "Tool rack");
+        rig.chosen(Some(BENCH));
+        rig.is_saved(BENCH);
+        assert_eq!(rig.project.name(), "Garden bench", "as the user saved it");
+        rig.wish(Wish::New);
+        rig.is_opened(None);
+        assert_eq!(rig.project.name(), "Untitled");
+    }
+
+    #[test]
+    fn renaming_a_saved_project_renames_its_file_and_saves_nothing() {
+        let mut rig = Rig::saved();
+        rig.edit();
+        let (from, to) = (BENCH.into(), PathBuf::from("C:/Work/Bench v1.2.icad"));
+        let errand = Errand::Rename {
+            from,
+            to: to.clone(),
+        };
+        assert_eq!(rig.rename("Bench v1.2.ICAD"), Some(errand));
+        rig.project.renamed(Ok(to));
+        assert_eq!(rig.title(), "Bench v1.2 • IntuitiveCAD");
+        assert_eq!(rig.wish(Wish::Save), Some(save("C:/Work/Bench v1.2.icad")));
+        // While that goes on, the next name waits for it.
+        assert_eq!(rig.rename("Chair"), None);
+        let from = "C:/Work/Bench v1.2.icad";
+        let errand = Errand::Rename {
+            from: from.into(),
+            to: CHAIR.into(),
+        };
+        assert_eq!(rig.is_saved(from), Some(errand));
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_leaves_the_old_one() {
+        let mut rig = Rig::saved();
+        for same in ["", "  ", "Garden bench"] {
+            assert_eq!(rig.rename(same), None);
+            assert_eq!(rig.project.notice(), None);
+        }
+        for mut rig in [rig, Rig::default()] {
+            let before = rig.project.name();
+            assert_eq!(rig.rename("../Chair"), None);
+            assert!(matches!(
+                rig.project.notice(),
+                Some(Notice::Failure { what, .. }) if what == format!("{before} could not be renamed")
+            ));
+            assert_eq!(rig.project.name(), before);
+            assert!(rig.project.has_failed());
+        }
+        let mut rig = Rig::saved();
+        rig.rename("Chair");
+        rig.project.renamed(Err("There is one already.".into()));
+        assert!(rig.project.notice().is_some());
+        rig.project.dismiss();
+        assert_eq!(rig.title(), "Garden bench - IntuitiveCAD");
+    }
+
+    #[test]
+    fn an_example_is_opened_as_a_copy_that_has_its_name() {
+        let mut rig = Rig::saved();
+        let wish = Wish::OpenExample("Bookcase".into());
+        assert_eq!(rig.wish(wish.clone()), Some(example("Bookcase")));
+        rig.is_opened(None);
+        assert_eq!(rig.title(), "Bookcase - IntuitiveCAD");
+        assert_eq!(rig.project.path(), None);
+        rig.edit();
+        assert_eq!(rig.wish(Wish::Save), Some(Errand::AskWhereToSave));
+        rig.chosen(None);
+        rig.wish(wish);
+        rig.reply(Reply::Discard);
+        rig.fails("OpenExample");
+        assert!(matches!(
+            rig.project.notice(),
+            Some(Notice::Failure { what, .. }) if what == "Bookcase could not be opened"
+        ));
     }
 
     #[test]

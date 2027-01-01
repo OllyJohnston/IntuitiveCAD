@@ -1,7 +1,6 @@
 //! Holds every solid and how it came to be, and carries out one command at a time on them.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::iter;
 use std::mem;
 use std::path::PathBuf;
@@ -26,6 +25,8 @@ use super::shape::{Outcome, Shape, check_length, explain};
 use super::spares::Spares;
 use super::steps::{Bodies, Body, Drawn, Made, apply, drafts, draw, inputs, try_out, work_out};
 use super::timeline::{Timeline, Trouble};
+use crate::examples;
+use crate::files::{replace, trouble};
 use crate::setup::Setup;
 use crate::units::LengthUnit;
 use crate::viewport::changes::{Size, taken_up};
@@ -282,6 +283,11 @@ impl Modeler {
             KernelCommand::OpenProject { path } => {
                 let (setup, timeline) = project_file::read(&path)?;
                 Ok(self.replace(Some(path), true, setup, timeline))
+            }
+            KernelCommand::OpenExample { name } => {
+                let copied = project_file::parse(examples::file(&name)?)?;
+                let setup = copied.setup();
+                Ok(self.replace(None, true, setup, copied.history))
             }
             KernelCommand::SaveProject { path, setup } => {
                 project_file::write(&path, &setup, &self.timeline)?;
@@ -880,7 +886,10 @@ fn updated(before: &Bodies, after: &Bodies) -> Vec<Updated> {
 }
 
 fn save(path: PathBuf, file: &[u8]) -> Outcome<KernelResult> {
-    fs::write(&path, file).map_err(|error| explain(error.into()))?;
+    replace(&path, file).map_err(|error| {
+        log::warn!(error:%; "Objects could not be saved");
+        trouble(&error, "The folder is no longer there.")
+    })?;
     Ok(KernelResult::ExportComplete { path })
 }
 
@@ -2180,6 +2189,17 @@ mod tests {
     }
 
     #[test]
+    fn an_example_opens_as_a_project_that_is_in_no_file() {
+        let mut modeler = Modeler::default();
+        let mut open =
+            |name: &str| modeler.execute(KernelCommand::OpenExample { name: name.into() });
+        let (path, _, bodies, next) = opened(open("Bookcase"));
+        assert_eq!(path, None);
+        assert!(!bodies.is_empty() && bodies.iter().all(|&body| body < next));
+        assert_refused(open("Nothing"));
+    }
+
+    #[test]
     fn a_file_that_is_gone_is_told_apart_from_a_drive_that_is_not_connected() {
         let folder = tempfile::tempdir().expect("a folder");
         let mut modeler = Modeler::default();
@@ -2252,7 +2272,7 @@ mod tests {
     fn a_project_that_cannot_be_opened_leaves_the_one_there_alone() {
         let folder = tempfile::tempdir().expect("a folder");
         let path = folder.path().join("Bench.icad");
-        fs::write(&path, "half a file").expect("written");
+        std::fs::write(&path, "half a file").expect("written");
         let mut modeler = edited();
         let (before, past) = (model(&modeler), modeler.past());
         assert_refused(modeler.execute(KernelCommand::OpenProject { path }));

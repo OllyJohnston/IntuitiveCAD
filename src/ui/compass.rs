@@ -8,7 +8,7 @@ use glam::{DMat3, DVec3};
 
 use super::tool_button::{ARROW_ROOM, arrow};
 use super::workspace_panel::BUTTON_HEIGHT;
-use super::{CORNER_WIDTH, MARGIN, PANEL_GAP, length_box, to_color};
+use super::{CORNER_WIDTH, MARGIN, PANEL_GAP, length_box, panel, to_color};
 use crate::grid::{Grid, SIZE_LIMITS};
 use crate::units::LengthUnit;
 use crate::viewport::axes::{Axis, UNDERSIDE_COLOR, WorkPlane};
@@ -97,9 +97,10 @@ pub fn show(ctx: &egui::Context, status: ViewStatus, grid: &mut Grid) -> Option<
     egui::Area::new(compass_id())
         .anchor(Align2::RIGHT_TOP, Vec2::new(-MARGIN, TOP))
         .show(ctx, |ui| {
-            egui::Frame::new()
+            // A shadow would show through, as more can be seen behind it than behind the others.
+            panel()
                 .fill(BACKDROP)
-                .corner_radius(8)
+                .shadow(egui::Shadow::NONE)
                 .inner_margin(PADDING)
                 .show(ui, |ui| {
                     ui.set_width(WIDTH);

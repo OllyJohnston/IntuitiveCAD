@@ -1,11 +1,11 @@
 //! What the strips above the toolbar have in common: where they sit, and how Tab reaches them.
 
 use egui::{
-    Align2, Area, Button, FocusDirection, Frame, Id, Key, Modifiers, Popup, Rect, Response, Ui,
-    UiBuilder, Vec2,
+    Align2, Area, Button, FocusDirection, Id, Key, Modifiers, Popup, Rect, Response, Ui, UiBuilder,
+    Vec2,
 };
 
-use super::{BACKDROP, PANEL_GAP, length_box, to_color};
+use super::{PANEL_GAP, length_box, panel, to_color};
 use crate::viewport::guides::OVERHANG_COLOR;
 
 const PADDING: i8 = 8;
@@ -68,7 +68,7 @@ pub fn show<R>(
     let rise = ctx.content_rect().bottom() - toolbar.top() + PANEL_GAP;
     let area = Area::new(id).anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -rise));
     let shown = area.show(ctx, |ui| {
-        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
+        let frame = panel();
         let shown = frame.inner_margin(PADDING).show(ui, |ui| {
             if let Some(reason) = failure {
                 ui.colored_label(to_color(OVERHANG_COLOR), reason);

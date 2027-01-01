@@ -1,24 +1,20 @@
-//! The list above the Open button: the latest projects, or any other file.
+//! The lists beside the project menu: the latest projects, and the examples.
 
 use std::path::PathBuf;
 
 use egui::text::LayoutJob;
-use egui::{Button, FontId, ScrollArea, TextFormat, TextStyle, TextWrapMode, Ui};
+use egui::{Button, FontId, Response, ScrollArea, TextFormat, TextStyle, TextWrapMode, Ui};
 
-use super::icons::Icon;
-use super::toolbar::{icon_space, paint_row_icon};
 use crate::recent::Entry;
 
 pub const WIDTH: f32 = 262.0;
-/// What the toolbar and all of the list but the projects take up of the height of the window.
+/// What the project button and all of the list but the projects take up of the height of the window.
 const OTHER_ROOM: f32 = 150.0;
 const FOLDER_SIZE: f32 = 11.0;
 const CUT: char = '…';
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Chosen {
-    /// To look for a file.
-    Browse,
     Project(PathBuf),
     /// To empty the list.
     Clear,
@@ -26,21 +22,10 @@ pub enum Chosen {
 
 pub fn rows(ui: &mut Ui, recent: &[Entry]) -> Option<Chosen> {
     let mut chosen = None;
-    let browse = Button::new((icon_space(), "Browse…")).shortcut_text("Ctrl+O");
-    let browse = ui.add(browse);
-    paint_row_icon(ui, &browse, Icon::Folder);
-    if browse.clicked() {
-        chosen = Some(Chosen::Browse);
-    }
-    ui.separator();
-    let height = ui.ctx().content_rect().height() - OTHER_ROOM;
-    ScrollArea::vertical().max_height(height).show(ui, |ui| {
+    scrolled(ui, |ui| {
         for entry in recent {
             let words = described(ui, entry);
-            let row = ui.add(Button::new(words).wrap_mode(TextWrapMode::Extend));
-            if row.gained_focus() {
-                row.scroll_to_me(None);
-            }
+            let row = row(ui, Button::new(words));
             if row.on_hover_text(entry.path.to_string_lossy()).clicked() {
                 chosen = Some(Chosen::Project(entry.path.clone()));
             }
@@ -55,6 +40,37 @@ pub fn rows(ui: &mut Ui, recent: &[Entry]) -> Option<Chosen> {
         ui.close();
     }
     chosen
+}
+
+/// The same list of things that come with the app, which are always there.
+pub fn fixed_rows(ui: &mut Ui, names: impl Iterator<Item = &'static str>) -> Option<&'static str> {
+    let mut chosen = None;
+    scrolled(ui, |ui| {
+        for name in names {
+            if row(ui, Button::new(name)).clicked() {
+                chosen = Some(name);
+                ui.close();
+            }
+        }
+    });
+    chosen
+}
+
+/// As much of a list as there is room for, and the rest by scrolling.
+fn scrolled(ui: &mut Ui, rows: impl FnOnce(&mut Ui)) {
+    let height = ui.ctx().content_rect().height() - OTHER_ROOM;
+    // Otherwise it would scroll long before there is no more room.
+    let list = ScrollArea::vertical().min_scrolled_height(height);
+    list.max_height(height).show(ui, rows);
+}
+
+/// One that comes into sight when the keys get to it.
+fn row(ui: &mut Ui, button: Button<'_>) -> Response {
+    let row = ui.add(button.wrap_mode(TextWrapMode::Extend));
+    if row.gained_focus() {
+        row.scroll_to_me(None);
+    }
+    row
 }
 
 /// The name of a project, and beneath that its folder, each on a line of its own.

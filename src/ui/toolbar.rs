@@ -1,18 +1,15 @@
 //! Toolbar along the bottom, for the tools and switches used while working.
 
 use egui::{
-    Align2, Atom, Button, CornerRadius, Event, Key, Modifiers, Popup, PopupCloseBehavior, Rect,
-    RectAlign, Response, RichText, Sense, Ui, Vec2,
+    Align2, Atom, Button, CornerRadius, Event, Key, Popup, PopupCloseBehavior, Rect, RectAlign,
+    Response, RichText, Sense, Ui, Vec2,
 };
 
 use super::history_list::describe_turn;
 use super::icons::{Accent, Icon};
-use super::open_list::{self, Chosen};
 use super::tool_button::{self, Hint, Tool, icon_list, switch, text_list};
-use super::{BACKDROP, is_pressed, length_box, notices, owns_keyboard, went_down};
+use super::{is_pressed, length_box, owns_keyboard, panel};
 use crate::kernel::protocol::{KernelCommand, Past, Turn};
-use crate::project::Wish;
-use crate::recent::Entry;
 use crate::shape_maker::ShapeKind;
 use crate::snap::{STEP_LIMITS, Snap, Step};
 use crate::units::LengthUnit;
@@ -28,12 +25,23 @@ const LOCK_KEY: Key = Key::L;
 const SNAP_KEY: Key = Key::N;
 const SIZES_KEY: Key = Key::M;
 const HEIGHTS_KEY: Key = Key::F;
+/// What is there with a key of its own, and the one key that the view has.
+pub const KEYS: [(Key, &str); 11] = [
+    (SELECT_KEY, "Select"),
+    (BOX_KEY, "Box"),
+    (CYLINDER_KEY, "Cylinder"),
+    (HISTORY_KEY, "History"),
+    (OBJECTS_KEY, "Objects"),
+    (CUT_LIST_KEY, "Cut list"),
+    (LOCK_KEY, "Lock the plane"),
+    (SNAP_KEY, "Snap"),
+    (Key::G, "Stay above floor"),
+    (SIZES_KEY, "Show sizes"),
+    (HEIGHTS_KEY, "Floor heights"),
+];
 const PADDING: i8 = 6;
 /// Between one button and the next, in points.
 const SPACING: f32 = 4.0;
-/// The same in a window with hardly room for all of the buttons, and how wide that still is.
-const TIGHT_SPACING: f32 = 3.0;
-const NARROW: f32 = 900.0;
 /// The space taken up by the line between two groups of tools.
 const DIVIDER_WIDTH: f32 = 5.0;
 const ROW_ICON_SIZE: f32 = 20.0;
@@ -120,26 +128,18 @@ pub struct Bar {
     pub rect: Rect,
     /// Undo or Redo, once for each time.
     pub asked: Vec<KernelCommand>,
-    /// What is to happen to the whole project.
-    pub wish: Option<Wish>,
-    /// Whether to forget the projects that were open before.
-    pub clears_recent: bool,
 }
 
-/// Draws the toolbar and applies any changes made with it. `recent` is what the Open button offers.
-/// `followed` is the plane that suits the
+/// Draws the toolbar and applies any changes made with it. `followed` is the plane that suits the
 /// view, for when none is locked.
 pub fn show(
     ctx: &egui::Context,
     tools: &mut Tools,
     past: &Past,
-    recent: &[Entry],
     followed: WorkPlane,
     unit: LengthUnit,
 ) -> Bar {
     let mut asked = turn_keys(ctx);
-    let mut clears_recent = false;
-    let mut wish = file_keys(ctx);
     if is_pressed(ctx, HISTORY_KEY) {
         tools.show_history = !tools.show_history;
     }
@@ -172,8 +172,6 @@ pub fn show(
     if is_pressed(ctx, HEIGHTS_KEY) {
         tools.show_heights = !tools.show_heights;
     }
-    let is_narrow = ctx.content_rect().width() < NARROW;
-    let spacing = if is_narrow { TIGHT_SPACING } else { SPACING };
     let corners = CornerRadius {
         nw: 8,
         ne: 8,
@@ -182,19 +180,12 @@ pub fn show(
     let shown = egui::Area::new(toolbar_id())
         .anchor(Align2::CENTER_BOTTOM, Vec2::ZERO)
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(BACKDROP)
+            panel()
                 .corner_radius(corners)
                 .inner_margin(PADDING)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = spacing;
-                        match file_tools(ui, recent) {
-                            Some(FileAsk::Wish(asked)) => wish = Some(asked),
-                            Some(FileAsk::ClearRecent) => clears_recent = true,
-                            None => {}
-                        }
-                        divider(ui);
+                        ui.spacing_mut().item_spacing.x = SPACING;
                         select_tool(ui, tools);
                         divider(ui);
                         asked.extend(history_tools(ui, tools, past, unit));
@@ -212,78 +203,7 @@ pub fn show(
     Bar {
         rect: shown.response.rect,
         asked,
-        wish,
-        clears_recent,
     }
-}
-
-enum FileAsk {
-    Wish(Wish),
-    ClearRecent,
-}
-
-fn file_tools(ui: &mut Ui, recent: &[Entry]) -> Option<FileAsk> {
-    let new = Hint {
-        name: "New",
-        key: Some("Ctrl+N"),
-        purpose: "Starts a project with an empty sheet.",
-    };
-    let open = Hint {
-        name: "Open",
-        key: Some("Ctrl+O"),
-        purpose: if recent.is_empty() {
-            "Opens a project from its file."
-        } else {
-            "Lists your latest projects. The key goes straight to choosing a file."
-        },
-    };
-    let save = Hint {
-        name: "Save",
-        key: Some("Ctrl+S"),
-        purpose: "Keeps the project in its file. Ctrl+Shift+S keeps it under a new name.",
-    };
-    let mut button = |tool, icon, hint| tool_button::action(ui, tool, icon, true, hint);
-    let [new, open, save] = [
-        button(Tool::New, Icon::Paper, &new),
-        button(Tool::Open, Icon::Folder, &open),
-        button(Tool::Save, Icon::Disk, &save),
-    ];
-    if new.clicked() {
-        return Some(FileAsk::Wish(Wish::New));
-    }
-    if save.clicked() {
-        return Some(FileAsk::Wish(Wish::Save));
-    }
-    if recent.is_empty() {
-        return open.clicked().then_some(FileAsk::Wish(Wish::Open));
-    }
-    let shown = list(&open, PopupCloseBehavior::CloseOnClick)
-        .width(open_list::WIDTH)
-        .show(|ui| open_list::rows(ui, recent));
-    Some(match shown?.inner? {
-        Chosen::Browse => FileAsk::Wish(Wish::Open),
-        Chosen::Project(path) => FileAsk::Wish(Wish::OpenFile(path)),
-        Chosen::Clear => FileAsk::ClearRecent,
-    })
-}
-
-/// The keys for the same, which mean nothing to a text box, so typing does not stop them.
-fn file_keys(ctx: &egui::Context) -> Option<Wish> {
-    if notices::is_open(ctx) {
-        return None;
-    }
-    let with_shift = |modifiers: &Modifiers| modifiers.command && modifiers.shift && !modifiers.alt;
-    let keys = [
-        (Key::N, Wish::New),
-        (Key::O, Wish::Open),
-        (Key::S, Wish::Save),
-    ];
-    let mut pressed = keys
-        .into_iter()
-        .filter(|&(key, _)| went_down(ctx, key, Modifiers::command_only));
-    let is_renaming = went_down(ctx, Key::S, with_shift);
-    let wish = pressed.next().map(|(_, wish)| wish);
-    wish.or(is_renaming.then_some(Wish::SaveAs))
 }
 
 fn history_tools(
@@ -558,7 +478,7 @@ fn step_rows(ui: &mut Ui, snap: &mut Snap, unit: LengthUnit) {
 
 #[cfg(test)]
 mod tests {
-    use egui::{Shape, vec2};
+    use egui::{Modifiers, Shape, vec2};
 
     use super::*;
     use crate::kernel::protocol::{BodyId, Row, RowState, StepId};
@@ -572,9 +492,6 @@ mod tests {
         unit: LengthUnit,
         past: Past,
         asked: Vec<KernelCommand>,
-        wishes: Vec<Wish>,
-        recent: Vec<Entry>,
-        clears: usize,
     }
 
     impl Rig {
@@ -589,9 +506,6 @@ mod tests {
                 unit,
                 past: Past::default(),
                 asked: Vec::new(),
-                wishes: Vec::new(),
-                recent: Vec::new(),
-                clears: 0,
             };
             rig.with(|screen, ui| screen.settle(ui));
             rig
@@ -599,17 +513,8 @@ mod tests {
 
         fn with(&mut self, act: impl FnOnce(&mut Screen, &mut dyn FnMut(&egui::Context))) {
             act(&mut self.screen, &mut |ctx| {
-                let bar = show(
-                    ctx,
-                    &mut self.tools,
-                    &self.past,
-                    &self.recent,
-                    WorkPlane::XZ,
-                    self.unit,
-                );
-                self.clears += usize::from(bar.clears_recent);
+                let bar = show(ctx, &mut self.tools, &self.past, WorkPlane::XZ, self.unit);
                 self.asked.extend(bar.asked);
-                self.wishes.extend(bar.wish);
             });
         }
 
@@ -777,122 +682,12 @@ mod tests {
     }
 
     #[test]
-    fn the_project_has_three_buttons_and_the_usual_keys() {
-        let mut rig = Rig::new();
-        for tool in [Tool::New, Tool::Open, Tool::Save] {
-            rig.tap(tool);
-        }
-        assert_eq!(rig.wishes, [Wish::New, Wish::Open, Wish::Save]);
-        let ctrl = Modifiers::COMMAND;
-        for (key, modifiers, expected) in [
-            (Key::N, ctrl, Some(Wish::New)),
-            (Key::O, ctrl, Some(Wish::Open)),
-            (Key::S, ctrl, Some(Wish::Save)),
-            (Key::S, ctrl | Modifiers::SHIFT, Some(Wish::SaveAs)),
-            (Key::S, ctrl | Modifiers::ALT, None),
-            (Key::S, Modifiers::NONE, None),
-            (Key::O, Modifiers::NONE, None),
-        ] {
-            let mut rig = Rig::new();
-            rig.with(|screen, ui| screen.frame(vec![press(key, modifiers)], ui));
-            assert_eq!(rig.wishes, Vec::from_iter(expected), "{key:?}");
-            assert!(rig.tools.snap.is_on, "Ctrl+N is not N");
-        }
-    }
-
-    fn entry(name: &str, folder: &str) -> Entry {
-        Entry {
-            name: name.into(),
-            folder: folder.into(),
-            path: format!("C:/{folder}/{name}.icad").into(),
-        }
-    }
-
-    /// With two projects to choose from, and the list open.
-    fn listed() -> Rig {
-        let mut rig = Rig::new();
-        rig.recent = vec![entry("Bench", "Work"), entry("Chair", "Work")];
-        rig.with(|screen, ui| screen.settle(ui));
-        rig.tap(Tool::Open);
-        rig.with(|screen, ui| screen.settle(ui));
-        rig
-    }
-
-    #[test]
-    fn open_lists_the_latest_projects_once_there_are_any() {
-        let chair = Wish::OpenFile("C:/Work/Chair.icad".into());
-        for (words, wishes, clears) in [
-            ("Chair\nWork", vec![chair.clone()], 0),
-            ("Browse…", vec![Wish::Open], 0),
-            ("Clear this list", vec![], 1),
-        ] {
-            let mut rig = listed();
-            assert_eq!(rig.wishes, [], "nothing is chosen yet");
-            rig.click(words);
-            assert_eq!((rig.wishes.clone(), rig.clears), (wishes, clears));
-            rig.with(|screen, ui| screen.settle(ui));
-            assert!(!rig.screen.shows("Browse…"), "the list stays open");
-        }
-        // Pointing at one tells all of where it is.
-        let mut rig = listed();
-        let row = rig.screen.find("Chair\nWork", 0);
-        rig.with(|screen, ui| screen.hover(row, ui));
-        assert!(rig.screen.shows("C:/Work/Chair.icad"));
-        // The keys work as well, and Ctrl+O never needs the list.
-        let mut rig = listed();
-        (0..3).for_each(|_| rig.press(Key::ArrowDown));
-        rig.press(Key::Enter);
-        assert_eq!(rig.wishes, [chair]);
-        let mut rig = listed();
-        rig.press(Key::Escape);
-        rig.with(|screen, ui| screen.settle(ui));
-        assert!(!rig.screen.shows("Browse…"));
-        let open = press(Key::O, Modifiers::COMMAND);
-        rig.with(|screen, ui| screen.frame(vec![open], ui));
-        assert_eq!(rig.wishes, [Wish::Open]);
-    }
-
-    #[test]
-    fn the_list_of_projects_fits_every_window() {
-        let long = "A very long name for a project, as some people like to have";
-        let folder = r"D:\Somewhere\deep\down\in\a\great\many\folders\of\folders\Timber";
-        let mut rig = Rig::new();
-        rig.recent = (0..8).map(|_| entry(long, folder)).collect();
-        for size in [SMALLEST_WINDOW, vec2(1280.0, 800.0)] {
-            rig.screen.size = size;
-            rig.with(|screen, ui| screen.settle(ui));
-            rig.tap(Tool::Open);
-            rig.with(|screen, ui| screen.settle(ui));
-            let first = rig.screen.space_of("Browse…", 0);
-            let last = rig.screen.space_of("Clear this list", 0);
-            let bar = rig.screen.area(toolbar_id());
-            assert!(first.top() > 0.0 && last.bottom() < bar.top(), "{size:?}");
-            let rows = rig.screen.words.iter();
-            let mut rows = rows.filter(|(words, _)| words.contains("Timber"));
-            let (words, row) = rows.next().expect("a project").clone();
-            assert!(
-                words.starts_with("A very long") && words.contains("…\n…"),
-                "{words}"
-            );
-            assert!(row.width() < open_list::WIDTH, "{row:?}");
-            let shown = rig.screen.words.iter();
-            let shown = shown.filter(|(words, _)| words.contains("Timber")).count();
-            assert!(size.y < 500.0 || shown == 8);
-            rig.press(Key::Escape);
-        }
-    }
-
-    #[test]
-    fn a_project_can_be_saved_in_the_middle_of_typing() {
+    fn what_was_typed_so_far_can_be_entered_for_the_user() {
         let mut rig = Rig::new();
         rig.tap(Tool::Step);
         let own = rig.screen.find("Your own", 0) + vec2(70.0, 0.0);
         rig.with(|screen, ui| screen.click_at(own, ui));
         assert!(owns_keyboard(&rig.screen.ctx));
-        let save = press(Key::S, Modifiers::COMMAND);
-        rig.with(|screen, ui| screen.frame(vec![save], ui));
-        assert_eq!(rig.wishes, [Wish::Save]);
-        // What was typed so far has to be entered first.
         rig.type_in("0.5");
         assert!(finish_typing(&rig.screen.ctx));
         rig.with(|screen, ui| screen.frame(vec![], ui));
@@ -1194,7 +989,7 @@ mod tests {
         for events in [vec![], vec![], events] {
             screen.frame(events, &mut |ctx| {
                 let unit = LengthUnit::Millimetre;
-                show(ctx, &mut tools, &Past::default(), &[], WorkPlane::XY, unit);
+                show(ctx, &mut tools, &Past::default(), WorkPlane::XY, unit);
                 if while_typing {
                     egui::Window::new("Rename").show(ctx, |ui| {
                         ui.text_edit_singleline(&mut text).request_focus();

@@ -8,7 +8,7 @@ use egui::{
 };
 use glam::DVec3;
 
-use super::{BACKDROP, MARGIN, PANEL_GAP, listed, to_color};
+use super::{MARGIN, PANEL_GAP, listed, panel, to_color};
 use crate::kernel::protocol::{
     BodyId, Boolean, CutOut, HoleEdit, HoleRow, KernelCommand, Past, Row, RowState, StepId, Turn,
 };
@@ -55,13 +55,11 @@ pub struct Shown {
     pub asked: Option<KernelCommand>,
 }
 
-/// Where on the screen the list may go: down the left side, below the frame stats, and above
-/// whichever of the bars along the bottom reach that far across.
-pub fn room(screen: Rect, stats: Option<Rect>, bars: [Rect; 2]) -> Rect {
+/// Where on the screen the list may go: down the left side, below whatever else is in that corner,
+/// and above whichever of the bars along the bottom reach that far across.
+pub fn room(screen: Rect, corner: Rect, bars: [Rect; 2]) -> Rect {
     let mut room = screen.shrink(MARGIN);
-    if let Some(stats) = stats {
-        room.min.y = stats.bottom() + PANEL_GAP;
-    }
+    room.min.y = corner.bottom() + PANEL_GAP;
     let right = room.left() + WIDTH + 2.0 * f32::from(PADDING);
     for bar in bars.into_iter().filter(|bar| bar.left() < right) {
         room.max.y = room.bottom().min(bar.top() - PANEL_GAP);
@@ -73,7 +71,7 @@ pub fn room(screen: Rect, stats: Option<Rect>, bars: [Rect; 2]) -> Rect {
 pub fn show(ctx: &egui::Context, past: &Past, unit: LengthUnit, room: Rect) -> Shown {
     let (mut pointed_at, mut asked) = (None, None);
     let area = Area::new(list_id()).fixed_pos(room.min).show(ctx, |ui| {
-        let frame = Frame::new().fill(BACKDROP).corner_radius(8);
+        let frame = panel();
         frame.inner_margin(PADDING).show(ui, |ui| {
             ui.set_width(WIDTH);
             ui.label(RichText::new("History").strong().size(14.0));
@@ -458,6 +456,7 @@ fn describe(row: &Row, unit: LengthUnit) -> [String; 2] {
         KernelCommand::NewProject
         | KernelCommand::StartWith(_)
         | KernelCommand::OpenProject { .. }
+        | KernelCommand::OpenExample { .. }
         | KernelCommand::SaveProject { .. }
         | KernelCommand::Spare(_)
         | KernelCommand::Undo
@@ -1186,16 +1185,15 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0));
         let bar = Rect::from_min_max(pos2(340.0, 750.0), pos2(940.0, 800.0));
         let strip = Rect::from_min_max(pos2(420.0, 660.0), pos2(860.0, 742.0));
-        let free = room(screen, None, [bar, strip]);
-        assert_eq!((free.min, free.bottom()), (pos2(12.0, 12.0), 788.0));
-        let stats = Rect::from_min_size(pos2(12.0, 12.0), vec2(120.0, 60.0));
-        assert_eq!(room(screen, Some(stats), [bar, strip]).top(), 80.0);
+        let corner = Rect::from_min_size(pos2(12.0, 12.0), vec2(196.0, 28.0));
+        let free = room(screen, corner, [bar, strip]);
+        assert_eq!((free.min, free.bottom()), (pos2(12.0, 48.0), 788.0));
         // In a small window both bars reach under it.
         let small = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 400.0));
         let bar = Rect::from_min_max(pos2(20.0, 350.0), pos2(620.0, 400.0));
         let strip = Rect::from_min_max(pos2(100.0, 260.0), pos2(540.0, 342.0));
-        assert_eq!(room(small, None, [bar, bar]).bottom(), 342.0);
-        assert_eq!(room(small, None, [bar, strip]).bottom(), 252.0);
+        assert_eq!(room(small, corner, [bar, bar]).bottom(), 342.0);
+        assert_eq!(room(small, corner, [bar, strip]).bottom(), 252.0);
     }
 
     #[test]
