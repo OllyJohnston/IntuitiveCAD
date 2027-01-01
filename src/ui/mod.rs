@@ -33,9 +33,11 @@ pub mod move_strip;
 mod name_box;
 pub mod notices;
 pub mod object_list;
+mod page;
 pub mod painter;
 pub mod point_dots;
 mod polygon_parts;
+pub mod preferences_page;
 pub mod project_menu;
 mod recent_list;
 pub mod repeat_strip;
@@ -159,7 +161,12 @@ fn is_under_panel(ctx: &egui::Context, rect: egui::Rect) -> bool {
 /// Only typing counts, and whatever has to be answered first: a focused button must not silence the
 /// viewport's keys.
 pub fn owns_keyboard(ctx: &egui::Context) -> bool {
-    ctx.text_edit_focused() || notices::is_open(ctx) || shortcuts::is_open(ctx)
+    ctx.text_edit_focused() || is_behind(ctx)
+}
+
+/// Whether there is a question or a page in front of everything else.
+fn is_behind(ctx: &egui::Context) -> bool {
+    notices::is_open(ctx) || shortcuts::is_open(ctx) || preferences_page::is_open(ctx)
 }
 
 /// Ends any typing as if with Enter, and reports whether there was some. What was typed is entered on

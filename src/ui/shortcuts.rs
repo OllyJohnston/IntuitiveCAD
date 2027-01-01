@@ -1,11 +1,9 @@
 //! A page with every key and what the mouse does, in front of everything else.
 
-use egui::{
-    Align, Button, Color32, Context, Frame, Grid, Id, Key, Layout, Modal, Modifiers, RichText,
-    ScrollArea, Ui, Vec2,
-};
+use egui::{Color32, Context, Grid, Key, Modifiers, RichText, ScrollArea, Ui};
 
-use super::{EDGE, SHADOW, notices, toolbar, went_down};
+use super::page::Page;
+use super::{notices, preferences_page, toolbar, went_down};
 
 const KEY: Key = Key::F1;
 const COLUMN: f32 = 350.0;
@@ -14,48 +12,31 @@ const COLUMN_GAP: f32 = 28.0;
 const KEYS_WIDTH: f32 = 112.0;
 /// What the page takes up of the height of the window besides the lists.
 const OTHER_ROOM: f32 = 110.0;
-const PADDING: i8 = 20;
-const FILL: Color32 = Color32::from_rgb(20, 21, 25);
 const KEY_COLOR: Color32 = Color32::from_rgb(235, 237, 242);
+const PAGE: Page = Page {
+    title: "Keyboard shortcuts",
+    width: 2.0 * COLUMN + COLUMN_GAP,
+};
 
 type Rows = Vec<(String, &'static str)>;
 
-fn id() -> Id {
-    Id::unique("keyboard shortcuts")
-}
-
 pub fn is_open(ctx: &Context) -> bool {
-    ctx.data(|data| data.get_temp(id()).unwrap_or(false))
+    PAGE.is_open(ctx)
 }
 
 pub fn open(ctx: &Context) {
-    set_open(ctx, true);
-}
-
-fn set_open(ctx: &Context, is_open: bool) {
-    ctx.data_mut(|data| data.insert_temp(id(), is_open));
+    PAGE.set_open(ctx, true);
 }
 
 /// Shows the page while it is open, and opens or closes it with the key for that.
 pub fn show(ctx: &Context) {
-    if notices::is_open(ctx) {
+    if notices::is_open(ctx) || preferences_page::is_open(ctx) {
         return;
     }
     if went_down(ctx, KEY, Modifiers::is_none) {
-        set_open(ctx, !is_open(ctx));
+        PAGE.set_open(ctx, !is_open(ctx));
     }
-    if !is_open(ctx) {
-        return;
-    }
-    let frame = Frame::new()
-        .fill(FILL)
-        .stroke(EDGE)
-        .shadow(SHADOW)
-        .corner_radius(8)
-        .inner_margin(PADDING);
-    let page = Modal::new(id()).frame(frame).show(ctx, |ui| {
-        let is_done = title(ui);
-        ui.add_space(8.0);
+    PAGE.show(ctx, |ui| {
         let height = ctx.content_rect().height() - OTHER_ROOM;
         // Otherwise it would scroll long before there is no more room.
         let lists = ScrollArea::vertical().min_scrolled_height(height);
@@ -74,24 +55,7 @@ pub fn show(ctx: &Context) {
                 }
             });
         });
-        is_done
     });
-    if page.inner || page.should_close() {
-        set_open(ctx, false);
-    }
-}
-
-/// Returns whether the page is to be closed.
-fn title(ui: &mut Ui) -> bool {
-    let size = Vec2::new(2.0 * COLUMN + COLUMN_GAP, 24.0);
-    let layout = Layout::left_to_right(Align::Center);
-    let row = ui.allocate_ui_with_layout(size, layout, |ui| {
-        ui.label(RichText::new("Keyboard shortcuts").strong().size(16.0));
-        let to_the_right = Layout::right_to_left(Align::Center);
-        let close = |ui: &mut Ui| ui.add(Button::new("Close").shortcut_text("Esc")).clicked();
-        ui.with_layout(to_the_right, close).inner
-    });
-    row.inner
 }
 
 fn group(ui: &mut Ui, name: &str, rows: &Rows) {
@@ -122,6 +86,7 @@ fn columns() -> [Vec<(&'static str, Rows)>; 2] {
         ("Ctrl+O", "Open a project"),
         ("Ctrl+S", "Save"),
         ("Ctrl+Shift+S", "Save as another file"),
+        ("Ctrl+,", "Preferences"),
         (KEY.name(), "This page"),
     ]);
     let objects = fixed(&[

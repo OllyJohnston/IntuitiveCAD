@@ -20,9 +20,11 @@ mod merger;
 mod mirror_image;
 mod mitring;
 mod mover;
+mod own_file;
 mod paper;
 mod pdf;
 mod pivot;
+mod preferences;
 mod project;
 mod recent;
 mod redraw;
@@ -51,6 +53,7 @@ use crate::app::{App, AppEvent};
 use crate::gpu::InitError;
 use crate::kernel::protocol::KernelCommand;
 use crate::kernel::worker::Kernel;
+use crate::preferences::Preferences;
 use crate::recent::Recent;
 
 const DEFAULT_LOG_FILTER: &str = "warn,IntuitiveCAD=info";
@@ -85,7 +88,8 @@ fn run(started: Instant, show_stats: bool) -> Result<(), InitError> {
     // first, so that the kernel works on it while the window opens.
     kernel.send(KernelCommand::StartWith(sample_scene::commands()));
     let recent = Recent::new(own("Recent.json"), env::home_dir());
-    let mut app = App::new(started, show_stats, kernel, recent, app_waker);
+    let preferences = Preferences::new(own("Preferences.json"));
+    let mut app = App::new(started, show_stats, kernel, recent, preferences, app_waker);
     event_loop.run_app(&mut app)?;
     app.into_failure().map_or(Ok(()), Err)
 }

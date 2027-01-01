@@ -1,9 +1,8 @@
 //! Remembers where the last few projects are, so that they can be opened again without looking.
 
-use std::fs;
-use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 
+use crate::own_file::OwnFile;
 use crate::project::name_of;
 
 const SHOWN: usize = 8;
@@ -21,8 +20,7 @@ pub struct Entry {
 
 #[derive(Debug, Default)]
 pub struct Recent {
-    /// Where the list is kept, if there is anywhere to put it.
-    file: Option<PathBuf>,
+    file: OwnFile,
     /// The user's own folder.
     home: Option<PathBuf>,
     /// The latest first.
@@ -32,7 +30,7 @@ pub struct Recent {
 impl Recent {
     pub fn new(file: Option<PathBuf>, home: Option<PathBuf>) -> Self {
         let mut recent = Self {
-            file,
+            file: OwnFile::new(file),
             home,
             paths: Vec::new(),
         };
@@ -42,19 +40,8 @@ impl Recent {
 
     /// Takes in what other windows have done to the list.
     pub fn refresh(&mut self) {
-        let Some(file) = &self.file else {
-            return;
-        };
-        match fs::read(file) {
-            Ok(list) => {
-                // A damaged list is of no use, and the next project starts another.
-                self.paths = serde_json::from_slice(&list).unwrap_or_else(|error| {
-                    log::warn!(error:%; "Recent projects could not be read");
-                    Vec::new()
-                });
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => log::warn!(error:%; "Recent projects could not be read"),
+        if let Some(paths) = self.file.read() {
+            self.paths = paths;
         }
     }
 
@@ -102,22 +89,8 @@ impl Recent {
     fn change(&mut self, change: impl FnOnce(&mut Vec<PathBuf>)) {
         self.refresh();
         change(&mut self.paths);
-        if let Some(file) = &self.file
-            && let Err(error) = write(file, &self.paths)
-        {
-            log::warn!(error:%; "Recent projects could not be kept");
-        }
+        self.file.write(&self.paths);
     }
-}
-
-/// Swaps the list for another, so that no other window ever finds half of one.
-fn write(file: &Path, paths: &[PathBuf]) -> io::Result<()> {
-    if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    let unfinished = file.with_added_extension("saving");
-    fs::write(&unfinished, serde_json::to_vec(paths)?)?;
-    fs::rename(&unfinished, file)
 }
 
 fn is_same(path: &Path, other: &Path) -> bool {
@@ -140,6 +113,8 @@ fn rest_after<'a>(start: &Path, path: &'a Path) -> Option<&'a Path> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -236,8 +211,8 @@ mod tests {
         let folder = folder();
         let mut recent = window(&folder);
         recent.add(Path::new("C:/Work/Chair.icad"));
-        let file = recent.file.clone().expect("a file");
-        fs::write(&file, "half a li").expect("written");
+        let file = folder.path().join("IntuitiveCAD").join("Recent.json");
+        fs::write(file, "half a li").expect("written");
         let mut next = window(&folder);
         assert_eq!(names(&next), [""; 0]);
         next.add(Path::new("C:/Work/Bench.icad"));

@@ -16,7 +16,8 @@ use super::tool_button::ON_FILL;
 use super::toolbar::{icon_space, paint_row_icon};
 use super::workspace_panel::BUTTON_HEIGHT;
 use super::{
-    CORNER_WIDTH, EDGE, GOOD, MARGIN, SHADOW, notices, panel, raised_button, shortcuts, went_down,
+    CORNER_WIDTH, EDGE, GOOD, MARGIN, SHADOW, is_behind, panel, preferences_page, raised_button,
+    shortcuts, went_down,
 };
 use crate::examples;
 use crate::export::Format;
@@ -247,6 +248,9 @@ fn rows(ui: &mut Ui, project: Shown<'_>) -> Option<Ask> {
         }
     }
     ui.separator();
+    if row(ui, true, "Preferences…", "Ctrl+,") {
+        preferences_page::open(ui.ctx());
+    }
     if row(ui, true, "Keyboard shortcuts", "F1") {
         shortcuts::open(ui.ctx());
     }
@@ -319,7 +323,7 @@ fn to_the_side<T>(ui: &mut Ui, name: &str, rows: impl FnOnce(&mut Ui) -> Option<
 
 /// What the keys ask for. They mean nothing to a text box, so typing does not stop them.
 fn pressed(ctx: &Context) -> Option<Wish> {
-    if notices::is_open(ctx) || shortcuts::is_open(ctx) {
+    if is_behind(ctx) {
         return None;
     }
     let with_shift = |modifiers: &Modifiers| modifiers.command && modifiers.shift && !modifiers.alt;
@@ -343,7 +347,7 @@ mod tests {
     use super::*;
     use crate::project::Notice;
     use crate::ui::test_support::{Screen, key_event};
-    use crate::ui::{SMALLEST_WINDOW, owns_keyboard};
+    use crate::ui::{SMALLEST_WINDOW, notices, owns_keyboard};
 
     const PATH: &str = "C:/Work/Bookcase.icad";
 
@@ -647,7 +651,7 @@ mod tests {
             "Rename project… | New project | Ctrl+N | Open… | Ctrl+O | Recent projects | Examples \
              | Save | Ctrl+S | Save as… | Ctrl+Shift+S \
              | Export all 6 objects | STEP… | for other CAD | STL… | for 3D printing \
-             | Cut list as PDF… | Keyboard shortcuts | F1"
+             | Cut list as PDF… | Preferences… | Ctrl+, | Keyboard shortcuts | F1"
         );
     }
 
@@ -754,6 +758,10 @@ mod tests {
         let mut rig = Rig::open(&[]);
         rig.click("Keyboard shortcuts");
         assert!(shortcuts::is_open(&rig.screen.ctx) && !rig.is_open());
+
+        let mut rig = Rig::open(&[]);
+        rig.click("Preferences…");
+        assert!(preferences_page::is_open(&rig.screen.ctx) && !rig.is_open());
         let save = vec![key_event(Key::S, true, Modifiers::COMMAND)];
         rig.with(|screen, ui| screen.frame(save, ui));
         assert_eq!(rig.asked, []);

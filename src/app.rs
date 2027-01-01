@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::mem;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::slice;
 use std::sync::Arc;
 use std::thread;
@@ -43,6 +43,7 @@ use crate::mitring::Mitring;
 use crate::mover::{Aids, Anchor, Carried, Goal, Grip, Hinge, Mover, length_objection};
 use crate::paper;
 use crate::pivot::Pivot;
+use crate::preferences::{Preferences, Purpose, Remark};
 use crate::project::{self, Errand, Now, Project, Reply, Wish};
 use crate::recent::Recent;
 use crate::redraw::{NextRedraw, event_needs_redraw};
@@ -79,8 +80,8 @@ use crate::ui::workspace_panel::WorkspacePanel;
 use crate::ui::{
     cut_list, cut_outline, cut_strip, draw_strip, edge_marks, edge_numbers, floor_tags,
     history_list, hole_strip, measure_lines, merge_strip, mirror_strip, mitre_marks, move_arrows,
-    move_strip, notices, project_menu, repeat_strip, shape_strip, shortcuts, size_handles,
-    stats_readout, toolbar, trace_marks,
+    move_strip, notices, preferences_page, project_menu, repeat_strip, shape_strip, shortcuts,
+    size_handles, stats_readout, toolbar, trace_marks,
     turn_rings::{self, Seen},
 };
 use crate::units::LengthUnit;
@@ -155,6 +156,10 @@ pub enum AppEvent {
     /// These are to go in the file chosen for them, if any was.
     ToExport(Format, Vec<BodyId>, Option<PathBuf>),
     Exported(export::Outcome),
+    /// The window for choosing the folder for projects is closed again.
+    FolderChosen(Option<PathBuf>),
+    /// Whether a folder is there is known now.
+    FolderLookedFor(PathBuf, bool),
 }
 
 /// The application before and after its window exists.
@@ -164,6 +169,7 @@ pub struct App {
     /// Handed over to the session once there is one.
     kernel: Option<Kernel>,
     recent: Recent,
+    preferences: Preferences,
     waker: EventLoopProxy<AppEvent>,
     session: Option<Session>,
     failure: Option<InitError>,
@@ -175,6 +181,7 @@ impl App {
         show_stats: bool,
         kernel: Kernel,
         recent: Recent,
+        preferences: Preferences,
         waker: EventLoopProxy<AppEvent>,
     ) -> Self {
         Self {
@@ -182,6 +189,7 @@ impl App {
             show_stats,
             kernel: Some(kernel),
             recent,
+            preferences,
             waker,
             session: None,
             failure: None,
@@ -220,12 +228,14 @@ impl ApplicationHandler<AppEvent> for App {
         };
         let waker = self.waker.clone();
         let recent = mem::take(&mut self.recent);
+        let preferences = mem::take(&mut self.preferences);
         match Session::start(
             event_loop,
             self.started,
             self.show_stats,
             kernel,
             recent,
+            preferences,
             waker,
         ) {
             Ok(session) => {
@@ -263,6 +273,14 @@ impl ApplicationHandler<AppEvent> for App {
                 session.export.hear(outcome, Instant::now());
                 true
             }
+            AppEvent::FolderChosen(folder) => {
+                session.preferences.chosen(folder);
+                true
+            }
+            AppEvent::FolderLookedFor(folder, is_there) => {
+                session.folder_looked_for(folder, is_there);
+                true
+            }
         };
         if needs_redraw {
             session.window.request_redraw();
@@ -287,6 +305,7 @@ impl ApplicationHandler<AppEvent> for App {
         if event == WindowEvent::Focused(true) {
             // Another window may have opened or saved something meanwhile.
             session.recent.refresh();
+            session.preferences.refresh();
         }
         match event {
             WindowEvent::CloseRequested => session.close(),
@@ -368,6 +387,7 @@ struct Session {
     waker: EventLoopProxy<AppEvent>,
     project: Project,
     recent: Recent,
+    preferences: Preferences,
     /// What the window is called.
     title: String,
     /// Something for the whole project that waits until nothing is being typed or dragged.
@@ -449,6 +469,7 @@ impl Session {
         show_stats: bool,
         kernel: Kernel,
         recent: Recent,
+        preferences: Preferences,
         waker: EventLoopProxy<AppEvent>,
     ) -> Result<Self, InitError> {
         let window = Arc::new(
@@ -490,6 +511,7 @@ impl Session {
             waker,
             project: Project::default(),
             recent,
+            preferences,
             title: String::new(),
             put_off: None,
             is_over: false,
@@ -784,7 +806,7 @@ impl Session {
         if self.export.ask(format) {
             let bodies = exported(&self.bodies, &self.selection);
             let name = self.file_name_for(format);
-            let is_asked = self.ask_for_file(format.files(), move |dialog| {
+            let is_asked = self.ask_for_file(format.files(), Purpose::Save, move |dialog| {
                 let chosen = dialog.set_file_name(name).save_file();
                 AppEvent::ToExport(format, bodies, chosen)
             });
@@ -891,18 +913,21 @@ impl Session {
             }
             Errand::AskWhereToSave => {
                 let name = format!("{}.{}", self.project.name(), project::ENDING);
-                self.ask_for_project(|dialog| dialog.set_file_name(name).save_file());
+                self.ask_for_project(Purpose::Save, |dialog| {
+                    dialog.set_file_name(name).save_file()
+                });
             }
-            Errand::AskWhatToOpen => self.ask_for_project(FileDialog::pick_file),
+            Errand::AskWhatToOpen => self.ask_for_project(Purpose::Open, FileDialog::pick_file),
         }
     }
 
     fn ask_for_project(
         &mut self,
+        purpose: Purpose,
         ask: impl FnOnce(FileDialog) -> Option<PathBuf> + Send + 'static,
     ) {
         let ask = |dialog| AppEvent::FileChosen(ask(dialog));
-        if !self.ask_for_file(PROJECT_FILES, ask) {
+        if !self.ask_for_file(PROJECT_FILES, purpose, ask) {
             self.file_chosen(None);
         }
     }
@@ -926,7 +951,8 @@ impl Session {
             scope: self.cut_list.scope,
         };
         let name = self.file_name_for(Format::CutList);
-        let is_asked = self.ask_for_file(Format::CutList.files(), move |dialog| {
+        let files = Format::CutList.files();
+        let is_asked = self.ask_for_file(files, Purpose::Save, move |dialog| {
             let chosen = dialog.set_file_name(name).save_file();
             AppEvent::Exported(paper::save(&handout, chosen, paper::open))
         });
@@ -936,31 +962,84 @@ impl Session {
         }
     }
 
-    /// Shows the usual window for choosing a file, and goes on with what `ask` does about it. That has
-    /// a thread of its own, as the window only returns once it is closed. Returns whether it could.
+    /// Shows the usual window for choosing a file, and goes on with what `ask` does about it. Returns
+    /// whether it could.
     fn ask_for_file(
         &self,
         (kind, endings): (&str, &[&str]),
+        purpose: Purpose,
         ask: impl FnOnce(FileDialog) -> AppEvent + Send + 'static,
     ) -> bool {
-        let mut dialog = FileDialog::new()
+        let dialog = FileDialog::new()
             .add_filter(kind, endings)
             .set_parent(&*self.window);
-        if let Some(folder) = self.project.path().and_then(Path::parent) {
-            dialog = dialog.set_directory(folder);
-        }
+        let places = self.preferences.places(self.project.path(), purpose);
+        self.do_aside("file dialog", move || ask(starting_in(dialog, places)))
+    }
+
+    /// Does something that can take a while on a thread of its own, such as showing one of the windows
+    /// that only return once they are closed. Returns whether it could.
+    fn do_aside(&self, name: &str, work: impl FnOnce() -> AppEvent + Send + 'static) -> bool {
         let waker = self.waker.clone();
         let work = move || {
             // This only fails once the app has closed.
-            let _ = waker.send_event(ask(dialog));
+            let _ = waker.send_event(work());
         };
-        let thread = thread::Builder::new()
-            .name("file dialog".into())
-            .spawn(work);
+        let thread = thread::Builder::new().name(name.into()).spawn(work);
         if let Err(error) = &thread {
-            log::error!(error:%; "File dialog could not be opened");
+            log::error!(name, error:%; "Thread could not be started");
         }
         thread.is_ok()
+    }
+
+    /// Does what was asked for on the page with the preferences.
+    fn prefer(&mut self, asked: preferences_page::Ask) {
+        use preferences_page::Ask;
+        let sought = match asked {
+            Ask::Look => self.preferences.look_again(),
+            Ask::Typed(typed) => self.preferences.typed(&typed),
+            Ask::Clear => {
+                self.preferences.set_projects_folder(None);
+                None
+            }
+            Ask::Choose => {
+                if !self.preferences.start_choosing() {
+                    return;
+                }
+                let dialog = FileDialog::new()
+                    .set_title("Choose the folder for your projects")
+                    .set_parent(&*self.window);
+                let places = self.preferences.places(self.project.path(), Purpose::Open);
+                let is_asked = self.do_aside("folder dialog", move || {
+                    AppEvent::FolderChosen(starting_in(dialog, places).pick_folder())
+                });
+                if !is_asked {
+                    self.preferences.chosen(None);
+                }
+                None
+            }
+        };
+        if let Some(folder) = sought {
+            self.do_aside("folder search", move || {
+                let is_there = folder.is_dir();
+                AppEvent::FolderLookedFor(folder, is_there)
+            });
+        }
+        self.show_objection();
+        self.window.request_redraw();
+    }
+
+    fn folder_looked_for(&mut self, folder: PathBuf, is_there: bool) {
+        self.preferences.looked(folder, is_there);
+        self.show_objection();
+    }
+
+    /// Brings the page back if it was closed right after typing a folder that there is none of, as
+    /// nobody would see that otherwise.
+    fn show_objection(&self) {
+        if let Some(Remark::NoFolder(_)) = self.preferences.remark() {
+            preferences_page::reopen(self.egui.egui_ctx());
+        }
     }
 
     /// Offers an event to the panels first, then to the camera.
@@ -1813,7 +1892,7 @@ impl Session {
         let (mut listed, mut part, mut on_object) = (None, None, None);
         let mut chosen = None;
         let (mut is_edit_done, mut is_row_done) = (false, false);
-        let (mut on_project, mut reply) = (None, None);
+        let (mut on_project, mut preferred, mut reply) = (None, None, None);
         let mut on_materials = material_panel::Shown::default();
         let material_subject = MaterialPanel::is_open(&ctx).then(|| self.material_subject());
         let material_subject = material_subject.flatten();
@@ -1852,6 +1931,11 @@ impl Session {
                 self.menu.close(ctx);
             }
             shortcuts::show(ctx);
+            let shown = preferences_page::Shown {
+                projects_folder: self.preferences.projects_folder(),
+                remark: self.preferences.remark(),
+            };
+            preferred = preferences_page::show(ctx, shown);
             // Each press of Escape does the first of these that it can: puts back what is being
             // dragged, ends typing, closes a list, puts a tool away, closes the panel, closes the
             // history, ends moving, resizing or turning, lets go of what is selected, and stops selecting.
@@ -2736,6 +2820,9 @@ impl Session {
         }
         if let Some(ask) = put_off.filter(|_| !(is_rename && self.project.has_failed())) {
             self.grant(ask);
+        }
+        if let Some(asked) = preferred {
+            self.prefer(asked);
         }
         self.follow_trials();
         self.follow_cut();
@@ -4687,6 +4774,14 @@ fn show_rings(
         Held::Body(..) | Held::EndEdge(..) | Held::BlendDot | Held::Hole | Held::Row(..) => None,
     });
     turn_rings::show(ctx, seen, &rings, lit, carried, is_stepping, room)
+}
+
+/// Has a window for choosing something start in the first of some places that is there.
+fn starting_in(dialog: FileDialog, places: Vec<PathBuf>) -> FileDialog {
+    match places.into_iter().find(|place| place.is_dir()) {
+        Some(place) => dialog.set_directory(place),
+        None => dialog,
+    }
 }
 
 /// How the project stands at the moment.
